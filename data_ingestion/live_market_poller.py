@@ -4,8 +4,11 @@ import json
 import logging
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
+import httpx
 import pytz
+from core.config import settings
 from core.redis_client import redis_db
 from data_ingestion.greeks_engine import GreeksEngine
 
@@ -60,12 +63,12 @@ class LiveMarketPoller:
             self._nse_session = s
         return self._nse_session
 
-    async def _is_upstox_ws_fresh(self, redis_key: str) -> bool:
+    async def _is_upstox_ws_fresh(self, redis_key: str, max_age_sec: float = 5.0) -> bool:
         try:
             existing = await redis_db.get_json(redis_key)
             if existing and existing.get("source") == "upstox_ws":
                 ts = float(existing.get("timestamp", 0) or 0)
-                if (time.time() - ts) < 5.0:
+                if (time.time() - ts) < max_age_sec:
                     return True
         except Exception:
             pass
@@ -358,6 +361,111 @@ class LiveMarketPoller:
                 continue
         return hw_data
 
+    def _fetch_upstox_candles_sync(
+        self,
+        norm_key: str,
+        iv_lower: str,
+        req_days: int,
+        time_fmt: str,
+    ) -> List[Dict[str, Any]]:
+        """Fetches authoritative exchange OHLC candles (including 1m India VIX) via Upstox Historical & Intraday V3 API."""
+        token = getattr(settings, "UPSTOX_DATA_TOKEN", "")
+        if not token:
+            return []
+
+        upstox_key_map = {
+            "NIFTY50": "NSE_INDEX|Nifty 50",
+            "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+            "INDIAVIX": "NSE_INDEX|India VIX",
+            "NIFTYIT": "NSE_INDEX|Nifty IT",
+        }
+        inst_key = upstox_key_map.get(norm_key)
+        if not inst_key:
+            return []
+
+        spec_map = {
+            "1m": ("minutes", 1, 28),
+            "3m": ("minutes", 3, 28),
+            "5m": ("minutes", 5, 28),
+            "15m": ("minutes", 15, 28),
+            "30m": ("minutes", 30, 85),
+            "1h": ("hours", 1, 85),
+            "60m": ("hours", 1, 85),
+            "1d": ("days", 1, 3650),
+            "1wk": ("weeks", 1, 7300),
+            "1w": ("weeks", 1, 7300),
+        }
+        unit, iv_num, max_chunk_days = spec_map.get(iv_lower, ("minutes", 1, 28))
+        encoded_key = quote(inst_key, safe="")
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        now_ist = datetime.datetime.now(self.tz)
+        end_dt = now_ist.date()
+        start_dt = end_dt - datetime.timedelta(days=req_days)
+
+        by_ts: Dict[int, Dict[str, Any]] = {}
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                cur_to = end_dt
+                chunks = 0
+                while cur_to >= start_dt and chunks < 4:
+                    cur_from = max(start_dt, cur_to - datetime.timedelta(days=max_chunk_days))
+                    hist_url = (
+                        f"https://api.upstox.com/v3/historical-candle/{encoded_key}"
+                        f"/{unit}/{iv_num}/{cur_to.isoformat()}/{cur_from.isoformat()}"
+                    )
+                    r = client.get(hist_url, headers=headers)
+                    if r.status_code == 200:
+                        for c in r.json().get("data", {}).get("candles", []):
+                            if len(c) >= 5 and c[4] is not None:
+                                dt_bar = datetime.datetime.fromisoformat(str(c[0]))
+                                ts = int(dt_bar.timestamp())
+                                dt_ist = dt_bar.astimezone(self.tz)
+                                by_ts[ts] = {
+                                    "timestamp": ts,
+                                    "time": dt_ist.strftime(time_fmt),
+                                    "open": round(float(c[1]), 2),
+                                    "high": round(float(c[2]), 2),
+                                    "low": round(float(c[3]), 2),
+                                    "close": round(float(c[4]), 2),
+                                    "volume": int(c[5] or 0) if len(c) > 5 else 0,
+                                }
+                    elif r.status_code == 401:
+                        return []
+                    cur_to = cur_from - datetime.timedelta(days=1)
+                    chunks += 1
+
+                # Merge today's live intraday bars cleanly for intraday intervals
+                if unit in ("minutes", "hours"):
+                    intra_url = f"https://api.upstox.com/v3/historical-candle/intraday/{encoded_key}/{unit}/{iv_num}"
+                    ri = client.get(intra_url, headers=headers)
+                    if ri.status_code == 200:
+                        for c in ri.json().get("data", {}).get("candles", []):
+                            if len(c) >= 5 and c[4] is not None:
+                                dt_bar = datetime.datetime.fromisoformat(str(c[0]))
+                                ts = int(dt_bar.timestamp())
+                                dt_ist = dt_bar.astimezone(self.tz)
+                                by_ts[ts] = {
+                                    "timestamp": ts,
+                                    "time": dt_ist.strftime(time_fmt),
+                                    "open": round(float(c[1]), 2),
+                                    "high": round(float(c[2]), 2),
+                                    "low": round(float(c[3]), 2),
+                                    "close": round(float(c[4]), 2),
+                                    "volume": int(c[5] or 0) if len(c) > 5 else 0,
+                                }
+        except Exception as e:
+            logger.debug(f"Upstox V3 candles failed for {norm_key} ({iv_lower}/{req_days}d): {e}")
+            return []
+
+        if not by_ts:
+            return []
+        ordered = [by_ts[k] for k in sorted(by_ts.keys())]
+        if req_days <= 5 and iv_lower == "1m":
+            return ordered[-380:]
+        if len(ordered) > 2500:
+            return ordered[-2500:]
+        return ordered
+
     def _fetch_real_candles_sync(
         self,
         symbol_key: str,
@@ -365,8 +473,10 @@ class LiveMarketPoller:
         range_str: str = "1D",
     ) -> List[Dict[str, Any]]:
         """
-        Fetches real OHLC candles across intraday (1m, 3m, 5m, 15m, 30m, 1h) and long-term
-        horizons (1d, 1wk across 1M..MAX) from Groww Charting Service & Yahoo Finance.
+        Fetches real OHLC candles across intraday (1m..1h) and long-term (1d/1wk across 1M..MAX):
+        Priority 1: Upstox V3 Historical & Intraday Candles (1-year Analytics Token, non-delayed)
+        Priority 2: Groww Charting Service
+        Priority 3: Yahoo Finance
         """
         sym_upper = symbol_key.upper()
         if "BANK" in sym_upper:
@@ -411,12 +521,18 @@ class LiveMarketPoller:
 
         is_daily_or_weekly = iv_lower in ("1d", "1wk", "1w")
         time_fmt = "%d %b %y" if is_daily_or_weekly else "%H:%M"
+        req_days = range_days_map[r_upper]
+
+        # 1. Try Upstox V3 Historical/Intraday Candles first
+        upstox_candles = self._fetch_upstox_candles_sync(norm_key, iv_lower, req_days, time_fmt)
+        if upstox_candles:
+            return upstox_candles
+
         candles: List[Dict[str, Any]] = []
 
-        # 1. Try Groww Charting Service when range <= 1Y and interval supported by Groww
+        # 2. Fallback: Groww Charting Service when range <= 1Y and interval supported by Groww
         groww_mins = groww_interval_mins.get(iv_lower)
         max_groww_days = 10 if (groww_mins or 999) <= 5 else (32 if (groww_mins or 999) <= 15 else (95 if (groww_mins or 999) <= 60 else 400))
-        req_days = range_days_map[r_upper]
         if groww_sym and groww_mins and req_days <= max_groww_days:
             try:
                 from curl_cffi import requests as creq
@@ -429,9 +545,9 @@ class LiveMarketPoller:
                 r = creq.get(url, impersonate="chrome", timeout=8)
                 if r.status_code == 200:
                     raw = r.json().get("candles", [])
-                    # On 1D default view keep ~380 recent bars covering full 09:15-15:30 IST intraday session
+                    # On 1D default view keep ~390 recent bars covering full 09:15-15:40 IST NSE F&O session
                     if r_upper == "1D" and groww_mins == 1:
-                        raw = raw[-380:]
+                        raw = raw[-390:]
                     elif len(raw) > 2500:
                         raw = raw[-2500:]
                     for c in raw:
@@ -541,7 +657,14 @@ class LiveMarketPoller:
             if adv + dec > 0:
                 await redis_db.set_json(
                     "METRIC:AD_RATIO",
-                    {"advances": adv, "declines": dec, "unchanged": int(n50.get("unchanged", 0)), "ratio": round(adv / max(dec, 1), 2)},
+                    {
+                        "advances": adv,
+                        "declines": dec,
+                        "unchanged": int(n50.get("unchanged", 0)),
+                        "ratio": round(adv / max(dec, 1), 2),
+                        "source": "nse_official",
+                        "updated_at": time.time(),
+                    },
                 )
 
         # 2. Futures + Option Chain + Vollib Greeks (NIFTY & BANKNIFTY)
@@ -598,14 +721,22 @@ class LiveMarketPoller:
                 await self.greeks.calculate_max_pain(f"INDEX:{metric_key}")
                 await self.greeks.calculate_gex(f"INDEX:{metric_key}")
 
-        # 3. Heavyweights (Every 2nd cycle / ~6-8s or first boot to keep latency low)
+        # 3. Heavyweights (Skip 27 sequential Groww calls when Upstox WS is already streaming heavyweights live)
         if self._cycle_count == 1 or self._cycle_count % 2 == 0:
-            hw_map = await asyncio.to_thread(self._fetch_groww_heavyweights_sync)
-            for sym, hw_tick in hw_map.items():
-                eq_key = f"LTP:EQ:{sym}"
-                if not await self._is_upstox_ws_fresh(eq_key):
-                    await redis_db.set_json(eq_key, hw_tick)
-                    await redis_db.set_json(f"METRIC:IMBALANCE:EQ:{sym}", {"ratio": hw_tick["imbalance"]})
+            ws_hw_live = all(
+                await asyncio.gather(
+                    self._is_upstox_ws_fresh("LTP:EQ:HDFCBANK", max_age_sec=15.0),
+                    self._is_upstox_ws_fresh("LTP:EQ:RELIANCE", max_age_sec=15.0),
+                    self._is_upstox_ws_fresh("LTP:EQ:INFY", max_age_sec=15.0),
+                )
+            )
+            if not ws_hw_live:
+                hw_map = await asyncio.to_thread(self._fetch_groww_heavyweights_sync)
+                for sym, hw_tick in hw_map.items():
+                    eq_key = f"LTP:EQ:{sym}"
+                    if not await self._is_upstox_ws_fresh(eq_key, max_age_sec=15.0):
+                        await redis_db.set_json(eq_key, hw_tick)
+                        await redis_db.set_json(f"METRIC:IMBALANCE:EQ:{sym}", {"ratio": hw_tick["imbalance"]})
 
         # 4. Real 1-Minute Intraday Candles (refresh every 30s)
         if (time.time() - self._last_candles_ts) >= 30.0:

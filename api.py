@@ -15,6 +15,11 @@ import uvicorn
 from core.config import settings
 from core.database import get_setting, set_setting
 from core.redis_client import redis_db
+from strategy_engine.state_builder import (
+    build_closed_session_fallback_decision,
+    get_market_session_context,
+    is_decision_stale_for_session,
+)
 from data_ingestion.daily_node import DailyDataNode
 from data_ingestion.greeks_engine import GreeksEngine
 from data_ingestion.live_market_poller import LiveMarketPoller
@@ -148,30 +153,62 @@ async def websocket_endpoint(websocket: WebSocket):
             except Exception:
                 paper_funds_val = float(getattr(settings, "MAX_CAPITAL", 50000))
 
-            # Build real live state directly from StateBuilder if Brain loop hasn't published yet
-            if not full_state or not full_state.get("indices", {}).get("NIFTY50", {}).get("ltp"):
-                full_state = await ai_brain.state_builder.build_market_state_dict()
-                if full_state and full_state.get("indices", {}).get("NIFTY50", {}).get("ltp"):
+            # Build or refresh real live state when missing or session-mismatched (e.g., cached Friday session on weekend)
+            live_session = get_market_session_context()
+            state_stale = (
+                not full_state
+                or not full_state.get("indices", {}).get("NIFTY50", {}).get("ltp")
+                or full_state.get("market_date") != live_session.get("trade_date")
+                or full_state.get("market_session") != live_session.get("market_session")
+            )
+            if state_stale:
+                fresh_state = await ai_brain.state_builder.build_market_state_dict()
+                if fresh_state and fresh_state.get("indices", {}).get("NIFTY50", {}).get("ltp"):
+                    full_state = fresh_state
                     await redis_db.set_json("FULL_MARKET_STATE", full_state)
+                elif full_state:
+                    full_state["is_market_open"] = live_session.get("is_market_open")
+                    full_state["market_session"] = live_session.get("market_session")
+                    full_state["market_date"] = live_session.get("trade_date")
+                    full_state["day_of_week"] = live_session.get("day_of_week")
+                    full_state["session_context"] = live_session
 
-            if not decision_latest:
-                n_ltp = full_state.get("indices", {}).get("NIFTY50", {}).get("ltp", 0.0)
-                v_ltp = full_state.get("indices", {}).get("INDIAVIX", {}).get("ltp", 0.0)
-                is_open = full_state.get("is_market_open", False)
-                min_conf = getattr(ai_brain.llm_client, "min_confidence", 78)
-                decision_latest = {
-                    "decision_id": "DEC_LIVE_MONITORING",
-                    "action": "OBSERVE" if is_open else "MARKET_CLOSED",
-                    "direction": "NEUTRAL",
-                    "setup": "PATIENCE_PROTOCOL",
-                    "symbol": "NIFTY",
-                    "lots": 0,
-                    "confidence": 0,
-                    "reason": (
-                        f"Live telemetry synchronized (NIFTY: ₹{n_ltp:,.2f}, India VIX: {v_ltp:.2f}). "
-                        + (f"Awaiting >= {min_conf}% multi-factor alignment before entry." if is_open else "Market closed — monitoring live global cues, GIFT Nifty, and pre-market anchors.")
-                    ),
-                }
+            has_open_pos = any(abs(int(p.get("net_qty", p.get("qty", 0)) or 0)) > 0 for p in positions.values())
+            if not decision_latest or is_decision_stale_for_session(decision_latest, live_session, has_open_positions=has_open_pos):
+                if not live_session.get("is_market_open"):
+                    decision_latest = build_closed_session_fallback_decision(full_state or {}, exec_state)
+                else:
+                    n_ltp = full_state.get("indices", {}).get("NIFTY50", {}).get("ltp", 0.0)
+                    v_ltp = full_state.get("indices", {}).get("INDIAVIX", {}).get("ltp", 0.0)
+                    min_conf = getattr(ai_brain.llm_client, "min_confidence", 78)
+                    decision_latest = {
+                        "decision_id": "DEC_LIVE_MONITORING",
+                        "timestamp": live_session.get("ist_datetime"),
+                        "trade_date": live_session.get("trade_date"),
+                        "day_of_week": live_session.get("day_of_week"),
+                        "market_session": live_session.get("market_session"),
+                        "action": "OBSERVE",
+                        "direction": "NEUTRAL",
+                        "setup": "PATIENCE_PROTOCOL",
+                        "symbol": "",
+                        "lots": 0,
+                        "confidence": 0,
+                        "direction_confidence": 0,
+                        "setup_confidence": 0,
+                        "entry_confidence": 0,
+                        "reason": (
+                            f"Live telemetry synchronized (NIFTY: ₹{n_ltp:,.2f}, India VIX: {v_ltp:.2f}, Session: {live_session.get('market_session')}). "
+                            f"Awaiting >= {min_conf}% multi-factor alignment before entry."
+                        ),
+                        "factor_audit": full_state.get("factor_scorecard"),
+                        "risk_controls": {
+                            "execution_authorized": False,
+                            "max_lots_permitted": 0,
+                            "min_confidence_required": min_conf,
+                            "market_session": live_session.get("market_session"),
+                            "block_reasons": [],
+                        },
+                    }
                 last_signal = decision_latest
 
             payload = {
@@ -529,7 +566,7 @@ async def get_system_health():
         if up_status and up_status.get("token_valid"):
             health["upstox_token_valid"] = True
         else:
-            health["errors"].append("Upstox access token expired/missing (401) — using NSE + Groww + Yahoo live feeds.")
+            health["errors"].append("Upstox Analytics/Feed offline — using NSE + Groww + Yahoo live feeds.")
 
         feed_status = await redis_db.get_json("SYSTEM:FEED_STATUS")
         if feed_status and feed_status.get("nifty_ltp"):
@@ -547,14 +584,20 @@ async def get_system_health():
     except Exception as e:
         health["errors"].append(f"Health probe exception: {e}")
 
+    active_mode = getattr(ai_brain.risk_manager, "mode", settings.TRADING_MODE)
     has_groww = bool(getattr(settings, "GROWW_API_KEY", ""))
     has_shoonya = bool(getattr(settings, "SHOONYA_USER_ID", "") and getattr(settings, "SHOONYA_API_SECRET", ""))
-    if has_groww or has_shoonya:
+    has_upstox_exec = bool(getattr(settings, "UPSTOX_ACCESS_TOKEN", ""))
+    if has_groww or has_shoonya or has_upstox_exec:
         health["broker_configured"] = True
-    else:
+    elif str(active_mode).upper() == "LIVE":
         health["errors"].append("No Live Broker execution credentials found.")
 
-    health["active_mode"] = getattr(ai_brain.risk_manager, "mode", settings.TRADING_MODE)
+    session_ctx = get_market_session_context()
+    health["active_mode"] = active_mode
+    health["is_market_open"] = session_ctx.get("is_market_open")
+    health["market_session"] = session_ctx.get("market_session")
+    health["new_entries_allowed"] = session_ctx.get("new_entries_allowed")
     health["is_halted"] = getattr(ai_brain.risk_manager, "is_halted", False)
     health["daily_trades_count"] = getattr(ai_brain.risk_manager, "daily_trades_count", 0)
     health["daily_pnl"] = getattr(ai_brain.risk_manager, "daily_pnl", 0.0)

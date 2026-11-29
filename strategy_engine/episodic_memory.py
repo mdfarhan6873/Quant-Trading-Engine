@@ -236,10 +236,10 @@ class QuantEpisodicMemoryRAG:
             ad = float(ad_raw) if ad_raw not in (None, 0) else 1.0
             dim_7 = float(np.clip((ad - 1.0) / 1.0, -1.0, 1.0))
 
-            # 9. Time phase of day (09:15=0.0, 12:00=0.5, 15:30=1.0)
+            # 9. Time phase of day (09:15=0.0, 12:00=0.5, 15:40=1.0 per NSE F&O schedule)
             now = datetime.datetime.now(self.tz)
             total_mins = (now.hour * 60 + now.minute) - (9 * 60 + 15)
-            session_len = 375.0  # 6 hours 15 mins
+            session_len = 385.0  # 6 hours 25 mins (09:15-15:40 IST)
             dim_8 = float(np.clip(total_mins / session_len, 0.0, 1.0))
 
             # 10. Intraday / FII directional impulse (blends multi-day FII futures positioning & spot trend)

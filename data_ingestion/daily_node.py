@@ -1,7 +1,10 @@
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
+from urllib.parse import quote
+import httpx
 import pytz
+from core.config import settings
 from core.redis_client import redis_db
 
 logger = logging.getLogger(__name__)
@@ -10,13 +13,59 @@ logger = logging.getLogger(__name__)
 class DailyDataNode:
     """
     Handles Boot-time and Daily EOD reference levels:
-    - Previous Day OHLC (PDH, PDL, PDC & Classic Floor Pivots)
+    - Previous Day OHLC (PDH, PDL, PDC & Classic Floor Pivots) via Upstox V3 Daily Candles + Yahoo fallback
     - NSE Circuit Breakers (10%, 15%, 20% downside thresholds)
     """
 
     def __init__(self):
         self.is_running = False
         self.tz = pytz.timezone("Asia/Kolkata")
+
+    def _build_ohlc_summary(self, o: float, h: float, l: float, c: float) -> dict:
+        o, h, l, c = round(o, 2), round(h, 2), round(l, 2), round(c, 2)
+        pivot = round((h + l + c) / 3.0, 2)
+        return {
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "pdh": h,
+            "pdl": l,
+            "pdc": c,
+            "pivot": pivot,
+            "r1": round((2 * pivot) - l, 2),
+            "s1": round((2 * pivot) - h, 2),
+        }
+
+    def _fetch_upstox_prev_session_sync(self, instrument_key: str) -> dict:
+        """Fetches exact prior completed trading session OHLC from Upstox Historical Candle V3."""
+        token = getattr(settings, "UPSTOX_DATA_TOKEN", "")
+        if not token:
+            return {}
+        try:
+            now_ist = datetime.now(self.tz)
+            to_date = now_ist.strftime("%Y-%m-%d")
+            from_date = (now_ist - timedelta(days=14)).strftime("%Y-%m-%d")
+            url = f"https://api.upstox.com/v3/historical-candle/{quote(instrument_key, safe='')}/days/1/{to_date}/{from_date}"
+            r = httpx.get(
+                url,
+                headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+                timeout=10.0,
+            )
+            if r.status_code != 200:
+                return {}
+            candles = r.json().get("data", {}).get("candles", [])
+            if not candles:
+                return {}
+            # Upstox returns newest-first; skip today's bar so PDH/PDL always represents prior session
+            candles.sort(key=lambda x: str(x[0]))
+            today_str = now_ist.strftime("%Y-%m-%d")
+            completed = [c for c in candles if not str(c[0]).startswith(today_str)]
+            bar = completed[-1] if completed else (candles[-2] if len(candles) >= 2 else candles[-1])
+            return self._build_ohlc_summary(float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4]))
+        except Exception as e:
+            logger.debug(f"Upstox daily candle PDH/PDL fetch skipped ({instrument_key}): {e}")
+            return {}
 
     def _extract_prev_completed_session(self, hist_df) -> dict:
         """Selects the most recent completed trading session (skipping an active partial today bar)."""
@@ -28,8 +77,8 @@ class DailyDataNode:
         last_date = last_idx.date() if hasattr(last_idx, "date") else None
 
         now_ist = datetime.now(self.tz)
-        # If latest bar is today AND market hasn't closed yet (before 15:30 IST), use previous bar!
-        if last_date == today_ist and (now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute < 35)):
+        # If latest bar is today AND NSE F&O market hasn't closed yet (before 15:40 IST), use previous bar!
+        if last_date == today_ist and (now_ist.hour < 15 or (now_ist.hour == 15 and now_ist.minute < 40)):
             row = hist_df.iloc[-2] if len(hist_df) >= 2 else hist_df.iloc[-1]
         elif last_date == today_ist and len(hist_df) >= 2:
             # Even after close, during active tracking PDH/PDL should be the prior day before current session
@@ -37,25 +86,9 @@ class DailyDataNode:
         else:
             row = hist_df.iloc[-1]
 
-        o = round(float(row["Open"]), 2)
-        h = round(float(row["High"]), 2)
-        l = round(float(row["Low"]), 2)
-        c = round(float(row["Close"]), 2)
-        pivot = round((h + l + c) / 3.0, 2)
-        r1 = round((2 * pivot) - l, 2)
-        s1 = round((2 * pivot) - h, 2)
-        return {
-            "open": o,
-            "high": h,
-            "low": l,
-            "close": c,
-            "pdh": h,
-            "pdl": l,
-            "pdc": c,
-            "pivot": pivot,
-            "r1": r1,
-            "s1": s1,
-        }
+        return self._build_ohlc_summary(
+            float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
+        )
 
     def _fetch_yf_history_sync(self):
         import yfinance as yf
@@ -64,15 +97,22 @@ class DailyDataNode:
         return n_hist, bn_hist
 
     async def fetch_boot_data(self):
-        """Fetches real PDH/PDL/PDC and calculates circuit breakers at boot."""
+        """Fetches real PDH/PDL/PDC and calculates circuit breakers at boot (Upstox V3 primary, Yahoo fallback)."""
         logger.info("Fetching Boot-time Daily Data (PDH/PDL & Circuit Breakers)...")
         try:
-            n_hist, bn_hist = await asyncio.to_thread(self._fetch_yf_history_sync)
+            n_data = await asyncio.to_thread(self._fetch_upstox_prev_session_sync, "NSE_INDEX|Nifty 50")
+            bn_data = await asyncio.to_thread(self._fetch_upstox_prev_session_sync, "NSE_INDEX|Nifty Bank")
+
+            if not n_data or not bn_data:
+                n_hist, bn_hist = await asyncio.to_thread(self._fetch_yf_history_sync)
+                if not n_data:
+                    n_data = self._extract_prev_completed_session(n_hist)
+                if not bn_data:
+                    bn_data = self._extract_prev_completed_session(bn_hist)
 
             pd_ohlc = {}
             circuit_breakers = {}
 
-            n_data = self._extract_prev_completed_session(n_hist)
             if n_data:
                 pd_ohlc["NIFTY50"] = n_data
                 c = n_data["close"]
@@ -82,7 +122,6 @@ class DailyDataNode:
                     "20_pct_down": round(c * 0.80, 2),
                 }
 
-            bn_data = self._extract_prev_completed_session(bn_hist)
             if bn_data:
                 pd_ohlc["BANKNIFTY"] = bn_data
                 c = bn_data["close"]

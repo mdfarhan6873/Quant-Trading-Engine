@@ -85,14 +85,18 @@ class PaperTrader:
         Returns (order_id, realized_pnl_for_this_trade).
         """
         tick = await self.get_live_quote(symbol)
-        if not tick:
-            logger.error(f"PaperTrade: Cannot execute {symbol}, no live tick available.")
-            return None, 0.0
-
         # Always synchronize with Redis PAPER_POSITIONS before evaluating fills or exits
         await self.hydrate_from_redis()
 
         side_u = side.upper()
+        if not tick:
+            existing_pos = self.open_positions.get(symbol) or {}
+            fallback_px = float(price or existing_pos.get("current_ltp") or existing_pos.get("avg_price") or 0.0)
+            if side_u == "SELL" and fallback_px > 0:
+                tick = {"ltp": fallback_px}
+            else:
+                logger.error(f"PaperTrade: Cannot execute {symbol}, no live tick available.")
+                return None, 0.0
         if side_u == "SELL":
             existing_qty = int((self.open_positions.get(symbol) or {}).get("net_qty", 0) or 0)
             if existing_qty <= 0:

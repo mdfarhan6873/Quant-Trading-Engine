@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Dict
 from core.redis_client import redis_db
 
@@ -139,8 +140,16 @@ class OrderflowEngine:
                 logger.error(f"Error calculating PCR for {metric_name}: {e}")
 
     async def calculate_adv_dec(self):
-        """Calculates Advance/Decline Ratio from NSE index breadth or constituent Equity ticks."""
+        """Calculates Advance/Decline Ratio from fresh NSE 50-stock breadth or real-time Upstox EQ ticks."""
         try:
+            existing_ad = await redis_db.get_json("METRIC:AD_RATIO")
+            if (
+                existing_ad
+                and existing_ad.get("source") == "nse_official"
+                and (time.time() - float(existing_ad.get("updated_at", 0) or 0)) < 30.0
+            ):
+                return
+
             nifty_raw = await redis_db.get_json("LTP:INDEX:NIFTY50")
             if nifty_raw and nifty_raw.get("advances") is not None and nifty_raw.get("declines") is not None:
                 adv = int(nifty_raw["advances"])

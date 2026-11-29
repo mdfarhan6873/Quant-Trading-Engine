@@ -13,58 +13,586 @@ from strategy_engine.multi_day_memory import MultiDayMemoryEngine
 
 logger = logging.getLogger(__name__)
 
-_upstox_holidays_cache = None
+_upstox_holidays_cache: Optional[Dict[datetime.date, str]] = None
+
+IST = pytz.timezone("Asia/Kolkata")
 
 
-def is_market_open() -> bool:
-    """Checks if Indian equity/derivatives markets are open (09:15 to 15:30 IST weekdays, excluding NSE holidays)."""
+def _load_upstox_nse_holidays() -> Dict[datetime.date, str]:
+    """Fetches and caches NSE exchange holidays from Upstox API (date -> description)."""
     global _upstox_holidays_cache
+    if _upstox_holidays_cache is not None:
+        return _upstox_holidays_cache
 
-    tz = pytz.timezone("Asia/Kolkata")
-    now = datetime.datetime.now(tz)
+    holidays: Dict[datetime.date, str] = {}
+    try:
+        import upstox_client
 
-    if now.weekday() >= 5:
-        return False
+        cfg = upstox_client.Configuration()
+        if settings.UPSTOX_DATA_TOKEN:
+            cfg.access_token = settings.UPSTOX_DATA_TOKEN
+        api = upstox_client.MarketHolidaysAndTimingsApi(upstox_client.ApiClient(cfg))
+        resp = api.get_holidays()
+        if getattr(resp, "data", None):
+            for h in resp.data:
+                if "NSE" in (getattr(h, "closed_exchanges", None) or []):
+                    raw_dt = getattr(h, "_date", None) or getattr(h, "date", None)
+                    desc = str(getattr(h, "description", "") or getattr(h, "holiday_type", "") or "NSE Exchange Holiday")
+                    if hasattr(raw_dt, "date"):
+                        holidays[raw_dt.date()] = desc
+                    elif isinstance(raw_dt, str):
+                        try:
+                            holidays[datetime.date.fromisoformat(raw_dt[:10])] = desc
+                        except Exception:
+                            pass
+    except Exception as e:
+        logger.debug(f"Upstox holidays check skipped: {e}")
 
-    market_start = now.replace(hour=9, minute=15, second=0, microsecond=0)
-    market_end = now.replace(hour=15, minute=30, second=0, microsecond=0)
-    if not (market_start <= now <= market_end):
-        return False
-
-    if _upstox_holidays_cache is None:
-        try:
-            import upstox_client
-            api = upstox_client.MarketHolidaysAndTimingsApi()
-            resp = api.get_holidays()
-            _upstox_holidays_cache = []
-            if getattr(resp, "data", None):
-                for h in resp.data:
-                    if "NSE" in getattr(h, "closed_exchanges", []):
-                        _upstox_holidays_cache.append(h._date.date())
-        except Exception as e:
-            logger.debug(f"Upstox holidays check skipped: {e}")
-            _upstox_holidays_cache = []
-
-    if now.date() in _upstox_holidays_cache:
-        return False
-
-    return True
+    _upstox_holidays_cache = holidays
+    return _upstox_holidays_cache
 
 
-def get_analysis_window() -> str:
+def _next_trading_day_start(ref_ist: datetime.datetime, holidays: Dict[datetime.date, str]) -> datetime.datetime:
+    """Finds the next NSE session start (09:15 IST) skipping weekends and exchange holidays."""
+    candidate = ref_ist.date()
+    ref_mins = ref_ist.hour * 60 + ref_ist.minute
+    # If today is a valid trading day before 09:15 IST, next open is today at 09:15 IST
+    if candidate.weekday() < 5 and candidate not in holidays and ref_mins < (9 * 60 + 15):
+        return IST.localize(datetime.datetime.combine(candidate, datetime.time(9, 15)))
+
+    candidate = candidate + datetime.timedelta(days=1)
+    for _ in range(15):
+        if candidate.weekday() < 5 and candidate not in holidays:
+            return IST.localize(datetime.datetime.combine(candidate, datetime.time(9, 15)))
+        candidate += datetime.timedelta(days=1)
+    return IST.localize(datetime.datetime.combine(candidate, datetime.time(9, 15)))
+
+
+def _last_trading_date(ref_ist: datetime.datetime, holidays: Dict[datetime.date, str]) -> datetime.date:
+    """Returns today if current day is a trading day (at/after open), otherwise most recent prior trading day."""
+    d = ref_ist.date()
+    ref_mins = ref_ist.hour * 60 + ref_ist.minute
+    if d.weekday() < 5 and d not in holidays and ref_mins >= (9 * 60 + 15):
+        return d
+    d -= datetime.timedelta(days=1)
+    for _ in range(15):
+        if d.weekday() < 5 and d not in holidays:
+            return d
+        d -= datetime.timedelta(days=1)
+    return d
+
+
+def get_market_session_context(now: Optional[datetime.datetime] = None) -> Dict[str, Any]:
+    """
+    Computes rich exchange-aware session metadata for NSE Equity & Equity Derivatives (F&O).
+    Per NSE circulars NSE/CMTR/74466 & NSE/FAOP/74467 (effective Aug 3, 2026) and broker MIS RMS schedules:
+      - Pre-open: 09:00-09:15 IST
+      - Continuous F&O data/exchange hours: 09:15-15:40 IST (Cash CAS runs 15:15-15:35 IST; F&O closes 15:40 IST)
+      - Closing embargo on fresh option buys: 15:05-15:15 IST (CLOSING_WINDOW — no new entries right before 15:15)
+      - Square-off only before broker RMS cutoff: 15:15-15:40 IST (SQUARE_OFF_ONLY — auto-exits ahead of 15:20 Groww / 15:25 Upstox RMS close & post-15:15 decay)
+    """
+    if now is None:
+        now_ist = datetime.datetime.now(IST)
+    elif now.tzinfo is None:
+        now_ist = IST.localize(now)
+    else:
+        now_ist = now.astimezone(IST)
+
+    holidays = _load_upstox_nse_holidays()
+    today_date = now_ist.date()
+    day_name = now_ist.strftime("%A")
+    mins = now_ist.hour * 60 + now_ist.minute
+    open_mins = 9 * 60 + 15
+    close_mins = 15 * 60 + 40
+
+    is_weekend = now_ist.weekday() >= 5
+    holiday_name = holidays.get(today_date)
+    is_holiday = holiday_name is not None and not is_weekend
+
+    is_open = False
+    new_entries_allowed = False
+    square_off_window = False
+    market_session = "POST_CLOSE"
+    session_note = ""
+
+    if is_weekend:
+        market_session = "WEEKEND"
+    elif is_holiday:
+        market_session = "EXCHANGE_HOLIDAY"
+    elif mins < 9 * 60:
+        market_session = "PRE_MARKET"
+    elif mins < open_mins:
+        market_session = "PRE_OPEN"
+    elif open_mins <= mins < 9 * 60 + 30:
+        market_session = "OPENING_DISCOVERY"
+        is_open = True
+        new_entries_allowed = True
+    elif 9 * 60 + 30 <= mins < 11 * 60 + 30:
+        market_session = "MORNING_TREND"
+        is_open = True
+        new_entries_allowed = True
+    elif 11 * 60 + 30 <= mins < 13 * 60 + 30:
+        market_session = "MIDDAY_CONSOLIDATION"
+        is_open = True
+        new_entries_allowed = True
+    elif 13 * 60 + 30 <= mins < 15 * 60 + 5:
+        market_session = "AFTERNOON_SESSION"
+        is_open = True
+        new_entries_allowed = True
+    elif 15 * 60 + 5 <= mins < 15 * 60 + 15:
+        market_session = "CLOSING_WINDOW"
+        is_open = True
+        new_entries_allowed = False
+    elif 15 * 60 + 15 <= mins < close_mins:
+        market_session = "SQUARE_OFF_ONLY"
+        is_open = True
+        new_entries_allowed = False
+        square_off_window = True
+    else:
+        market_session = "POST_CLOSE"
+
+    next_open_dt = _next_trading_day_start(now_ist, holidays)
+    last_trade_dt = _last_trading_date(now_ist, holidays)
+
+    if is_weekend:
+        session_note = (
+            f"NSE closed ({day_name} weekend). Showing last session ({last_trade_dt.isoformat()}) settle quotes; "
+            f"next session opens {next_open_dt.strftime('%a %d %b %Y %H:%M IST')}."
+        )
+    elif is_holiday:
+        session_note = (
+            f"NSE Exchange Holiday ({holiday_name}). Execution disabled; "
+            f"next session opens {next_open_dt.strftime('%a %d %b %Y %H:%M IST')}."
+        )
+    elif market_session in ("PRE_MARKET", "PRE_OPEN"):
+        mins_left = max(0, open_mins - mins)
+        session_note = f"{market_session.replace('_', ' ')} ({day_name}). Continuous trading opens in {mins_left}m at 09:15 IST."
+    elif market_session == "SQUARE_OFF_ONLY":
+        mins_left = max(0, close_mins - mins)
+        session_note = (
+            f"SQUARE-OFF ONLY (Cash CAS active; {mins_left}m to 15:40 F&O close). "
+            "All intraday positions auto-squared off at 15:15 ahead of Groww 15:20 / Upstox 15:25 RMS cutoff & decay."
+        )
+    elif is_open and not new_entries_allowed:
+        mins_to_sq = max(0, (15 * 60 + 15) - mins)
+        session_note = (
+            f"CLOSING EMBARGO ({mins_to_sq}m to 15:15 square-off). "
+            "New option entries blocked ahead of post-15:15 illiquidity, decay & broker RMS auto-close."
+        )
+    elif is_open:
+        mins_left = max(0, close_mins - mins)
+        session_note = f"Live NSE F&O session ({market_session.replace('_', ' ')}, {mins_left}m remaining until 15:40 IST close)."
+    else:
+        session_note = (
+            f"Post-Close ({day_name} {now_ist.strftime('%H:%M IST')}). F&O settled at 15:40 IST; "
+            f"next session opens {next_open_dt.strftime('%a %d %b %Y %H:%M IST')}."
+        )
+
+    return {
+        "ist_datetime": now_ist.isoformat(),
+        "trade_date": today_date.isoformat(),
+        "day_of_week": day_name,
+        "market_time": now_ist.strftime("%H:%M:%S"),
+        "is_weekend": is_weekend,
+        "is_holiday": is_holiday,
+        "holiday_name": holiday_name,
+        "is_market_open": is_open,
+        "market_session": market_session,
+        "new_entries_allowed": new_entries_allowed,
+        "square_off_window": square_off_window,
+        "minutes_since_open": (mins - open_mins) if is_open else None,
+        "minutes_to_close": max(0, close_mins - mins) if is_open else None,
+        "last_trading_date": last_trade_dt.isoformat(),
+        "next_market_open": next_open_dt.isoformat(),
+        "next_market_open_label": next_open_dt.strftime("%a %d %b %Y 09:15 IST"),
+        "session_note": session_note,
+    }
+
+
+def is_market_open(now: Optional[datetime.datetime] = None) -> bool:
+    """Checks if Indian NSE F&O markets are open (09:15 to 15:40 IST weekdays, excluding NSE holidays)."""
+    return bool(get_market_session_context(now)["is_market_open"])
+
+
+def get_analysis_window(now: Optional[datetime.datetime] = None) -> Optional[str]:
     """Returns scheduled pre/post market analysis window name if currently inside one."""
-    tz = pytz.timezone("Asia/Kolkata")
-    now = datetime.datetime.now(tz)
+    now_ist = datetime.datetime.now(IST) if now is None else (IST.localize(now) if now.tzinfo is None else now.astimezone(IST))
+    holidays = _load_upstox_nse_holidays()
 
-    if now.weekday() >= 5:
+    if now_ist.weekday() >= 5 or now_ist.date() in holidays:
         return None
-    if now.hour == 8 and 30 <= now.minute <= 59:
+    if now_ist.hour == 8 and 30 <= now_ist.minute <= 59:
         return "PRE_MARKET_830"
-    elif now.hour == 9 and now.minute == 14:
+    elif now_ist.hour == 9 and now_ist.minute == 14:
         return "PRE_MARKET_914"
-    elif now.hour == 19 and 0 <= now.minute <= 5:
+    elif now_ist.hour == 19 and 0 <= now_ist.minute <= 5:
         return "POST_MARKET_1900"
     return None
+
+
+def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Deterministically evaluates all 32 market intelligence dimensions from live telemetry.
+    Ensures summary_metrics.total_factors_evaluated is always 32 (never miscounted as 12)
+    and lagging macro inputs never veto live intraday breakouts/breakdowns.
+    """
+    indices = state_dict.get("indices", {})
+    nifty = indices.get("NIFTY50", {})
+    bank = indices.get("BANKNIFTY", {})
+    it_idx = indices.get("NIFTYIT", {})
+    vix = indices.get("INDIAVIX", {})
+    of = state_dict.get("orderflow", {})
+    opt = state_dict.get("options_data", {})
+    chain = (opt.get("chain") or {}).get("NIFTY") or {}
+    hw = state_dict.get("heavyweights") or {}
+    macro = state_dict.get("macro") or {}
+    inst = state_dict.get("institutional") or {}
+    prev_ohlc = (state_dict.get("prev_ohlc") or {}).get("NIFTY50") or {}
+    session_ctx = state_dict.get("session_context") or get_market_session_context()
+    is_open = bool(session_ctx.get("is_market_open"))
+
+    nifty_spot = float(nifty.get("ltp") or 0.0)
+    nifty_chg_pct = float(nifty.get("day_change_pct") or 0.0)
+    bank_chg_pct = float(bank.get("day_change_pct") or 0.0)
+    it_chg_pct = float(it_idx.get("day_change_pct") or 0.0)
+    vwap = float(nifty.get("vwap") or 0.0)
+    dist_vwap = float(nifty.get("dist_to_vwap") or (nifty_spot - vwap if nifty_spot and vwap else 0.0))
+    fut_ltp = float(nifty.get("futures_ltp") or 0.0)
+    fut_prem = float(nifty.get("futures_premium") or 0.0)
+    fut_vol = int(nifty.get("volume") or 0)
+    d_vol = int(nifty.get("delta_volume") or 0)
+    vix_ltp = float(vix.get("ltp") or 0.0)
+    vix_chg = float(vix.get("pct_change") or 0.0)
+
+    # Pick nearest ATM CE and PE contracts deterministically
+    atm_ce, atm_pe, atm_ce_key, atm_pe_key = {}, {}, "", ""
+    if nifty_spot > 0 and chain:
+        best_ce_d, best_pe_d = float("inf"), float("inf")
+        for ck, cv in chain.items():
+            digits = "".join(ch for ch in ck if ch.isdigit())
+            strike = float(digits) if digits else 0.0
+            diff = abs(strike - nifty_spot) if strike > 0 else float("inf")
+            if ck.endswith("CE") and diff < best_ce_d:
+                best_ce_d, atm_ce, atm_ce_key = diff, cv, ck
+            elif ck.endswith("PE") and diff < best_pe_d:
+                best_pe_d, atm_pe, atm_pe_key = diff, cv, ck
+
+    # Identify top CE/PE OI walls
+    top_ce_key, top_ce_oi, top_pe_key, top_pe_oi = "", 0, "", 0
+    for ck, cv in chain.items():
+        oi_val = int(cv.get("oi") or 0)
+        if ck.endswith("CE") and oi_val > top_ce_oi:
+            top_ce_key, top_ce_oi = ck, oi_val
+        elif ck.endswith("PE") and oi_val > top_pe_oi:
+            top_pe_key, top_pe_oi = ck, oi_val
+
+    def _f(
+        fid: int,
+        name: str,
+        category: str,
+        available: bool,
+        value: str,
+        evidence: str,
+        critical: bool = True,
+        stale: bool = False,
+    ) -> Dict[str, Any]:
+        status = "UNAVAILABLE" if not available else ("CONFLICTING" if stale else "AVAILABLE")
+        return {
+            "id": fid,
+            "name": name,
+            "category": category,
+            "status": status,
+            "value": value,
+            "evidence": evidence if available else "MISSING",
+            "critical": critical,
+            "stale": stale,
+        }
+
+    factors: list[Dict[str, Any]] = []
+    # A: Spot & Futures (1-5)
+    ev_spot = "BULLISH" if nifty_chg_pct >= 0.25 else ("BEARISH" if nifty_chg_pct <= -0.25 else "NEUTRAL")
+    factors.append(_f(1, "Nifty 50 Spot", "Spot & Futures", nifty_spot > 0, f"{nifty_spot:.2f} ({nifty_chg_pct:+.2f}%)", ev_spot, True))
+    ev_bn = "BULLISH" if bank_chg_pct >= 0.25 else ("BEARISH" if bank_chg_pct <= -0.25 else "NEUTRAL")
+    factors.append(_f(2, "BankNifty Spot", "Spot & Futures", float(bank.get("ltp") or 0) > 0, f"{float(bank.get('ltp') or 0):.2f} ({bank_chg_pct:+.2f}%)", ev_bn, True))
+
+    fair_carry = nifty_spot * 0.0035 if (nifty_spot > 0 and fut_prem > 25.0) else 0.0
+    adj_basis = fut_prem - fair_carry
+    ev_basis = "BULLISH" if adj_basis >= 12.0 else ("BEARISH" if adj_basis <= -12.0 else "NEUTRAL")
+    factors.append(_f(3, "Futures Cost-of-Carry Basis", "Spot & Futures", fut_ltp > 0, f"Prem {fut_prem:+.1f} (adj {adj_basis:+.1f})", ev_basis, True))
+
+    ev_vwap = "BULLISH" if dist_vwap >= 20.0 else ("BEARISH" if dist_vwap <= -20.0 else "NEUTRAL")
+    factors.append(_f(4, "VWAP Trend & Distance", "Spot & Futures", vwap > 0 and nifty_spot > 0, f"VWAP {vwap:.1f} ({dist_vwap:+.1f} pts)", ev_vwap, True))
+    ev_vol = "BULLISH" if (d_vol > 0 and nifty_chg_pct > 0) else ("BEARISH" if (d_vol > 0 and nifty_chg_pct < 0) else "NEUTRAL")
+    factors.append(_f(5, "Futures Volume & ΔVol", "Spot & Futures", fut_vol > 0, f"Vol {fut_vol/100000:.1f}L (Δ {d_vol:+d})", ev_vol, is_open))
+
+    # B: Options & Greeks (6-16)
+    ce_ltp = float(atm_ce.get("ltp") or 0.0)
+    pe_ltp = float(atm_pe.get("ltp") or 0.0)
+    ce_dltp = float(atm_ce.get("delta_ltp_1m") or 0.0)
+    pe_dltp = float(atm_pe.get("delta_ltp_1m") or 0.0)
+    factors.append(_f(6, f"ATM Call ({atm_ce_key or 'CE'})", "Options & Greeks", ce_ltp > 0, f"LTP ₹{ce_ltp:.2f} (Δ1m {ce_dltp:+.2f})", "BULLISH" if ce_dltp > 1.5 else ("BEARISH" if ce_dltp < -1.5 else "NEUTRAL"), True))
+    factors.append(_f(7, f"ATM Put ({atm_pe_key or 'PE'})", "Options & Greeks", pe_ltp > 0, f"LTP ₹{pe_ltp:.2f} (Δ1m {pe_dltp:+.2f})", "BEARISH" if pe_dltp > 1.5 else ("BULLISH" if pe_dltp < -1.5 else "NEUTRAL"), True))
+
+    call_wall_strike = float("".join(ch for ch in top_ce_key if ch.isdigit()) or 0)
+    put_wall_strike = float("".join(ch for ch in top_pe_key if ch.isdigit()) or 0)
+    ev_cw = "BEARISH" if (call_wall_strike > 0 and nifty_spot < call_wall_strike) else "NEUTRAL"
+    ev_pw = "BULLISH" if (put_wall_strike > 0 and nifty_spot > put_wall_strike) else "NEUTRAL"
+    factors.append(_f(8, "Overhead Call OI Wall", "Options & Greeks", bool(top_ce_key), f"{top_ce_key or 'N/A'} OI {top_ce_oi/1e6:.2f}M", ev_cw, False))
+    pe_doi = int(atm_pe.get("delta_oi") or 0)
+    ev_pw_flow = "BEARISH" if pe_doi < -50000 else ev_pw
+    factors.append(_f(9, "Put Wall & ATM ΔOI Flow", "Options & Greeks", bool(top_pe_key), f"{top_pe_key or 'N/A'} OI {top_pe_oi/1e6:.2f}M (ATM dOI {pe_doi:+,})", ev_pw_flow, False))
+
+    sample_opt = atm_pe if ev_spot == "BEARISH" else (atm_ce or atm_pe)
+    delta_v = float(sample_opt.get("delta") or 0.0)
+    factors.append(_f(10, "ATM Option Delta", "Options & Greeks", delta_v != 0.0, f"Delta {delta_v:+.3f}", ev_spot if delta_v != 0 else "NEUTRAL", False))
+
+    gex_val = float(opt.get("NIFTY_GEX") or 0.0)
+    ev_gex = "BULLISH" if gex_val > 1e10 and nifty_chg_pct > 0 else ("BEARISH" if gex_val < 0 else "NEUTRAL")
+    factors.append(_f(11, "Dealer Gamma Exposure (GEX)", "Options & Greeks", gex_val != 0.0, f"GEX {gex_val/1e9:.2f}B", ev_gex, False))
+    theta_v = float(sample_opt.get("theta") or 0.0)
+    factors.append(_f(12, "Option Theta Decay", "Options & Greeks", theta_v != 0.0, f"Theta {theta_v:.2f}/day", "NEUTRAL", False))
+    vega_v = float(sample_opt.get("vega") or 0.0)
+    factors.append(_f(13, "Option Vega Sensitivity", "Options & Greeks", vega_v != 0.0, f"Vega {vega_v:.2f}", "NEUTRAL", False))
+    iv_v = float(sample_opt.get("iv") or 0.0)
+    factors.append(_f(14, "Implied Volatility (ATM IV)", "Options & Greeks", iv_v > 0.0, f"IV {iv_v:.2f}%", "NEUTRAL", False))
+
+    pcr_val = float(of.get("NIFTY_PCR") or 0.0)
+    ev_pcr = "BEARISH" if 0 < pcr_val <= 0.78 else ("BULLISH" if pcr_val >= 1.15 else "NEUTRAL")
+    factors.append(_f(15, "Nifty Put-Call Ratio (PCR)", "Options & Greeks", pcr_val > 0.0, f"PCR {pcr_val:.3f}", ev_pcr, True))
+
+    maxpain = float(opt.get("NIFTY_MAXPAIN") or 0.0)
+    ev_mp = "BEARISH" if (maxpain > 0 and nifty_spot < maxpain - 50) else ("BULLISH" if (maxpain > 0 and nifty_spot > maxpain + 50) else "NEUTRAL")
+    factors.append(_f(16, "Max Pain Strike Anchor", "Options & Greeks", maxpain > 0.0, f"MaxPain {maxpain:.0f} (Spot {nifty_spot - maxpain:+.0f})", ev_mp, False))
+
+    # C: Orderflow & Microstructure (17-20)
+    tbq = int(sample_opt.get("tbq") or 0)
+    tsq = int(sample_opt.get("tsq") or 0)
+    obi = (tbq / tsq) if tsq > 0 else float((hw.get("HDFCBANK") or {}).get("imbalance") or 1.0)
+    has_depth = (tbq + tsq) > 0
+    factors.append(_f(17, "Level 2 Queue Depth", "Orderflow", has_depth or not is_open, f"TBQ {tbq:,} / TSQ {tsq:,}", "NEUTRAL", False))
+    ev_obi = "BULLISH" if obi > 1.2 else ("BEARISH" if obi < 0.8 else "NEUTRAL")
+    factors.append(_f(18, "Order Book Imbalance (OBI)", "Orderflow", obi > 0, f"OBI {obi:.2f}x", ev_obi, False))
+
+    cvd = int(of.get("NIFTY_CVD") or 0)
+    dcvd = int(of.get("delta_nifty_cvd_1m") or 0)
+    ev_cvd = "BULLISH" if (cvd > 1000 or dcvd > 500) else ("BEARISH" if (cvd < -1000 or dcvd < -500) else "NEUTRAL")
+    factors.append(_f(19, "Cumulative Volume Delta (CVD)", "Orderflow", "NIFTY_CVD" in of, f"CVD {cvd:+,} (1m {dcvd:+,})", ev_cvd, is_open))
+
+    spread = float(sample_opt.get("bid_ask_spread") or 0.0)
+    bid = float(sample_opt.get("bid") or 0.0)
+    ask = float(sample_opt.get("ask") or 0.0)
+    factors.append(_f(20, "ATM Bid-Ask Spread", "Orderflow", (bid > 0 and ask > 0) or not is_open, f"Bid ₹{bid:.2f}/Ask ₹{ask:.2f} (sprd {spread:.2f})", "NEUTRAL", False))
+
+    # D: Breadth & Heavyweights (21-26)
+    hw_items = list(hw.values())
+    adv_hw = sum(1 for v in hw_items if float(v.get("day_change_pct") or 0) > 0.15)
+    dec_hw = sum(1 for v in hw_items if float(v.get("day_change_pct") or 0) < -0.15)
+    ev_hw = "BULLISH" if adv_hw >= dec_hw + 5 else ("BEARISH" if dec_hw >= adv_hw + 5 else "NEUTRAL")
+    factors.append(_f(21, "Heavyweights Constituent Flow", "Breadth", len(hw_items) >= 5, f"{len(hw_items)}/27 ({adv_hw} Up / {dec_hw} Down)", ev_hw, True))
+    avg_hw_imb = sum(float(v.get("imbalance") or 1.0) for v in hw_items[:8]) / max(1, len(hw_items[:8]))
+    factors.append(_f(22, "Heavyweights Depth Imbalance", "Breadth", len(hw_items) > 0, f"Top8 Avg OBI {avg_hw_imb:.2f}x", "BULLISH" if avg_hw_imb > 1.25 else ("BEARISH" if avg_hw_imb < 0.8 else "NEUTRAL"), False))
+
+    ad_ratio = float(of.get("AD_RATIO") or 0.0)
+    ad_adv = of.get("AD_ADVANCES") or 0
+    ad_dec = of.get("AD_DECLINES") or 0
+    ev_ad = "BULLISH" if ad_ratio >= 1.8 else ("BEARISH" if 0 < ad_ratio <= 0.55 else "NEUTRAL")
+    factors.append(_f(23, "Nifty 50 A/D Ratio", "Breadth", ad_ratio > 0.0, f"A/D {ad_ratio:.2f} ({ad_adv}/{ad_dec})", ev_ad, True))
+
+    ev_sec = "BULLISH" if (bank_chg_pct > 0.2 and it_chg_pct > 0.2) else ("BEARISH" if (bank_chg_pct < -0.2 and it_chg_pct < -0.2) else "NEUTRAL")
+    factors.append(_f(24, "Sectoral Synergy (Bank vs IT)", "Breadth", float(it_idx.get("ltp") or 0) > 0, f"Bank {bank_chg_pct:+.2f}% | IT {it_chg_pct:+.2f}%", ev_sec, True))
+    ev_vix = "BEARISH" if (vix_ltp > 18 and vix_chg > 4) else ("BULLISH" if (vix_chg < -4 and nifty_chg_pct > 0.3) else "NEUTRAL")
+    factors.append(_f(25, "India VIX Volatility", "Breadth", vix_ltp > 0, f"VIX {vix_ltp:.2f} ({vix_chg:+.2f}%)", ev_vix, False))
+
+    pdh = float(prev_ohlc.get("pdh") or prev_ohlc.get("high") or 0.0)
+    pdl = float(prev_ohlc.get("pdl") or prev_ohlc.get("low") or 0.0)
+    ev_pd = "BULLISH" if (pdh > 0 and nifty_spot > pdh) else ("BEARISH" if (pdl > 0 and nifty_spot < pdl) else "NEUTRAL")
+    factors.append(_f(26, "PDH / PDL Structural Level", "Breadth", pdh > 0 and pdl > 0, f"PDH {pdh:.1f} | PDL {pdl:.1f}", ev_pd, True))
+
+    # E: Global Macro, News & Institutional (27-32) — marked non-critical for intraday execution gating
+    gift = macro.get("GIFT_NIFTY")
+    gift_chg = float(macro.get("GIFT_NIFTY_change") or 0.0)
+    ev_gift = "BULLISH" if gift_chg > 35 else ("BEARISH" if gift_chg < -35 else "NEUTRAL")
+    factors.append(_f(27, "GIFT Nifty Benchmark", "Macro & News", gift is not None, f"GIFT {gift} ({gift_chg:+.1f})" if gift else "Pending", ev_gift, False))
+    dxy = macro.get("DXY")
+    factors.append(_f(28, "US Dollar Index (DXY)", "Macro & News", dxy is not None, f"DXY {dxy:.2f}" if dxy else "Pending", "NEUTRAL", False))
+    crude = macro.get("CRUDE")
+    factors.append(_f(29, "Brent Crude Oil", "Macro & News", crude is not None, f"${crude:.2f}" if crude else "Pending", "NEUTRAL", False))
+    us10y = macro.get("BOND_10Y")
+    factors.append(_f(30, "US 10Y Treasury Yield", "Macro & News", us10y is not None, f"{us10y:.2f}%" if us10y else "Pending", "NEUTRAL", False))
+    all_news = list(state_dict.get("indian_news") or []) + list(state_dict.get("breaking_news") or [])
+    factors.append(_f(31, "Live Financial Headlines", "Macro & News", len(all_news) > 0, f"{len(all_news)} headlines ingested", "NEUTRAL", False))
+
+    fii_net = inst.get("fii_net_crores") if inst.get("fii_net_crores") is not None else inst.get("fii_cash")
+    dii_net = inst.get("dii_net_crores") if inst.get("dii_net_crores") is not None else inst.get("dii_cash")
+    ev_fii = "BULLISH" if (fii_net or 0) > 500 else ("BEARISH" if (fii_net or 0) < -500 else "NEUTRAL")
+    factors.append(_f(32, "FII/DII Cash Flow (Lagging EOD)", "Macro & News", fii_net is not None, f"FII {fii_net:+.0f}Cr / DII {(dii_net or 0):+.0f}Cr ({inst.get('date', 'N/A')})" if fii_net is not None else "Pending", ev_fii, False, stale=True))
+
+    available = sum(1 for x in factors if x["status"] == "AVAILABLE")
+    conflicting = sum(1 for x in factors if x["status"] == "CONFLICTING")
+    unavailable = sum(1 for x in factors if x["status"] == "UNAVAILABLE")
+    bullish = sum(1 for x in factors if x["evidence"] == "BULLISH")
+    bearish = sum(1 for x in factors if x["evidence"] == "BEARISH")
+    neutral = sum(1 for x in factors if x["evidence"] in ("NEUTRAL", "MISSING"))
+    hard_unavail = sum(1 for x in factors if x["critical"] and x["status"] == "UNAVAILABLE")
+    directional_votes = bullish + bearish
+    net_alignment_pct = round((max(bullish, bearish) / max(1, directional_votes)) * 100.0, 1) if directional_votes else 0.0
+    dominant_bias = "BULLISH" if bullish > bearish + 1 else ("BEARISH" if bearish > bullish + 1 else "NEUTRAL")
+
+    return {
+        "summary_metrics": {
+            "total_factors_evaluated": len(factors),
+            "available_count": available,
+            "conflicting_count": conflicting,
+            "unavailable_count": unavailable,
+            "bullish_count": bullish,
+            "bearish_count": bearish,
+            "neutral_count": neutral,
+            "critical_failures": hard_unavail,
+            "net_alignment_pct": net_alignment_pct,
+            "dominant_bias": dominant_bias,
+            "session_status": session_ctx.get("market_session"),
+        },
+        "factors": factors,
+    }
+
+
+def build_closed_session_fallback_decision(
+    state_dict: Dict[str, Any],
+    exec_state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Synthesizes an authoritative, zero-stale situational MARKET_CLOSED briefing
+    whenever markets are closed (weekend/holiday/pre-open/post-close) or during embargo,
+    so the UI never displays stale prior-day HOLD decisions under today's clock.
+    """
+    session_ctx = (state_dict or {}).get("session_context") or get_market_session_context()
+    indices = (state_dict or {}).get("indices", {})
+    nifty = indices.get("NIFTY50", {})
+    bank = indices.get("BANKNIFTY", {})
+    vix = indices.get("INDIAVIX", {})
+    macro = (state_dict or {}).get("macro", {}) or {}
+    of = (state_dict or {}).get("orderflow", {}) or {}
+    prev_ohlc = ((state_dict or {}).get("prev_ohlc") or {}).get("NIFTY50") or {}
+    scorecard = (state_dict or {}).get("factor_scorecard") or compute_32_factor_audit(state_dict or {"session_context": session_ctx})
+
+    n_ltp = float(nifty.get("ltp") or 0.0)
+    n_chg = float(nifty.get("day_change_pct") or 0.0)
+    bn_ltp = float(bank.get("ltp") or 0.0)
+    vix_ltp = float(vix.get("ltp") or 0.0)
+    gift = macro.get("GIFT_NIFTY")
+    pcr = float(of.get("NIFTY_PCR") or 0.0)
+    summary = scorecard.get("summary_metrics", {})
+    dominant_bias = summary.get("dominant_bias", "NEUTRAL")
+    align_pct = float(summary.get("net_alignment_pct") or 0.0)
+    market_session = session_ctx.get("market_session", "POST_CLOSE")
+    day_name = session_ctx.get("day_of_week", "")
+    last_td = session_ctx.get("last_trading_date", "")
+    next_open_lbl = session_ctx.get("next_market_open_label", "next 09:15 IST")
+
+    spot_str = f"₹{n_ltp:,.2f} ({n_chg:+.2f}%)" if n_ltp > 0 else "Unavailable"
+    bn_str = f"₹{bn_ltp:,.2f}" if bn_ltp > 0 else "N/A"
+    vix_str = f"{vix_ltp:.2f}" if vix_ltp > 0 else "N/A"
+    gift_str = f" | GIFT Nifty: {gift}" if gift else ""
+    pdh = prev_ohlc.get("pdh") or prev_ohlc.get("high")
+    pdl = prev_ohlc.get("pdl") or prev_ohlc.get("low")
+    lvl_str = f" | Prev Session PDH/PDL: {pdh:.1f}/{pdl:.1f}" if (pdh and pdl) else ""
+
+    reason = (
+        f"[{market_session} — {day_name} {session_ctx.get('trade_date')}] {session_ctx.get('session_note')} "
+        f"Last settle snapshot ({last_td}): Nifty {spot_str}, BankNifty {bn_str}, VIX {vix_str}, PCR {pcr:.2f}{gift_str}{lvl_str}. "
+        f"Structural bias from {last_td} close: {dominant_bias} ({align_pct:.0f}% alignment across 32 dimensions). "
+        f"New trade entries are locked until {next_open_lbl}."
+    )
+
+    open_pos = (exec_state or {}).get("open_positions") or {}
+    return {
+        "decision_id": f"DEC_CLOSED_{session_ctx.get('trade_date', '').replace('-', '')}_{session_ctx.get('market_time', '000000').replace(':', '')}",
+        "timestamp": session_ctx.get("ist_datetime"),
+        "trade_date": session_ctx.get("trade_date"),
+        "day_of_week": day_name,
+        "market_session": market_session,
+        "instrument": "NIFTY50",
+        "timeframe": "1m",
+        "action": "MARKET_CLOSED",
+        "direction": dominant_bias,
+        "setup": f"SESSION_{market_session}",
+        "symbol": "",
+        "lots": 0,
+        "qty": 0,
+        "confidence": 0,
+        "direction_confidence": round(align_pct) if n_ltp > 0 else 0,
+        "setup_confidence": 0,
+        "entry_confidence": 0,
+        "provider": "session_guard",
+        "reason": reason,
+        "factor_audit": scorecard,
+        "risk_controls": {
+            "execution_authorized": False,
+            "max_lots_permitted": 0,
+            "min_confidence_required": int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78),
+            "market_session": market_session,
+            "new_entries_allowed": False,
+            "open_positions_count": len(open_pos),
+            "block_reasons": [f"MARKET_CLOSED:{market_session}"],
+        },
+    }
+
+
+def _to_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    return default
+
+
+def is_decision_stale_for_session(
+    decision: Optional[Dict[str, Any]],
+    session_ctx: Dict[str, Any],
+    has_open_positions: bool = False,
+) -> bool:
+    """
+    Returns True if a cached decision in Redis does not match the current NSE session/date
+    or violates live flat-vs-open semantics (e.g., Friday's HOLD shown on Saturday/Sunday).
+    """
+    if not decision or not isinstance(decision, dict):
+        return True
+    action = str(decision.get("action") or "").upper()
+    if not action:
+        return True
+
+    dec_date = str(decision.get("trade_date") or (decision.get("timestamp") or "")[:10] or "")
+    cur_date = str(session_ctx.get("trade_date") or "")
+    cur_session = str(session_ctx.get("market_session") or "")
+    dec_session = str(decision.get("market_session") or "")
+    is_open = bool(session_ctx.get("is_market_open", False))
+
+    if not is_open:
+        # Intraday directional actions are NEVER valid to display when market is closed
+        if action in ("HOLD", "OBSERVE", "ENTER_CALL", "ENTER_PUT", "BUY", "EXIT", "REDUCE", "SELL"):
+            return True
+        if cur_date and dec_date != cur_date:
+            return True
+        if dec_session and cur_session and dec_session != cur_session:
+            return True
+        return False
+
+    # During live trading session: expire yesterday's/closed decisions immediately
+    if action in ("MARKET_CLOSED", "ANALYSIS"):
+        return True
+    if cur_date and dec_date and dec_date != cur_date:
+        return True
+    if action == "HOLD" and not has_open_positions:
+        return True
+    return False
+
+
+def build_session_metrics_payload(session_ctx: Dict[str, Any], feed_status: Dict[str, Any], now_ts: float) -> Dict[str, Any]:
+    last_poll_ts = feed_status.get("last_poll_ts")
+    age_sec = round(max(0.0, now_ts - float(last_poll_ts)), 1) if last_poll_ts else None
+    return {
+        "session": session_ctx,
+        "data_age_seconds": age_sec,
+        "feed_live": bool(age_sec is not None and age_sec <= 90.0),
+    }
 
 
 class StateBuilder:
@@ -299,9 +827,9 @@ class StateBuilder:
                 },
             }
 
-            tz = pytz.timezone("Asia/Kolkata")
-            market_time = datetime.datetime.now(tz).strftime("%H:%M:%S")
-            market_open = is_market_open()
+            session_ctx = get_market_session_context()
+            market_time = session_ctx["market_time"]
+            market_open = session_ctx["is_market_open"]
 
             # 7. Option Chain (ATM ± 20 Strikes)
             option_chain: Dict[str, Dict[str, Any]] = {"NIFTY": {}, "BANKNIFTY": {}}
@@ -371,11 +899,19 @@ class StateBuilder:
             latest_analysis = json.loads(analysis_raw) if analysis_raw else []
 
             multi_day_memory = await self.memory_engine.get_multi_day_context()
+            last_poll_ts = feed_status.get("last_poll_ts")
+            data_age_sec = round(max(0.0, now_ts - float(last_poll_ts)), 1) if last_poll_ts else None
 
             state: Dict[str, Any] = {
                 "market_time": market_time,
+                "ist_datetime": session_ctx["ist_datetime"],
+                "market_date": session_ctx["trade_date"],
+                "day_of_week": session_ctx["day_of_week"],
                 "timestamp": now_ts,
                 "is_market_open": market_open,
+                "market_session": session_ctx["market_session"],
+                "new_entries_allowed": session_ctx["new_entries_allowed"],
+                "session_context": session_ctx,
                 "analysis_window": get_analysis_window(),
                 "latest_analysis_context": latest_analysis,
                 "multi_day_memory": multi_day_memory,
@@ -383,7 +919,8 @@ class StateBuilder:
                     "redis_connected": redis_db.is_connected,
                     "upstox_ws": upstox_status,
                     "live_poller": feed_status.get("primary_feed", "NSE_OFFICIAL + GROWW + YAHOO"),
-                    "last_poll_ts": feed_status.get("last_poll_ts"),
+                    "last_poll_ts": last_poll_ts,
+                    "data_age_seconds": data_age_sec,
                     "nifty_source": nifty_tick.get("source", "offline"),
                     "vix_source": vix_tick.get("source", "offline"),
                     "llm_status": llm_status,
@@ -476,6 +1013,7 @@ class StateBuilder:
 
             rag_context = self.rag_engine.search_similar_regimes(state)
             state["quant_rag_context"] = rag_context
+            state["factor_scorecard"] = compute_32_factor_audit(state)
             self.prev_state = state
             self._history_snapshots.append((now_ts, state))
             return state
@@ -566,11 +1104,26 @@ class StateBuilder:
                 "summary_metrics": (previous_decision.get("factor_audit") or {}).get("summary_metrics"),
             }
 
+        session_ctx = state_dict.get("session_context") or get_market_session_context()
+        scorecard_summary = (state_dict.get("factor_scorecard") or {}).get("summary_metrics") or {}
+        min_conf = (
+            90
+            if str(getattr(settings, "TRADING_MODE", "PAPER")).upper() == "LIVE"
+            else max(70, int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78))
+        )
+
         market_part_b = {
             "market_time": state_dict.get("market_time"),
+            "ist_datetime": state_dict.get("ist_datetime") or session_ctx.get("ist_datetime"),
+            "market_date": state_dict.get("market_date") or session_ctx.get("trade_date"),
+            "day_of_week": state_dict.get("day_of_week") or session_ctx.get("day_of_week"),
             "timestamp": state_dict.get("timestamp"),
             "is_market_open": state_dict.get("is_market_open"),
+            "market_session": state_dict.get("market_session") or session_ctx.get("market_session"),
+            "new_entries_allowed": state_dict.get("new_entries_allowed", session_ctx.get("new_entries_allowed")),
+            "session_context": session_ctx,
             "analysis_window": state_dict.get("analysis_window"),
+            "factor_scorecard_summary": scorecard_summary,
             "indices": state_dict.get("indices", {}),
             "orderflow": state_dict.get("orderflow", {}),
             "options_exposure": {
@@ -590,60 +1143,103 @@ class StateBuilder:
             "breaking_news": _compact_news(state_dict.get("breaking_news"), 3),
         }
 
+        exec_part_c = execution_state or {
+            "open_positions": state_dict.get("portfolio", {}),
+            "capital_available": getattr(settings, "MAX_CAPITAL", 50000),
+            "trades_executed_today": 0,
+            "max_daily_trades": 3,
+            "cooldown_remaining_seconds": 0,
+        }
+
         payload = {
             "part_a_previous_decision": compact_prev,
             "part_b_current_market_state": market_part_b,
-            "part_c_current_execution_state": execution_state
-            or {
-                "open_positions": state_dict.get("portfolio", {}),
-                "capital_available": getattr(settings, "MAX_CAPITAL", 50000),
-                "trades_executed_today": 0,
-                "max_daily_trades": 3,
-                "cooldown_remaining_seconds": 0,
-            },
+            "part_c_current_execution_state": exec_part_c,
             "part_d_cognitive_instructions": {
-                "continuity_rule": "Cite exact regime shift or metric delta vs part_a_previous_decision before altering conviction or action.",
-                "audit_rule": "Audit all 32 market dimensions in factor_audit (available/conflicting/unavailable) before emitting a decision.",
-                "patience_rule": "The 60s re-evaluation loop is an audit heartbeat, not an obligation to trade. Default to OBSERVE or HOLD unless >90% alignment holds.",
+                "continuity_rule": "Cite exact regime shift, session change, or metric delta vs part_a_previous_decision before altering conviction or action.",
+                "audit_rule": "Verify against factor_scorecard_summary (32 dimensions evaluated on server). Keep total_factors_evaluated=32.",
+                "patience_rule": (
+                    f"The 60s re-evaluation loop is an audit heartbeat, not an obligation to trade. Default to OBSERVE when flat unless >= {min_conf}% multi-factor alignment holds and new_entries_allowed is true."
+                ),
+                "hold_vs_observe_rule": (
+                    "STRICT: Output HOLD ONLY when open_positions in part_c is non-empty. When flat (0 open positions), output OBSERVE (during market hours) or MARKET_CLOSED/ANALYSIS (when market is closed)."
+                ),
+                "confidence_separation_rule": (
+                    "Provide separate integer scores (0-100): direction_confidence (structural directional edge), setup_confidence (option/VWAP/OI setup quality), and entry_confidence (executability right now — MUST be 0 if closed, closing embargo, or cooldown > 0)."
+                ),
             },
         }
         return json.dumps(payload, separators=(",", ":"))
 
-    async def get_system_prompt(self, is_open: bool = True, analysis_window: str = None) -> str:
-        """Returns the system prompt instructing the LLM on market regime, patience rules, and Contract 1 schema."""
+    async def get_system_prompt(
+        self,
+        is_open: bool = True,
+        analysis_window: str = None,
+        session_ctx: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Returns the context-aware system prompt tuned to exact NSE session phase and Contract 1 schema."""
+        ctx = session_ctx or get_market_session_context()
+        market_session = ctx.get("market_session", "POST_CLOSE" if not is_open else "AFTERNOON_SESSION")
+        day_name = ctx.get("day_of_week", "")
+        trade_date = ctx.get("trade_date", "")
+        last_td = ctx.get("last_trading_date", "")
+        next_open = ctx.get("next_market_open_label", "next 09:15 IST")
+        mins_to_close = ctx.get("minutes_to_close")
+
         if analysis_window:
             return (
                 f"You are an elite quantitative macro-analyst AI specializing in Indian Markets (Nifty/BankNifty). "
-                f"The current market phase is {analysis_window}. Analyze FII/DII data, global macro indices, breaking news, heavyweights, and option chain positioning (GEX/MaxPain). "
+                f"Today is {day_name}, {trade_date}. Current scheduled phase: {analysis_window} (session: {market_session}). "
+                f"Analyze FII/DII data, global macro indices, breaking news, heavyweights, and option chain positioning (GEX/MaxPain). Next open: {next_open}. "
                 "Output EXACTLY one valid JSON object matching this schema with NO markdown fences:\n"
-                '{"decision_id":"DEC_PREMARKET","action":"ANALYSIS","direction":"NEUTRAL","setup":"PRE_MARKET_PREP","symbol":"MACRO","lots":0,"confidence":100,"reason":"<detailed quantitative analysis>"}'
+                '{"decision_id":"DEC_PREMARKET","action":"ANALYSIS","direction":"NEUTRAL","setup":"PRE_MARKET_PREP","symbol":"","lots":0,"confidence":0,"direction_confidence":60,"setup_confidence":0,"entry_confidence":0,"reason":"<detailed quantitative pre/post-market briefing>"}'
             )
         elif not is_open:
             return (
-                "You are an elite quantitative macro-analyst AI specializing in Indian Markets (Nifty/BankNifty). "
-                "The market is currently CLOSED. Analyze post-market/pre-market data in the state JSON (FII/DII, global macros, GIFT Nifty, news, heavyweights, option positioning) to form a bias for tomorrow. "
+                "You are an elite quantitative macro-analyst AI specializing in Indian Markets (Nifty/BankNifty).\n"
+                f"CRITICAL SESSION CONTEXT: Today is {day_name}, {trade_date}. Current phase: {market_session}. "
+                f"NSE Equity & Derivatives markets are CURRENTLY CLOSED (last settle date: {last_td}; next session opens: {next_open}).\n"
+                "NEVER output ENTER_CALL, ENTER_PUT, or HOLD while the market is closed. Quotes in state_dict reflect the last settled session plus live global cues (GIFT Nifty, DXY, Crude, US10Y, News).\n"
+                "Summarize closing market structure, key PDH/PDL/MaxPain levels, and overnight global bias for the next open.\n"
                 "Output EXACTLY one valid JSON object with NO markdown fences:\n"
-                '{"decision_id":"DEC_AFTERHOURS","action":"ANALYSIS","direction":"NEUTRAL","setup":"POST_MARKET_REVIEW","symbol":"MARKET_CLOSED","lots":0,"confidence":85,"reason":"<high-impact analytical narrative summarizing key drivers for tomorrow>"}'
+                f'{{"decision_id":"DEC_CLOSED","action":"MARKET_CLOSED","direction":"BULLISH|BEARISH|NEUTRAL","setup":"SESSION_{market_session}","symbol":"","lots":0,"confidence":0,"direction_confidence":<0-100>,"setup_confidence":0,"entry_confidence":0,"reason":"<clear weekend/after-hours/holiday briefing citing {day_name} {trade_date}, {last_td} close levels, global cues, and {next_open} outlook>"}}'
             )
 
         min_conf = 90 if str(getattr(settings, "TRADING_MODE", "PAPER")).upper() == "LIVE" else max(70, int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78))
+        new_entries_allowed = bool(ctx.get("new_entries_allowed", True))
+        phase_directive = ""
+        if not new_entries_allowed:
+            phase_directive = (
+                f"\nCLOSING / SQUARE-OFF EMBARGO ACTIVE ({market_session}, ~{mins_to_close}m to 15:40 IST F&O close):\n"
+                "- New option entries (ENTER_CALL / ENTER_PUT) are STRICTLY DISABLED from 15:05 IST onward to avoid post-15:15 Cash CAS illiquidity, theta decay, and 15:20-15:25 broker MIS RMS auto square-off.\n"
+                "- If part_c open_positions is empty, you MUST output action='OBSERVE' and entry_confidence=0 (you may still set honest direction_confidence for structural analysis).\n"
+                "- If holding an open position, prioritize EXIT/square-off cleanly before 15:15 IST.\n"
+            )
+        elif market_session == "OPENING_DISCOVERY":
+            phase_directive = (
+                "\nOPENING DISCOVERY WINDOW (09:15-09:30 IST): Avoid chasing wide opening-bell spikes; verify VWAP & breadth alignment cleanly before committing lots.\n"
+            )
+
         return (
             "You are an elite institutional quantitative reasoning engine specializing in Indian Index Options (Nifty 50 and Bank Nifty).\n"
+            f"SESSION CONTEXT: Today is {day_name}, {trade_date} | Phase: {market_session} | Mins to 15:40 F&O Close: {mins_to_close} | Entries Allowed: {new_entries_allowed}.\n"
             "CORE DIRECTIVE: Discipline != Paralysis. Stay 'OBSERVE' during directionless range/chop around VWAP, "
-            f"and ACT decisively with ENTER_CALL or ENTER_PUT (1-3 high-conviction trades/day) whenever directional alignment reaches >= {min_conf}%.\n"
+            f"and ACT decisively with ENTER_CALL or ENTER_PUT (1-3 high-conviction trades/day) whenever directional & timing alignment reaches >= {min_conf}% and Entries Allowed is True."
+            f"{phase_directive}\n"
             "INDIAN MARKET CALIBRATION:\n"
             "- Monthly Nifty/BankNifty Futures carry ~0.35%-0.45% (~90-125 pts) baseline cost-of-carry; treat tightening/widening basis change as the signal, NOT raw positive points as bullish.\n"
             "- Yesterday's EOD FII cash (`FII_DII_DATA`) is a lagging contextual factor (`critical: false`): NEVER veto a live -0.6%+ intraday breakdown solely because yesterday's FII figure was net positive.\n"
             "- Orderly trend breakdowns/breakouts often occur with flat/drifting VIX (`14-18`). Strong Spot vs VWAP + PDL/PDH break + broad Heavyweight alignment + negative/positive CVD + skewed A/D (<0.45 or >2.0) is sufficient for conviction >= 80%.\n"
+            "- ONLY output 'HOLD' if part_c_current_execution_state.open_positions has an active position! When flat (0 open positions), output 'OBSERVE'.\n"
             "- When triggering ENTER_CALL or ENTER_PUT, set `symbol` to the nearest liquid ATM contract e.g. `OPT:NIFTY:<ATM_STRIKE>PE` or `OPT:NIFTY:<ATM_STRIKE>CE` and `lots` >= 1.\n"
             "RULE 1 (CONTINUITY): Compare part_b_current_market_state against part_a_previous_decision and state what changed.\n"
             "RULE 2 (CONTRACT 1 JSON): Output STRICTLY ONE valid JSON object (no markdown fences) with these keys:\n"
             '{"decision_id":"DEC_<HHMMSS>","timestamp":"<IST_ISO>","instrument":"NIFTY50|BANKNIFTY","timeframe":"1m",'
             '"action":"OBSERVE|ENTER_CALL|ENTER_PUT|HOLD|EXIT|NO_TRADE|REDUCE|CLOSE_ALL",'
             '"direction":"BULLISH|BEARISH|NEUTRAL","setup":"<setup_tag>","symbol":"<OPT:NIFTY:25600PE or empty>",'
-            '"lots":<int>,"confidence":<0-100>,'
-            '"reason":"<concise institutional synthesis citing spot, vwap, futures delta, pcr, cvd, heavyweights, gex, vix, and delta vs prev decision>",'
+            '"lots":<int>,"confidence":<0-100>,"direction_confidence":<0-100>,"setup_confidence":<0-100>,"entry_confidence":<0-100>,'
+            '"reason":"<concise institutional synthesis citing spot, vwap, futures delta, pcr, cvd, heavyweights, gex, vix, session phase, and delta vs prev decision>",'
             '"factor_audit":{"summary_metrics":{"total_factors_evaluated":32,"available_count":<int>,"conflicting_count":<int>,"unavailable_count":<int>,"bullish_count":<int>,"bearish_count":<int>,"neutral_count":<int>,"critical_failures":<int>},'
             '"factors":[{"id":1,"name":"Nifty Spot","category":"Spot & Futures","status":"AVAILABLE|CONFLICTING|UNAVAILABLE","value":"<str>","evidence":"BULLISH|BEARISH|NEUTRAL|MISSING","critical":true},...]}}\n'
-            "Include the top 8-10 decisive factors in factor_audit.factors covering Spot, Futures Basis, VWAP, ATM Options/OI/Greeks, PCR/CVD/A-D, GEX/VIX, Heavyweights, Macro/FII-DII, Multi-Day Anchors, and Quant RAG while counting all 32 evaluated dimensions in summary_metrics. Mark lagging/secondary macro cues `critical: false`."
+            "Use factor_scorecard_summary from part_b for all 32 evaluated dimensions and list the top 8-10 decisive factors in factor_audit.factors (Python merges the complete 32-factor matrix). Mark lagging/secondary macro cues `critical: false`."
         )

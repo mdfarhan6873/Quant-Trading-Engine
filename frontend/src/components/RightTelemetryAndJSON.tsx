@@ -74,14 +74,14 @@ export function RightTelemetryAndJSON({
   };
 
   return (
-    <aside className="w-full flex flex-col bg-[#0D121D] border-l border-[#1E2638] h-full overflow-hidden select-none font-mono">
-      <div className="h-9 px-3 bg-[#0A0E17] border-b border-[#1E2638] flex items-center justify-between text-xs shrink-0">
+    <aside className="w-full flex flex-col bg-white border-l border-slate-200 h-full overflow-hidden select-none font-mono">
+      <div className="h-9 px-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs shrink-0">
         <div className="flex items-center gap-1">
           <button
             onClick={() => setMainTab("json")}
             className={`px-2.5 py-1 rounded text-[11px] font-bold tracking-wider flex items-center gap-1.5 transition-colors ${mainTab === "json"
-              ? "bg-[#161F30] text-cyan-300 border-b-2 border-cyan-400"
-              : "text-slate-400 hover:text-slate-200"
+              ? "bg-white text-sky-700 border-b-2 border-sky-600 shadow-2xs"
+              : "text-slate-500 hover:text-slate-900"
               }`}
           >
             <FileCode size={12} />
@@ -91,13 +91,13 @@ export function RightTelemetryAndJSON({
           <button
             onClick={() => setMainTab("health")}
             className={`px-2.5 py-1 rounded text-[11px] font-bold tracking-wider flex items-center gap-1.5 transition-colors ${mainTab === "health"
-              ? "bg-[#161F30] text-cyan-300 border-b-2 border-cyan-400"
-              : "text-slate-400 hover:text-slate-200"
+              ? "bg-white text-sky-700 border-b-2 border-sky-600 shadow-2xs"
+              : "text-slate-500 hover:text-slate-900"
               }`}
           >
             <Activity size={12} />
             <span>32 DATA HEALTH</span>
-            <span className="text-[9px] px-1 rounded bg-emerald-500/20 text-emerald-400 font-bold">
+            <span className="text-[9px] px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">
               {healthyCount}/32
             </span>
           </button>
@@ -107,14 +107,14 @@ export function RightTelemetryAndJSON({
           <div className="flex items-center gap-1">
             <button
               onClick={handleCopy}
-              className="p-1 text-slate-400 hover:text-cyan-400 rounded transition-colors"
+              className="p-1 text-slate-500 hover:text-sky-600 rounded transition-colors"
               title="Copy JSON to clipboard"
             >
-              {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+              {copied ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
             </button>
             <button
               onClick={handleDownload}
-              className="p-1 text-slate-400 hover:text-cyan-400 rounded transition-colors"
+              className="p-1 text-slate-500 hover:text-sky-600 rounded transition-colors"
               title="Download JSON file"
             >
               <Download size={12} />
@@ -126,13 +126,13 @@ export function RightTelemetryAndJSON({
       {/* TAB 1: SYSTEM JSON VIEWER */}
       {mainTab === "json" && (
         <div className="flex-1 flex flex-col overflow-hidden">
-          <div className="px-3 py-1.5 bg-[#090D15] border-b border-[#1E2638] flex items-center justify-between text-[11px]">
-            <div className="flex items-center gap-1 bg-[#131926] p-0.5 rounded border border-[#1E2638]">
+          <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px]">
+            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded border border-slate-200">
               <button
                 onClick={() => setJsonMode("input")}
                 className={`px-2 py-0.5 rounded text-[10px] font-bold ${jsonMode === "input"
-                  ? "bg-cyan-600 text-white"
-                  : "text-slate-400 hover:text-slate-200"
+                  ? "bg-sky-600 text-white"
+                  : "text-slate-600 hover:text-slate-900"
                   }`}
               >
                 1. INPUT STATE (FETCHED)
@@ -142,49 +142,49 @@ export function RightTelemetryAndJSON({
                 onClick={() => setJsonMode("output")}
                 className={`px-2 py-0.5 rounded text-[10px] font-bold ${jsonMode === "output"
                   ? "bg-purple-600 text-white"
-                  : "text-slate-400 hover:text-slate-200"
+                  : "text-slate-600 hover:text-slate-900"
                   }`}
               >
                 2. LLM DECISION (RESPONSE)
               </button>
             </div>
 
-            <span className="text-[9px] text-slate-400">
+            <span className="text-[9px] text-slate-500">
               {(rawJsonString.length / 1024).toFixed(1)} KB
             </span>
           </div>
 
-          <div className="px-2.5 py-1 bg-[#0D121D] border-b border-[#1A2234] flex items-center gap-1.5">
-            <Search size={11} className="text-slate-500" />
+          <div className="px-2.5 py-1 bg-white border-b border-slate-200 flex items-center gap-1.5">
+            <Search size={11} className="text-slate-400" />
             <input
               type="text"
               value={jsonSearch}
               onChange={(e) => setJsonSearch(e.target.value)}
               placeholder="Filter keys in JSON..."
-              className="w-full bg-transparent text-[10px] text-slate-300 placeholder:text-slate-600 outline-none"
+              className="w-full bg-transparent text-[10px] text-slate-800 placeholder:text-slate-400 outline-none"
             />
           </div>
 
-          <div className="flex-1 overflow-auto p-2 bg-[#080B12] text-[10px] text-slate-300 font-mono select-text leading-relaxed">
+          <div className="flex-1 overflow-auto p-2 bg-slate-50 text-[10px] text-slate-700 font-mono select-text leading-relaxed">
             <pre className="whitespace-pre-wrap break-all">
               {rawJsonString.split("\n").map((line, idx) => {
                 const isMatch = jsonSearch && line.toLowerCase().includes(jsonSearch.toLowerCase());
                 return (
                   <div
                     key={idx}
-                    className={`flex items-start gap-2 hover:bg-[#111726] px-1 py-0.2 ${isMatch ? "bg-amber-500/20 text-amber-200" : ""
+                    className={`flex items-start gap-2 hover:bg-slate-100 px-1 py-0.2 rounded-xs ${isMatch ? "bg-amber-100 text-amber-950" : ""
                       }`}
                   >
-                    <span className="w-7 text-right text-slate-600 select-none shrink-0 text-[9px]">
+                    <span className="w-7 text-right text-slate-400 select-none shrink-0 text-[9px]">
                       {idx + 1}
                     </span>
                     <span className="flex-1">
                       {line.includes('"') && !line.includes('":') ? (
-                        <span className="text-emerald-400">{line}</span>
+                        <span className="text-emerald-700">{line}</span>
                       ) : line.includes('":') ? (
                         <>
-                          <span className="text-cyan-300">{line.split('":')[0]}&quot;</span>:
-                          <span className="text-amber-300">{line.split('":')[1]}</span>
+                          <span className="text-sky-700 font-semibold">{line.split('":')[0]}&quot;</span>:
+                          <span className="text-amber-700">{line.split('":')[1]}</span>
                         </>
                       ) : (
                         line
@@ -201,26 +201,26 @@ export function RightTelemetryAndJSON({
       {/* TAB 2: 32 DATA HEALTH TELEMETRY */}
       {mainTab === "health" && (
         <div className="flex-1 flex flex-col overflow-hidden">
-          <div className="p-3 bg-[#0A0E17] border-b border-[#1E2638] space-y-2">
+          <div className="p-3 bg-slate-50 border-b border-slate-200 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold text-slate-200">DATA INGESTION INTEGRITY</span>
-              <span className="text-[11px] font-bold text-emerald-400">
+              <span className="text-[11px] font-bold text-slate-900">DATA INGESTION INTEGRITY</span>
+              <span className="text-[11px] font-bold text-emerald-700">
                 {Math.round((healthyCount / 32) * 100)}% HEALTHY
               </span>
             </div>
 
-            <div className="w-full h-1.5 bg-[#161D2C] rounded-full overflow-hidden flex">
-              <div style={{ width: `${(healthyCount / 32) * 100}%` }} className="bg-emerald-400 transition-all duration-500" />
-              <div style={{ width: `${(warningCount / 32) * 100}%` }} className="bg-amber-400 transition-all duration-500" />
+            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden flex">
+              <div style={{ width: `${(healthyCount / 32) * 100}%` }} className="bg-emerald-500 transition-all duration-500" />
+              <div style={{ width: `${(warningCount / 32) * 100}%` }} className="bg-amber-500 transition-all duration-500" />
               <div style={{ width: `${(failCount / 32) * 100}%` }} className="bg-rose-500 transition-all duration-500" />
             </div>
 
             <div className="flex items-center gap-1 pt-1 text-[10px]">
               <button
                 onClick={() => setHealthFilter("ALL")}
-                className={`px-2 py-0.5 rounded border ${healthFilter === "ALL"
-                  ? "bg-[#1E2638] text-white border-cyan-500/50"
-                  : "text-slate-400 border-transparent hover:text-slate-200"
+                className={`px-2 py-0.5 rounded border font-semibold ${healthFilter === "ALL"
+                  ? "bg-sky-50 text-sky-700 border-sky-300"
+                  : "text-slate-600 border-transparent hover:text-slate-900 hover:bg-slate-100"
                   }`}
               >
                 ALL (32)
@@ -228,9 +228,9 @@ export function RightTelemetryAndJSON({
 
               <button
                 onClick={() => setHealthFilter("OK")}
-                className={`px-2 py-0.5 rounded border flex items-center gap-1 ${healthFilter === "OK"
-                  ? "bg-emerald-950/40 text-emerald-300 border-emerald-500/50"
-                  : "text-emerald-500 border-transparent hover:bg-emerald-950/20"
+                className={`px-2 py-0.5 rounded border font-semibold flex items-center gap-1 ${healthFilter === "OK"
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-300"
+                  : "text-emerald-700 border-transparent hover:bg-emerald-50"
                   }`}
               >
                 <span>● OK ({healthyCount})</span>
@@ -238,9 +238,9 @@ export function RightTelemetryAndJSON({
 
               <button
                 onClick={() => setHealthFilter("WARNING")}
-                className={`px-2 py-0.5 rounded border flex items-center gap-1 ${healthFilter === "WARNING"
-                  ? "bg-amber-950/40 text-amber-300 border-amber-500/50"
-                  : "text-amber-500 border-transparent hover:bg-amber-950/20"
+                className={`px-2 py-0.5 rounded border font-semibold flex items-center gap-1 ${healthFilter === "WARNING"
+                  ? "bg-amber-50 text-amber-800 border-amber-300"
+                  : "text-amber-700 border-transparent hover:bg-amber-50"
                   }`}
               >
                 <span>▲ WARN ({warningCount})</span>
@@ -248,9 +248,9 @@ export function RightTelemetryAndJSON({
 
               <button
                 onClick={() => setHealthFilter("FAIL")}
-                className={`px-2 py-0.5 rounded border flex items-center gap-1 ${healthFilter === "FAIL"
-                  ? "bg-rose-950/40 text-rose-300 border-rose-500/50"
-                  : "text-rose-500 border-transparent hover:bg-rose-950/20"
+                className={`px-2 py-0.5 rounded border font-semibold flex items-center gap-1 ${healthFilter === "FAIL"
+                  ? "bg-rose-50 text-rose-700 border-rose-300"
+                  : "text-rose-600 border-transparent hover:bg-rose-50"
                   }`}
               >
                 <span>✕ FAIL ({failCount})</span>
@@ -258,26 +258,26 @@ export function RightTelemetryAndJSON({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1.5 text-xs">
+          <div className="flex-1 overflow-y-auto p-2 space-y-1.5 text-xs bg-slate-50/50">
             {filteredDimensions.map((dim) => {
               const statusBadge =
                 dim.status === "OK"
-                  ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                   : dim.status === "WARNING"
-                    ? "bg-amber-500/15 text-amber-400 border-amber-500/30"
-                    : "bg-rose-500/15 text-rose-400 border-rose-500/30";
+                    ? "bg-amber-50 text-amber-800 border-amber-200"
+                    : "bg-rose-50 text-rose-700 border-rose-200";
 
               return (
                 <div
                   key={dim.id}
-                  className="bg-[#101522] border border-[#1C2538] hover:border-[#2A3752] rounded p-2 transition-colors space-y-1"
+                  className="bg-white border border-slate-200 hover:border-slate-300 rounded p-2 transition-colors space-y-1 shadow-2xs"
                 >
                   <div className="flex items-center justify-between text-[10px]">
                     <div className="flex items-center gap-1.5 font-bold">
-                      <span className="text-cyan-400/90 font-mono">
+                      <span className="text-sky-700 font-mono">
                         #{dim.id < 10 ? `0${dim.id}` : dim.id}
                       </span>
-                      <span className="text-slate-200">{dim.name}</span>
+                      <span className="text-slate-900">{dim.name}</span>
                     </div>
 
                     <span className={`px-1.5 py-0.2 rounded border text-[9px] font-bold ${statusBadge}`}>
@@ -286,7 +286,7 @@ export function RightTelemetryAndJSON({
                   </div>
 
                   <div className="flex items-center justify-between text-[11px] pt-0.5">
-                    <span className="text-slate-300 font-bold truncate max-w-[200px]">
+                    <span className="text-slate-800 font-bold truncate max-w-[200px]">
                       {dim.valueFormatted}
                     </span>
                     <span className="text-slate-500 text-[9px]">
@@ -294,7 +294,7 @@ export function RightTelemetryAndJSON({
                     </span>
                   </div>
 
-                  <div className="text-[9px] text-slate-400 bg-[#090D14] p-1 rounded border border-[#161E2E] truncate">
+                  <div className="text-[9px] text-slate-600 bg-slate-50 p-1 rounded border border-slate-200 truncate">
                     {dim.message}
                   </div>
                 </div>

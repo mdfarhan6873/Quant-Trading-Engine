@@ -170,6 +170,9 @@ class LLMClient:
         system_prompt: str,
         market_state_json: str,
         previous_decision_json: Optional[str] = None,
+        session_ctx: Optional[Dict[str, Any]] = None,
+        server_factor_audit: Optional[Dict[str, Any]] = None,
+        has_open_position: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Queries all configured cloud LLM providers concurrently (with local Ollama fallback).
@@ -256,16 +259,37 @@ class LLMClient:
             return None
 
         if len(valid_decisions) == 1:
-            return self._enforce_contract1(valid_decisions[0])
+            return self._enforce_contract1(
+                valid_decisions[0],
+                session_ctx=session_ctx,
+                server_factor_audit=server_factor_audit,
+                has_open_position=has_open_position,
+            )
 
         # Multi-brain Consensus (2+ active providers)
-        return self._merge_consensus(valid_decisions)
+        return self._merge_consensus(
+            valid_decisions,
+            session_ctx=session_ctx,
+            server_factor_audit=server_factor_audit,
+            has_open_position=has_open_position,
+        )
 
-    def _merge_consensus(self, decisions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def _merge_consensus(
+        self,
+        decisions: List[Dict[str, Any]],
+        session_ctx: Optional[Dict[str, Any]] = None,
+        server_factor_audit: Optional[Dict[str, Any]] = None,
+        has_open_position: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """Merges 2+ valid provider decisions with safety-first consensus while preserving Contract 1 audit."""
         primary = next((d for d in decisions if d.get("factor_audit")), decisions[0])
         actions = [str(d.get("action", "OBSERVE")).upper() for d in decisions]
         reasons = [f"[{d.get('provider', 'llm').upper()}] {d.get('reason', 'N/A')}" for d in decisions]
+        enforce_kw = {
+            "session_ctx": session_ctx,
+            "server_factor_audit": server_factor_audit,
+            "has_open_position": has_open_position,
+        }
 
         if any(a == "CLOSE_ALL" for a in actions):
             merged = dict(primary)
@@ -278,33 +302,41 @@ class LLMClient:
                 "reason": " | ".join(reasons),
                 "provider": "+".join(d.get("provider", "llm") for d in decisions),
             })
-            return self._enforce_contract1(merged)
+            return self._enforce_contract1(merged, **enforce_kw)
 
-        if all(a == "ANALYSIS" for a in actions) or any(a == "ANALYSIS" for a in actions):
+        if any(a in ("ANALYSIS", "MARKET_CLOSED") for a in actions):
             merged = dict(primary)
+            closed_mode = "MARKET_CLOSED" if "MARKET_CLOSED" in actions else "ANALYSIS"
             merged.update({
-                "action": "ANALYSIS",
-                "symbol": primary.get("symbol", "MACRO"),
+                "action": closed_mode,
+                "symbol": "" if closed_mode == "MARKET_CLOSED" else primary.get("symbol", "MACRO"),
                 "lots": 0,
                 "qty": 0,
-                "confidence": round(sum(float(d.get("confidence", 85)) for d in decisions) / len(decisions), 1),
+                "confidence": 0 if closed_mode == "MARKET_CLOSED" else round(sum(float(d.get("confidence", 0)) for d in decisions) / len(decisions), 1),
+                "entry_confidence": 0,
                 "reason": " | ".join(reasons),
                 "provider": "+".join(d.get("provider", "llm") for d in decisions),
             })
-            return self._enforce_contract1(merged)
+            return self._enforce_contract1(merged, **enforce_kw)
 
         first_action = actions[0]
         first_sym = decisions[0].get("symbol", "")
         all_agree = all(a == first_action and d.get("symbol", "") == first_sym for a, d in zip(actions, decisions))
         avg_conf = round(sum(float(d.get("confidence", 0)) for d in decisions) / len(decisions), 1)
+        avg_dir = round(sum(float(d.get("direction_confidence", d.get("confidence", 0)) or 0) for d in decisions) / len(decisions), 1)
+        avg_setup = round(sum(float(d.get("setup_confidence", d.get("confidence", 0)) or 0) for d in decisions) / len(decisions), 1)
+        avg_entry = round(sum(float(d.get("entry_confidence", d.get("confidence", 0)) or 0) for d in decisions) / len(decisions), 1)
 
         merged = dict(primary)
         merged["provider"] = "+".join(d.get("provider", "llm") for d in decisions)
         merged["reason"] = " | ".join(reasons)
+        merged["direction_confidence"] = avg_dir
+        merged["setup_confidence"] = avg_setup
 
-        if all_agree and first_action not in ("OBSERVE", "HOLD", "NO_TRADE"):
+        if all_agree and first_action not in ("OBSERVE", "HOLD", "NO_TRADE", "MARKET_CLOSED"):
             merged["confidence"] = avg_conf
-            return self._enforce_contract1(merged)
+            merged["entry_confidence"] = avg_entry
+            return self._enforce_contract1(merged, **enforce_kw)
 
         if not all_agree:
             merged["action"] = "OBSERVE"
@@ -313,12 +345,19 @@ class LLMClient:
             merged["lots"] = 0
             merged["qty"] = 0
             merged["confidence"] = min(float(d.get("confidence", 60)) for d in decisions)
+            merged["entry_confidence"] = 0
             merged["reason"] = f"MULTI-BRAIN DIVERGENCE ({'/'.join(actions)} -> OBSERVE): " + " | ".join(reasons)
 
-        return self._enforce_contract1(merged)
+        return self._enforce_contract1(merged, **enforce_kw)
 
-    def _enforce_contract1(self, decision: Dict[str, Any]) -> Dict[str, Any]:
-        """Recomputes factor_audit.summary_metrics independently in Python and enforces Patience/Audit locks."""
+    def _enforce_contract1(
+        self,
+        decision: Dict[str, Any],
+        session_ctx: Optional[Dict[str, Any]] = None,
+        server_factor_audit: Optional[Dict[str, Any]] = None,
+        has_open_position: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Recomputes factor_audit.summary_metrics independently in Python, separates confidences, and enforces session/audit locks."""
         tz = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.datetime.now(tz)
 
@@ -329,11 +368,39 @@ class LLMClient:
         decision.setdefault("direction", "NEUTRAL")
         decision.setdefault("setup", "REGIME_OBSERVATION")
 
-        action = str(decision.get("action", "OBSERVE")).upper()
-        confidence = float(decision.get("confidence", 0) or 0)
-        lots = int(decision.get("lots", decision.get("qty", 0)) or 0)
+        if session_ctx:
+            decision["trade_date"] = session_ctx.get("trade_date")
+            decision["day_of_week"] = session_ctx.get("day_of_week")
+            decision["market_session"] = session_ctx.get("market_session")
 
-        # Recalculate factor_audit summary_metrics deterministically if factor array exists
+        action = str(decision.get("action", "OBSERVE")).upper()
+        confidence = int(round(max(0.0, min(100.0, float(decision.get("confidence", 0) or 0)))))
+        dir_conf = decision.get("direction_confidence")
+        setup_conf = decision.get("setup_confidence")
+        entry_conf = decision.get("entry_confidence")
+
+        dir_conf_val = int(round(max(0.0, min(100.0, float(confidence if dir_conf is None else dir_conf)))))
+        setup_conf_val = int(round(max(0.0, min(100.0, float(confidence if setup_conf is None else setup_conf)))))
+        if entry_conf is None:
+            entry_conf_val = confidence if action in ("ENTER_CALL", "ENTER_PUT", "BUY") else 0
+        else:
+            entry_conf_val = int(round(max(0.0, min(100.0, float(entry_conf)))))
+
+        lots = int(decision.get("lots", decision.get("qty", 0)) or 0)
+        block_reasons: List[str] = []
+
+        # Merge authoritative server 32-factor audit when supplied; preserve small-list synthetic check if None
+        llm_audit = decision.get("factor_audit") if isinstance(decision.get("factor_audit"), dict) else None
+        if isinstance(server_factor_audit, dict) and isinstance(server_factor_audit.get("factors"), list):
+            merged_audit = {
+                "summary_metrics": dict(server_factor_audit.get("summary_metrics") or {}),
+                "factors": list(server_factor_audit["factors"]),
+            }
+            if llm_audit and isinstance(llm_audit.get("factors"), list) and llm_audit["factors"]:
+                merged_audit["llm_highlights"] = llm_audit["factors"]
+            decision["factor_audit"] = merged_audit
+
+        # Recalculate factor_audit summary_metrics deterministically
         audit = decision.get("factor_audit")
         hard_unavailable = 0
         critical_conflicts = 0
@@ -355,7 +422,14 @@ class LLMClient:
             )
             # Only fail Contract 1 on broken/unavailable critical feeds or >2 major critical conflicts
             critical_failures = hard_unavailable + max(0, critical_conflicts - 2)
+            existing_sm = audit.get("summary_metrics") if isinstance(audit.get("summary_metrics"), dict) else {}
+            directional_votes = bullish + bearish
+            net_align = existing_sm.get("net_alignment_pct")
+            if net_align is None and directional_votes > 0:
+                net_align = round((max(bullish, bearish) / max(1, directional_votes)) * 100.0, 1)
+
             audit["summary_metrics"] = {
+                **existing_sm,
                 "total_factors_evaluated": len(factors),
                 "available_count": available,
                 "conflicting_count": conflicting,
@@ -364,28 +438,67 @@ class LLMClient:
                 "bearish_count": bearish,
                 "neutral_count": neutral,
                 "critical_failures": critical_failures,
+                "net_alignment_pct": net_align if net_align is not None else 0.0,
             }
+
+        # Normalize ambiguous HOLD when flat (no open positions)
+        if action == "HOLD" and has_open_position is False:
+            action = "OBSERVE"
+            decision["action"] = "OBSERVE"
+            lots = 0
+            entry_conf_val = 0
+            block_reasons.append("FLAT_HOLD_NORMALIZED_TO_OBSERVE")
+
+        # Hard session gate when closed or closing embargo
+        if session_ctx:
+            is_open = bool(session_ctx.get("is_market_open", True))
+            new_entries_allowed = bool(session_ctx.get("new_entries_allowed", True))
+            mkt_phase = session_ctx.get("market_session", "UNKNOWN")
+            if not is_open and action in ("ENTER_CALL", "ENTER_PUT", "BUY", "HOLD", "OBSERVE"):
+                if action != "MARKET_CLOSED":
+                    decision["action"] = "MARKET_CLOSED"
+                action = decision["action"]
+                decision["symbol"] = ""
+                lots = 0
+                entry_conf_val = 0
+                confidence = 0
+                block_reasons.append(f"MARKET_CLOSED:{mkt_phase}")
+            elif is_open and not new_entries_allowed and action in ("ENTER_CALL", "ENTER_PUT", "BUY"):
+                decision["action"] = "OBSERVE"
+                action = "OBSERVE"
+                decision["symbol"] = ""
+                lots = 0
+                entry_conf_val = 0
+                block_reasons.append(f"SESSION_EMBARGO:{mkt_phase}")
+                decision["reason"] = f"[SESSION GUARD: {mkt_phase} blocks new option entries] {decision.get('reason', '')}"
 
         is_entry = action in ("ENTER_CALL", "ENTER_PUT", "BUY")
         execution_authorized = False
         if is_entry:
+            effective_entry_conf = entry_conf_val if decision.get("entry_confidence") is not None else confidence
             if hard_unavailable > 0:
                 decision["action"] = "OBSERVE"
                 decision["direction"] = "NEUTRAL"
                 decision["symbol"] = ""
                 lots = 0
+                entry_conf_val = 0
+                block_reasons.append(f"CRITICAL_FEED_UNAVAILABLE:{hard_unavailable}")
                 decision["reason"] = f"[PYTHON AUDIT GUARDRAIL: {hard_unavailable} critical feed(s) unavailable] {decision.get('reason', '')}"
             elif critical_conflicts > 2:
                 decision["action"] = "OBSERVE"
                 decision["symbol"] = ""
                 lots = 0
+                entry_conf_val = 0
+                block_reasons.append(f"CRITICAL_CONFLICTS:{critical_conflicts}")
                 decision["reason"] = f"[PYTHON AUDIT GUARDRAIL: {critical_conflicts} critical conflicts (>2 max)] {decision.get('reason', '')}"
-            elif confidence < self.min_confidence:
+            elif effective_entry_conf < self.min_confidence:
                 decision["action"] = "OBSERVE"
                 decision["symbol"] = ""
                 lots = 0
+                entry_conf_val = 0
+                block_reasons.append(f"LOW_ENTRY_CONFIDENCE:{effective_entry_conf}<{self.min_confidence}")
                 decision["reason"] = (
-                    f"[PATIENCE GUARDRAIL: Confidence {confidence:.0f}% < {self.min_confidence}%] "
+                    f"[PATIENCE GUARDRAIL: Entry confidence {effective_entry_conf:.0f}% < {self.min_confidence}%] "
                     f"{decision.get('reason', '')}"
                 )
             else:
@@ -395,10 +508,17 @@ class LLMClient:
 
         decision["lots"] = lots
         decision["qty"] = lots
+        decision["confidence"] = confidence
+        decision["direction_confidence"] = dir_conf_val
+        decision["setup_confidence"] = setup_conf_val
+        decision["entry_confidence"] = entry_conf_val
         decision["risk_controls"] = {
             "execution_authorized": execution_authorized,
             "max_lots_permitted": lots if execution_authorized else 0,
             "min_confidence_required": self.min_confidence,
+            "block_reasons": block_reasons,
+            "market_session": session_ctx.get("market_session") if session_ctx else decision.get("market_session"),
+            "new_entries_allowed": session_ctx.get("new_entries_allowed") if session_ctx else True,
         }
         return decision
 
@@ -707,7 +827,18 @@ class LLMClient:
             # Handle Contract 1 nested schema: { "decision": { "action": ... }, "factor_audit": ... }
             if "decision" in decision and isinstance(decision["decision"], dict):
                 inner = decision["decision"]
-                for k in ("action", "symbol", "confidence", "reason", "lots", "direction", "setup"):
+                for k in (
+                    "action",
+                    "symbol",
+                    "confidence",
+                    "direction_confidence",
+                    "setup_confidence",
+                    "entry_confidence",
+                    "reason",
+                    "lots",
+                    "direction",
+                    "setup",
+                ):
                     if k not in decision and k in inner:
                         decision[k] = inner[k]
 
@@ -724,7 +855,7 @@ class LLMClient:
 
             valid_actions = {
                 "OBSERVE", "ENTER_CALL", "ENTER_PUT", "HOLD",
-                "EXIT", "NO_TRADE", "REDUCE", "CLOSE_ALL", "ANALYSIS",
+                "EXIT", "NO_TRADE", "REDUCE", "CLOSE_ALL", "ANALYSIS", "MARKET_CLOSED",
             }
             act = str(decision.get("action", "")).upper()
             decision["action"] = act if act in valid_actions else "OBSERVE"

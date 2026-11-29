@@ -59,12 +59,17 @@ export interface FactorAuditSummary {
   unavailable_count?: number;
   critical_failures?: string[] | number;
   net_alignment_pct?: number;
+  dominant_bias?: string;
+  session_status?: string;
   win_probability?: number | null;
 }
 
 export interface LLMDecisionContract {
   decision_id?: string;
   timestamp?: string;
+  trade_date?: string;
+  day_of_week?: string;
+  market_session?: string;
   instrument?: string;
   timeframe?: string;
   action?: string;
@@ -73,6 +78,9 @@ export interface LLMDecisionContract {
   symbol?: string | null;
   lots?: number;
   confidence?: number;
+  direction_confidence?: number;
+  setup_confidence?: number;
+  entry_confidence?: number;
   provider?: string;
   factor_audit?: {
     summary_metrics?: FactorAuditSummary;
@@ -88,6 +96,9 @@ export interface LLMDecisionContract {
     execution_authorized?: boolean;
     max_lots_permitted?: number;
     min_confidence_required?: number;
+    block_reasons?: string[];
+    market_session?: string;
+    new_entries_allowed?: boolean;
   };
 }
 
@@ -198,16 +209,43 @@ export interface QuantRAGContext {
   quant_directive: string;
 }
 
+export interface MarketSessionContext {
+  ist_datetime?: string;
+  trade_date?: string;
+  day_of_week?: string;
+  market_time?: string;
+  is_weekend?: boolean;
+  is_holiday?: boolean;
+  holiday_name?: string | null;
+  is_market_open?: boolean;
+  market_session?: string;
+  new_entries_allowed?: boolean;
+  square_off_window?: boolean;
+  minutes_since_open?: number | null;
+  minutes_to_close?: number | null;
+  last_trading_date?: string;
+  next_market_open?: string;
+  next_market_open_label?: string;
+  session_note?: string;
+}
+
 export interface MarketStateData {
   market_time?: string;
+  ist_datetime?: string;
+  market_date?: string;
+  day_of_week?: string;
   timestamp?: number;
   is_market_open?: boolean;
+  market_session?: string;
+  new_entries_allowed?: boolean;
+  session_context?: MarketSessionContext;
   analysis_window?: string | null;
   data_sources?: {
     redis_connected?: boolean;
     upstox_ws?: { connected?: boolean; token_valid?: boolean; reason?: string; instruments?: number };
     live_poller?: string;
     last_poll_ts?: number;
+    data_age_seconds?: number | null;
     nifty_source?: string;
     vix_source?: string;
     llm_status?: LLMStatusSummary;

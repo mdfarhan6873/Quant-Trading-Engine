@@ -55,6 +55,10 @@ class RiskManager:
         self.current_trade_date = None
         self.last_trade_closed_time = 0.0
         self.post_trade_cooldown_seconds = 1200.0  # 20-minute mandatory observation cooldown
+        self.enforce_market_hours = True
+        self.max_data_stale_seconds = 120.0
+        self.max_entry_spread_pts = 8.0
+        self._live_eod_squared_off_date: Optional[str] = None
 
     async def initialize(self) -> bool:
         """Arms the risk manager, hydrates open Paper positions & today's SQLite counts, and authenticates routers."""
@@ -121,6 +125,9 @@ class RiskManager:
     async def sync_execution_state(self) -> Dict[str, Any]:
         """Persists live execution & risk-budget state to EXECUTION:STATE:LATEST in Redis."""
         from core.database import get_setting
+        from strategy_engine.state_builder import get_market_session_context
+
+        session_ctx = get_market_session_context()
 
         pos_raw = await redis_db.redis.get("PAPER_POSITIONS") if self.mode == "PAPER" else None
         positions = json.loads(pos_raw) if pos_raw else {}
@@ -149,6 +156,9 @@ class RiskManager:
         exec_state = {
             "mode": self.mode,
             "is_halted": self.is_halted,
+            "market_session": session_ctx.get("market_session"),
+            "is_market_open": session_ctx.get("is_market_open"),
+            "new_entries_allowed": session_ctx.get("new_entries_allowed"),
             "open_positions": open_positions,
             "realized_pnl_today": round(self.daily_pnl if abs(self.daily_pnl) > 0 else total_realized, 2),
             "unrealized_pnl": round(total_unrealized, 2),
@@ -202,8 +212,17 @@ class RiskManager:
         raw_action = str(decision.get("action", "OBSERVE")).upper()
         symbol = str(decision.get("symbol") or "").strip()
         confidence = float(decision.get("confidence", 0) or 0)
+        entry_conf = decision.get("entry_confidence")
+        effective_entry_conf = float(confidence if entry_conf is None else entry_conf)
         reason = decision.get("reason", "No reason provided")
         risk_controls = decision.setdefault("risk_controls", {})
+        block_reasons = list(risk_controls.get("block_reasons") or [])
+
+        from strategy_engine.state_builder import get_market_session_context
+
+        session_ctx = decision.get("_session_ctx") or get_market_session_context()
+        market_session = session_ctx.get("market_session", "UNKNOWN")
+        risk_controls["market_session"] = market_session
 
         tz = pytz.timezone("Asia/Kolkata")
         today = datetime.datetime.now(tz).date()
@@ -215,6 +234,8 @@ class RiskManager:
 
         if raw_action in ["OBSERVE", "HOLD", "NO_TRADE", "PRESERVE_CAPITAL", "ANALYSIS", "MARKET_CLOSED"]:
             risk_controls["execution_authorized"] = False
+            risk_controls["max_lots_permitted"] = 0
+            risk_controls["block_reasons"] = block_reasons
             logger.debug(f"Patience Engine: Maintaining {raw_action} state. Zero capital committed.")
             return True
 
@@ -228,7 +249,43 @@ class RiskManager:
         is_exit = raw_action in ["SELL", "EXIT", "REDUCE"]
         action = "BUY" if is_entry else "SELL" if is_exit else "HOLD"
 
+        def _deny(code: str, msg: str, result: bool = True) -> bool:
+            if code not in block_reasons:
+                block_reasons.append(code)
+            risk_controls["execution_authorized"] = False
+            risk_controls["max_lots_permitted"] = 0
+            risk_controls["block_reasons"] = block_reasons
+            logger.warning(msg)
+            return result
+
         if is_entry:
+            # Independent Session / Market Hours / Closing Window Embargo Gate
+            if self.enforce_market_hours:
+                if not session_ctx.get("is_market_open", True):
+                    return _deny(
+                        f"MARKET_CLOSED:{market_session}",
+                        f"SESSION GATE BLOCK: Market closed ({market_session}). Blocking new BUY {symbol}.",
+                    )
+                if not session_ctx.get("new_entries_allowed", True):
+                    return _deny(
+                        f"SESSION_EMBARGO:{market_session}",
+                        f"CLOSING EMBARGO BLOCK: Phase {market_session} blocks new option buys.",
+                    )
+
+            # Data freshness gate during live session
+            data_age = decision.get("_data_age_seconds")
+            if data_age is None and self.enforce_market_hours and session_ctx.get("is_market_open", False):
+                try:
+                    full_st = await redis_db.get_json("FULL_MARKET_STATE") or {}
+                    data_age = (full_st.get("data_sources") or {}).get("data_age_seconds")
+                except Exception:
+                    data_age = None
+            if data_age is not None and float(data_age) > self.max_data_stale_seconds:
+                return _deny(
+                    f"STALE_MARKET_DATA:{int(float(data_age))}s",
+                    f"DATA FRESHNESS BLOCK: Feed age {data_age}s > {self.max_data_stale_seconds}s.",
+                )
+
             crit_failures = int(
                 decision.get("factor_audit", {})
                 .get("summary_metrics", {})
@@ -236,33 +293,37 @@ class RiskManager:
                 or 0
             )
             if crit_failures > 0:
-                risk_controls["execution_authorized"] = False
-                logger.warning(f"CONTRACT 1 VETO: {crit_failures} critical failure(s). Blocking entry.")
                 await self.sync_execution_state()
-                return True
+                return _deny(
+                    f"CRITICAL_FEED_FAILURE:{crit_failures}",
+                    f"CONTRACT 1 VETO: {crit_failures} critical failure(s). Blocking entry.",
+                )
 
             if self.daily_trades_count >= self.max_daily_trades:
-                risk_controls["execution_authorized"] = False
-                logger.warning(f"ANTI-OVERTRADING SHIELD: {self.daily_trades_count}/{self.max_daily_trades} trades hit.")
                 await self.sync_execution_state()
-                return True
+                return _deny(
+                    f"MAX_DAILY_TRADES:{self.daily_trades_count}/{self.max_daily_trades}",
+                    f"ANTI-OVERTRADING SHIELD: {self.daily_trades_count}/{self.max_daily_trades} trades hit.",
+                )
 
             now_ts = time.time()
             elapsed_since_last_exit = now_ts - self.last_trade_closed_time
             if self.last_trade_closed_time > 0 and elapsed_since_last_exit < self.post_trade_cooldown_seconds:
                 remaining_cooldown = int(self.post_trade_cooldown_seconds - elapsed_since_last_exit)
-                risk_controls["execution_authorized"] = False
                 risk_controls["post_trade_cooldown_active"] = True
-                logger.warning(f"PATIENCE ENGINE LOCKOUT: Cooldown active ({remaining_cooldown}s remaining).")
                 await self.sync_execution_state()
-                return True
+                return _deny(
+                    f"COOLDOWN_ACTIVE:{remaining_cooldown}s",
+                    f"PATIENCE ENGINE LOCKOUT: Cooldown active ({remaining_cooldown}s remaining).",
+                )
 
             min_conf = 90 if self.mode == "LIVE" else max(70, int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78))
-            if confidence < min_conf:
-                risk_controls["execution_authorized"] = False
-                logger.info(f"Patience Protocol: Low AI confidence ({confidence}% < {min_conf}%).")
+            if effective_entry_conf < min_conf:
                 await self.sync_execution_state()
-                return True
+                return _deny(
+                    f"LOW_ENTRY_CONFIDENCE:{effective_entry_conf:.0f}<{min_conf}",
+                    f"Patience Protocol: Low entry confidence ({effective_entry_conf:.0f}% < {min_conf}%).",
+                )
 
         # Auto-resolve ATM option symbol if missing
         if action == "BUY" and (not symbol or symbol in ("NIFTY50", "BANKNIFTY", "NIFTY")):
@@ -337,21 +398,39 @@ class RiskManager:
             if pos_raw:
                 positions = json.loads(pos_raw)
                 if any(abs(int(p.get("net_qty", 0) or 0)) > 0 for p in positions.values()):
-                    risk_controls["execution_authorized"] = False
-                    logger.warning("Trade Blocked: Open position active ('One Trade At A Time' rule).")
                     await self.sync_execution_state()
-                    return True
+                    return _deny(
+                        "OPEN_POSITION_ACTIVE",
+                        "Trade Blocked: Open position active ('One Trade At A Time' rule).",
+                    )
+            # Option bid-ask liquidity check
+            try:
+                q_tick = await self.paper_trader.get_live_quote(symbol)
+                q_bid = float((q_tick or {}).get("bid") or 0.0)
+                q_ask = float((q_tick or {}).get("ask") or 0.0)
+                if q_bid > 0 and q_ask > q_bid and (q_ask - q_bid) > self.max_entry_spread_pts:
+                    await self.sync_execution_state()
+                    return _deny(
+                        f"SPREAD_TOO_WIDE:{q_ask - q_bid:.2f}",
+                        f"Liquidity Guard: {symbol} bid-ask spread ₹{q_ask - q_bid:.2f} > ₹{self.max_entry_spread_pts}.",
+                    )
+            except Exception:
+                pass
 
         if not await self._check_circuit_breakers():
-            logger.critical("Market Crash detected. Halting and Liquidating.")
             self.is_halted = True
-            risk_controls["execution_authorized"] = False
             await self._trigger_kill_switch_unlocked()
             await self.sync_execution_state()
-            return False
+            return _deny(
+                "CIRCUIT_BREAKER_TRIGGERED",
+                "Market Crash detected. Halting and Liquidating.",
+                result=False,
+            )
 
+        approved_lots = int(decision.get("lots") or 1) if action == "BUY" else 0
         risk_controls["execution_authorized"] = True
-        risk_controls["max_lots_permitted"] = max(1, qty)
+        risk_controls["max_lots_permitted"] = approved_lots
+        risk_controls["block_reasons"] = []
         logger.info(f"RISK APPROVED: Executing {action} {qty} {symbol}")
 
         order_id = None
@@ -410,18 +489,47 @@ class RiskManager:
         except Exception as e:
             logger.debug(f"Could not record closed episode: {e}")
 
+    async def _maybe_square_off_live_eod(self, session_ctx: Dict[str, Any]) -> bool:
+        """Closes open LIVE MIS positions once per trading day when SQUARE_OFF_ONLY (15:15+ IST) begins."""
+        if self.mode != "LIVE" or not self.enforce_market_hours:
+            return False
+        if not session_ctx.get("square_off_window"):
+            return False
+        trade_date = str(session_ctx.get("trade_date") or "")
+        if not trade_date or self._live_eod_squared_off_date == trade_date:
+            return False
+
+        self._live_eod_squared_off_date = trade_date
+        logger.warning(
+            f"LIVE EOD AUTO SQUARE-OFF ({session_ctx.get('market_time')}): Closing live positions before 15:20/15:25 broker RMS cutoff."
+        )
+        if self.groww_router:
+            await self.groww_router.close_all_positions()
+        if self.dhan_router and getattr(settings, "DHAN_ACCESS_TOKEN", ""):
+            await self.dhan_router.close_all_positions()
+        await self.sync_execution_state()
+        return True
+
     async def monitor_open_positions(self):
         """
         1-second Fast Risk Loop monitoring open positions for:
+        0. EOD Auto Square-Off at 15:15+ IST (SQUARE_OFF_ONLY) for BOTH Paper & Live MIS positions
         1. Hard Stop Loss (-25% or -30 pts below avg entry once held >= 10s)
         2. Trailing Stop Loss (+15pt activation / -10pt trail from high)
         3. Time-Based Theta Protection (exit only if held >15 mins in narrow <=6pt stagnation)
         """
-        logger.info("Risk Manager Fast Loop (Hard SL, TSL & Theta Protection) Started.")
+        logger.info("Risk Manager Fast Loop (15:15 EOD Square-Off, Hard SL, TSL & Theta Protection) Started.")
 
         while not self.is_halted:
             try:
-                if self.mode == "PAPER":
+                from strategy_engine.state_builder import get_market_session_context
+
+                s_ctx = get_market_session_context()
+
+                if self.mode == "LIVE":
+                    async with self._exec_lock:
+                        await self._maybe_square_off_live_eod(s_ctx)
+                elif self.mode == "PAPER":
                     exit_request = None
                     updated_positions = None
 
@@ -434,6 +542,22 @@ class RiskManager:
                             if qty == 0:
                                 positions.pop(symbol, None)
                                 continue
+
+                            side = "SELL" if qty > 0 else "BUY"
+
+                            # 0. EOD Intraday Square-Off Window (15:15+ IST — before 15:20/15:25 broker RMS & CAS illiquidity)
+                            if self.enforce_market_hours and s_ctx.get("square_off_window"):
+                                logger.warning(
+                                    f"EOD SQUARE-OFF WINDOW ({s_ctx.get('market_time')}): Closing {symbol} ahead of broker RMS cutoff."
+                                )
+                                exit_request = {
+                                    "action": side,
+                                    "symbol": symbol,
+                                    "qty": abs(qty),
+                                    "confidence": 100,
+                                    "reason": f"EOD Auto Square-Off at 15:15+ ({s_ctx.get('market_time')} IST)",
+                                }
+                                break
 
                             avg_price = float(pos.get("avg_price", 0.0) or 0.0)
                             if avg_price <= 0:
@@ -459,7 +583,6 @@ class RiskManager:
                                 pos["lowest_price"] = ltp
 
                             hold_time = time.time() - float(pos["entry_time"])
-                            side = "SELL" if qty > 0 else "BUY"
 
                             # 1. Hard Stop Loss (protect capital unconditionally against adverse spikes)
                             if qty > 0:

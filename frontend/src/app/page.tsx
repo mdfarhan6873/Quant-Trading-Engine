@@ -191,7 +191,7 @@ export default function QuantTerminalDashboard() {
     return (
       <div
         suppressHydrationWarning
-        className="h-screen w-screen bg-[#070A0F] text-slate-400 font-mono flex items-center justify-center text-xs"
+        className="h-screen w-screen bg-slate-50 text-slate-600 font-mono flex items-center justify-center text-xs"
       >
         Loading JINI Quant Terminal IDE...
       </div>
@@ -206,27 +206,27 @@ export default function QuantTerminalDashboard() {
 
   if (!connected && !data) {
     return (
-      <div className="h-screen w-screen bg-[#070A0F] text-slate-300 font-mono flex items-center justify-center p-4">
-        <div className="w-96 bg-[#0E131F] border border-[#1E2638] rounded-md shadow-2xl overflow-hidden">
-          <div className="h-8 bg-[#090D15] border-b border-[#1E2638] px-3 flex items-center justify-between text-xs">
-            <div className="flex items-center gap-1.5 font-bold text-slate-300">
-              <Terminal size={12} className="text-cyan-400" />
+      <div className="h-screen w-screen bg-slate-100 text-slate-800 font-mono flex items-center justify-center p-4">
+        <div className="w-96 bg-white border border-slate-200 rounded-md shadow-lg overflow-hidden">
+          <div className="h-8 bg-slate-50 border-b border-slate-200 px-3 flex items-center justify-between text-xs">
+            <div className="flex items-center gap-1.5 font-bold text-slate-800">
+              <Terminal size={12} className="text-sky-600" />
               <span>JINI QUANT TERMINAL IDE</span>
             </div>
-            <WifiOff size={12} className="text-rose-400 animate-pulse" />
+            <WifiOff size={12} className="text-rose-600 animate-pulse" />
           </div>
 
           <div className="p-4 space-y-3 text-xs">
-            <p className="text-slate-400">Connecting to Python Real-Time Market Engine...</p>
-            <div className="text-[10px] bg-[#07090E] p-2 rounded border border-[#1A2234] text-cyan-400 break-all font-mono">
+            <p className="text-slate-600">Connecting to Python Real-Time Market Engine...</p>
+            <div className="text-[10px] bg-slate-50 p-2 rounded border border-slate-200 text-sky-700 break-all font-mono">
               {API_CONFIG.WS_URL}
             </div>
-            <div className="w-full h-1.5 bg-[#141A28] rounded-full overflow-hidden">
-              <div className="h-full bg-cyan-400 animate-pulse w-3/4" />
+            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+              <div className="h-full bg-sky-600 animate-pulse w-3/4" />
             </div>
             <div className="flex items-center justify-between text-[10px] text-slate-500 pt-1">
               <span>Awaiting live WebSocket handshake...</span>
-              <span className="text-cyan-400 animate-spin">◒</span>
+              <span className="text-sky-600 animate-spin">◒</span>
             </div>
           </div>
         </div>
@@ -235,7 +235,7 @@ export default function QuantTerminalDashboard() {
   }
 
   return (
-    <div className="h-screen w-screen bg-[#070A0F] text-slate-200 font-mono flex flex-col overflow-hidden select-none">
+    <div className="h-screen w-screen bg-slate-100 text-slate-900 font-mono flex flex-col overflow-hidden select-none">
       <HeaderIDE
         connected={connected}
         marketState={ms}
@@ -262,10 +262,10 @@ export default function QuantTerminalDashboard() {
 
         {/* Left Horizontal Splitter */}
         {!chartMaximized && (
-          <div className="hidden md:flex flex-col items-center justify-between bg-[#090D15] border-r border-[#1E2638] shrink-0">
+          <div className="hidden md:flex flex-col items-center justify-between bg-slate-50 border-r border-slate-200 shrink-0">
             <button
               onClick={() => setShowLeftPanel(!showLeftPanel)}
-              className="p-1 text-slate-500 hover:text-cyan-400 transition-colors"
+              className="p-1 text-slate-500 hover:text-sky-600 transition-colors"
               title={showLeftPanel ? "Collapse left sidebar" : "Expand left sidebar"}
             >
               {showLeftPanel ? <PanelLeftClose size={12} /> : <PanelLeftOpen size={12} />}
@@ -274,7 +274,7 @@ export default function QuantTerminalDashboard() {
               <div
                 onMouseDown={() => startDrag("left")}
                 onDoubleClick={() => setLeftWidth(340)}
-                className="flex-1 w-1.5 cursor-col-resize hover:bg-cyan-500/40 active:bg-cyan-400/60 transition-colors"
+                className="flex-1 w-1.5 cursor-col-resize hover:bg-sky-400/40 active:bg-sky-500/60 transition-colors"
                 title="Drag to resize left panel horizontally (double-click to reset)"
               />
             )}
@@ -301,10 +301,10 @@ export default function QuantTerminalDashboard() {
               <div
                 onMouseDown={() => startDrag("vertical")}
                 onDoubleClick={() => setChartHeightPct(58)}
-                className="h-1.5 w-full bg-[#090D15] border-y border-[#1E2638] hover:bg-cyan-500/40 active:bg-cyan-400/60 cursor-row-resize flex items-center justify-center shrink-0 transition-colors"
+                className="h-1.5 w-full bg-slate-100 border-y border-slate-200 hover:bg-sky-400/35 active:bg-sky-500/50 cursor-row-resize flex items-center justify-center shrink-0 transition-colors"
                 title="Drag up/down to resize chart vertically (double-click to reset)"
               >
-                <span className="w-10 h-0.5 rounded bg-slate-600" />
+                <span className="w-10 h-0.5 rounded bg-slate-300" />
               </div>
 
               <div className="flex-1 min-h-[140px] w-full overflow-hidden flex flex-col">
@@ -323,10 +323,10 @@ export default function QuantTerminalDashboard() {
 
         {/* Right Horizontal Splitter */}
         {!chartMaximized && (
-          <div className="hidden md:flex flex-col items-center justify-between bg-[#090D15] border-l border-[#1E2638] shrink-0">
+          <div className="hidden md:flex flex-col items-center justify-between bg-slate-50 border-l border-slate-200 shrink-0">
             <button
               onClick={() => setShowRightPanel(!showRightPanel)}
-              className="p-1 text-slate-500 hover:text-cyan-400 transition-colors"
+              className="p-1 text-slate-500 hover:text-sky-600 transition-colors"
               title={showRightPanel ? "Collapse right sidebar" : "Expand right sidebar"}
             >
               {showRightPanel ? <PanelRightClose size={12} /> : <PanelRightOpen size={12} />}
@@ -335,7 +335,7 @@ export default function QuantTerminalDashboard() {
               <div
                 onMouseDown={() => startDrag("right")}
                 onDoubleClick={() => setRightWidth(400)}
-                className="flex-1 w-1.5 cursor-col-resize hover:bg-cyan-500/40 active:bg-cyan-400/60 transition-colors"
+                className="flex-1 w-1.5 cursor-col-resize hover:bg-sky-400/40 active:bg-sky-500/60 transition-colors"
                 title="Drag to resize right panel horizontally (double-click to reset)"
               />
             )}

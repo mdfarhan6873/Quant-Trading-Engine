@@ -11,12 +11,15 @@ import time
 import urllib.request
 from typing import Any, Dict, List
 
+import httpx
 import pytz
 import upstox_client
 from upstox_client.feeder.market_data_streamer_v3 import MarketDataStreamerV3
 
 from core.config import settings
 from core.redis_client import redis_db
+from data_ingestion.greeks_engine import GreeksEngine
+from data_ingestion.live_market_poller import HEAVYWEIGHT_SYMBOLS
 
 logger = logging.getLogger(__name__)
 
@@ -226,15 +229,17 @@ class PrimaryDataNode:
         self.token_manager = TokenManager()
         self.token_manager.nearest_expiries = {}
         self.streamer = None
+        self.greeks = GreeksEngine()
+        self._opt_prev_oi: Dict[str, int] = {}
 
         self.configuration = upstox_client.Configuration()
-        self.configuration.access_token = settings.UPSTOX_ACCESS_TOKEN
+        self.configuration.access_token = settings.UPSTOX_DATA_TOKEN
         self.api_client = upstox_client.ApiClient(self.configuration)
 
     async def get_dynamic_subscription_list(self) -> List[str]:
         """
         Determines real Nifty & BankNifty ATM strikes dynamically from Upstox or Redis/NSE spot,
-        returning deduplicated instrument keys with core indices & futures prioritized.
+        returning deduplicated instrument keys with core indices, futures, and all 27 heavyweights.
         """
         priority_syms = [
             "INDEX:NIFTY50",
@@ -243,28 +248,19 @@ class PrimaryDataNode:
             "INDEX:INDIAVIX",
             "FUT:NIFTY:CURR",
             "FUT:BANKNIFTY:CURR",
-            "EQ:HDFCBANK",
-            "EQ:RELIANCE",
-            "EQ:ICICIBANK",
-            "EQ:INFY",
-            "EQ:TCS",
-            "EQ:LT",
-            "EQ:AXISBANK",
-            "EQ:KOTAKBANK",
-            "EQ:SBIN",
-        ]
+        ] + [f"EQ:{s}" for s in HEAVYWEIGHT_SYMBOLS]
         instruments = [self.token_manager.symbol_to_key.get(s) for s in priority_syms]
         instruments = [i for i in instruments if i]
 
         nifty_ltp = 0.0
         banknifty_ltp = 0.0
 
-        # 1. Try Upstox REST API first
+        # 1. Try Upstox REST API first using dedicated Data/Analytics Token
         try:
             nifty_key = self.token_manager.symbol_to_key.get("INDEX:NIFTY50")
             banknifty_key = self.token_manager.symbol_to_key.get("INDEX:NIFTYBANK")
             market_api = upstox_client.MarketQuoteApi(self.api_client)
-            if nifty_key and banknifty_key and settings.UPSTOX_ACCESS_TOKEN:
+            if nifty_key and banknifty_key and settings.UPSTOX_DATA_TOKEN:
                 quote_keys = f"{nifty_key},{banknifty_key}"
                 quote_res = await asyncio.to_thread(
                     market_api.get_full_market_quote, symbol=quote_keys, api_version="2.0"
@@ -413,6 +409,18 @@ class PrimaryDataNode:
                     change = round(ltp - prev_close, 2) if prev_close > 0 else 0.0
                     pct_change = round((change / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
 
+                    delta_oi = 0
+                    if internal_symbol.startswith("OPT:"):
+                        prev_oi = self._opt_prev_oi.get(internal_symbol)
+                        if prev_oi is not None and oi > 0:
+                            delta_oi = int(oi - prev_oi)
+                        else:
+                            cached_opt = await redis_db.get_json(f"LTP:{internal_symbol}")
+                            if cached_opt and cached_opt.get("delta_oi"):
+                                delta_oi = int(cached_opt.get("delta_oi", 0) or 0)
+
+                    imbalance = round(tbq / tsq, 2) if (tbq > 0 and tsq > 0) else 1.0
+
                     standardized_tick = {
                         "symbol": internal_symbol,
                         "ltp": ltp,
@@ -426,9 +434,11 @@ class PrimaryDataNode:
                         "day_change_pct": pct_change,
                         "volume": vol,
                         "oi": oi,
+                        "delta_oi": delta_oi,
                         "vwap": vwap,
                         "tbq": tbq,
                         "tsq": tsq,
+                        "imbalance": imbalance,
                         "bid": best_bid,
                         "ask": best_ask,
                         "bid_ask_spread": spread,
@@ -436,6 +446,9 @@ class PrimaryDataNode:
                         "source": "upstox_ws",
                         "timestamp": now_ts,
                     }
+
+                    if internal_symbol.startswith("EQ:") and tbq > 0 and tsq > 0:
+                        await redis_db.set_json(f"METRIC:IMBALANCE:{internal_symbol}", {"ratio": imbalance})
 
                     # If Upstox provides native OptionGreeks, persist directly too
                     upstox_greeks = market_ff.get("optionGreeks")
@@ -532,16 +545,147 @@ class PrimaryDataNode:
         except Exception as e:
             logger.error(f"Failed to start Upstox Streamer: {e}")
 
+    def _fetch_upstox_option_chain_sync(self, token: str, idx_name: str, inst_key: str) -> Dict[str, Any]:
+        """Fetches Upstox /v2/option/contract + /v2/option/chain for nearest active expiry."""
+        out: Dict[str, Any] = {"expiry": None, "rows": []}
+        try:
+            headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+            today_str = datetime.datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%Y-%m-%d")
+            with httpx.Client(timeout=10.0) as client:
+                r_c = client.get(
+                    "https://api.upstox.com/v2/option/contract",
+                    headers=headers,
+                    params={"instrument_key": inst_key},
+                )
+                if r_c.status_code != 200:
+                    return out
+                expiries = sorted({
+                    str(row.get("expiry"))
+                    for row in (r_c.json().get("data") or [])
+                    if isinstance(row, dict) and row.get("expiry") and str(row.get("expiry")) >= today_str
+                })
+                if not expiries:
+                    return out
+                nearest_exp = expiries[0]
+                out["expiry"] = nearest_exp
+                r_oc = client.get(
+                    "https://api.upstox.com/v2/option/chain",
+                    headers=headers,
+                    params={"instrument_key": inst_key, "expiry_date": nearest_exp},
+                )
+                if r_oc.status_code == 200:
+                    out["rows"] = r_oc.json().get("data") or []
+        except Exception as e:
+            logger.debug(f"Upstox option chain REST fetch notice ({idx_name}): {e}")
+        return out
+
+    async def _hydrate_upstox_option_chain(self):
+        """Populates ATM ± 20 option prev_oi, delta_oi, Bid/Ask, and native Greeks from Upstox Option Chain API."""
+        token = settings.UPSTOX_DATA_TOKEN
+        if not token:
+            return
+        targets = (
+            ("NIFTY", "NIFTY50", self.token_manager.symbol_to_key.get("INDEX:NIFTY50", "NSE_INDEX|Nifty 50"), 50),
+            ("BANKNIFTY", "BANKNIFTY", self.token_manager.symbol_to_key.get("INDEX:NIFTYBANK", "NSE_INDEX|Nifty Bank"), 100),
+        )
+        for idx_name, metric_key, idx_key, step in targets:
+            oc = await asyncio.to_thread(self._fetch_upstox_option_chain_sync, token, idx_name, idx_key)
+            rows = oc.get("rows") or []
+            if not rows:
+                continue
+            if oc.get("expiry"):
+                await redis_db.set_json(f"SYSTEM:EXPIRY:{idx_name}", {"expiry_date": oc["expiry"]})
+            spot_px = 0.0
+            for r in rows:
+                if r.get("underlying_spot_price"):
+                    spot_px = float(r["underlying_spot_price"])
+                    break
+            if spot_px <= 0:
+                cached_spot = await redis_db.get_json(f"LTP:INDEX:{metric_key}")
+                spot_px = float((cached_spot or {}).get("ltp", 0.0) or 0.0)
+            atm = int(round((spot_px or 25850) / step)) * step
+            min_s, max_s = atm - (20 * step), atm + (20 * step)
+            now_ts = time.time()
+
+            for row in rows:
+                strike = float(row.get("strike_price", 0) or 0)
+                if strike < min_s or strike > max_s:
+                    continue
+                for leg_field, opt_type in (("call_options", "CE"), ("put_options", "PE")):
+                    leg = row.get(leg_field)
+                    if not isinstance(leg, dict):
+                        continue
+                    md = leg.get("market_data") or {}
+                    gk = leg.get("option_greeks") or {}
+                    internal_sym = f"OPT:{idx_name}:{int(strike)}{opt_type}"
+                    oi = int(self._num(md.get("oi"), 0))
+                    prev_oi = int(self._num(md.get("prev_oi"), 0))
+                    self._opt_prev_oi[internal_sym] = prev_oi
+                    delta_oi = oi - prev_oi
+                    bid_p = self._num(md.get("bid_price"), 0.0)
+                    ask_p = self._num(md.get("ask_price"), 0.0)
+                    bid_q = int(self._num(md.get("bid_qty"), 0))
+                    ask_q = int(self._num(md.get("ask_qty"), 0))
+                    ltp = self._num(md.get("ltp"), 0.0)
+                    spread = round(max(0.0, ask_p - bid_p), 2) if (bid_p > 0 and ask_p > 0) else 0.0
+
+                    await redis_db.set_json(
+                        f"LTP:{internal_sym}",
+                        {
+                            "symbol": internal_sym,
+                            "strike_key": f"{int(strike)}{opt_type}",
+                            "ltp": round(ltp, 2),
+                            "close": self._num(md.get("close_price"), ltp),
+                            "volume": int(self._num(md.get("volume"), 0)),
+                            "oi": oi,
+                            "prev_oi": prev_oi,
+                            "delta_oi": delta_oi,
+                            "bid": bid_p,
+                            "ask": ask_p,
+                            "bid_qty": bid_q,
+                            "ask_qty": ask_q,
+                            "bid_ask_spread": spread,
+                            "bid_ask": {"depth": [{"bidP": bid_p, "bidQ": bid_q, "askP": ask_p, "askQ": ask_q}]},
+                            "iv": round(self._num(gk.get("iv"), 0.0), 2),
+                            "delta": round(self._num(gk.get("delta"), 0.0), 4),
+                            "gamma": round(self._num(gk.get("gamma"), 0.0), 5),
+                            "theta": round(self._num(gk.get("theta"), 0.0), 2),
+                            "vega": round(self._num(gk.get("vega"), 0.0), 2),
+                            "expiry_date": oc.get("expiry", ""),
+                            "source": "upstox_rest",
+                            "timestamp": now_ts,
+                        },
+                        expire=300,
+                    )
+                    if gk:
+                        await redis_db.set_json(
+                            f"GREEKS:{internal_sym}",
+                            {
+                                "iv": round(self._num(gk.get("iv"), 0.0), 2),
+                                "delta": round(self._num(gk.get("delta"), 0.0), 4),
+                                "gamma": round(self._num(gk.get("gamma"), 0.0), 5),
+                                "theta": round(self._num(gk.get("theta"), 0.0), 2),
+                                "vega": round(self._num(gk.get("vega"), 0.0), 2),
+                                "source": "upstox_chain",
+                            },
+                            expire=300,
+                        )
+
+            await self.greeks.calculate_pcr(f"INDEX:{metric_key}")
+            await self.greeks.calculate_max_pain(f"INDEX:{metric_key}")
+            await self.greeks.calculate_gex(f"INDEX:{metric_key}")
+
     async def run(self):
-        """Main entry point for Upstox Primary Node."""
+        """Main entry point for Upstox Primary Data Node (powered by 1-year Analytics Token)."""
         self.loop = asyncio.get_running_loop()
         try:
-            if not settings.UPSTOX_ACCESS_TOKEN:
-                logger.warning("UPSTOX_ACCESS_TOKEN missing. Running cleanly on NSE/Groww/Yahoo Real-Time Poller.")
+            data_token = settings.UPSTOX_DATA_TOKEN
+            if not data_token:
+                logger.warning("UPSTOX_ANALYTICS_TOKEN / UPSTOX_ACCESS_TOKEN missing. Running on NSE/Groww/Yahoo Real-Time Poller.")
                 await redis_db.set_json("SYSTEM:UPSTOX_STATUS", {"connected": False, "token_valid": False, "reason": "NO_TOKEN"})
                 return
 
-            logger.info("Initializing Upstox Primary Live Data Feed...")
+            logger.info("Initializing Upstox Primary Live Data Feed (Analytics/Market Stream V3)...")
             await asyncio.to_thread(self.token_manager.fetch_master)
 
             instrument_keys = await self.get_dynamic_subscription_list()
@@ -552,12 +696,16 @@ class PrimaryDataNode:
                 )
                 return
 
+            token_kind = "analytics" if (getattr(settings, "UPSTOX_ANALYTICS_TOKEN", "") or "").strip() else "oauth"
             await redis_db.set_json(
                 "SYSTEM:UPSTOX_STATUS",
-                {"connected": True, "token_valid": True, "instruments": len(instrument_keys)},
+                {"connected": True, "token_valid": True, "token_type": token_kind, "instruments": len(instrument_keys)},
             )
 
-            # Batch initial REST quotes cleanly across ALL priority + option instruments
+            # Hydrate full Option Chain prev_oi, delta_oi & Greeks natively from Upstox
+            await self._hydrate_upstox_option_chain()
+
+            # Batch initial REST quotes cleanly across indices, futures & all 27 heavyweights
             try:
                 market_api = upstox_client.MarketQuoteApi(self.api_client)
                 now_ts = time.time()
@@ -579,6 +727,9 @@ class PrimaryDataNode:
                             avg_p = self._num(getattr(details, "average_price", 0.0))
                             change = self._num(getattr(details, "net_change", ltp - prev_close if prev_close > 0 else 0.0))
                             pct_change = round((change / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
+                            tbq = int(self._num(getattr(details, "total_buy_quantity", 0)))
+                            tsq = int(self._num(getattr(details, "total_sell_quantity", 0)))
+                            imb = round(tbq / tsq, 2) if (tbq > 0 and tsq > 0) else 1.0
 
                             standardized_tick = {
                                 "symbol": internal_symbol,
@@ -589,14 +740,22 @@ class PrimaryDataNode:
                                 "low": self._num(getattr(ohlc, "low", ltp) if ohlc else ltp),
                                 "change": round(change, 2),
                                 "pct_change": pct_change,
+                                "day_change": round(change, 2),
+                                "day_change_pct": pct_change,
                                 "volume": vol,
                                 "oi": oi,
+                                "delta_oi": (oi - self._opt_prev_oi[internal_symbol]) if internal_symbol in self._opt_prev_oi else 0,
                                 "vwap": avg_p,
+                                "tbq": tbq,
+                                "tsq": tsq,
+                                "imbalance": imb,
                                 "bid_ask": {"depth": []},
                                 "source": "upstox_rest",
                                 "timestamp": now_ts,
                             }
                             await redis_db.set_json(f"LTP:{internal_symbol}", standardized_tick)
+                            if internal_symbol.startswith("EQ:") and tbq > 0 and tsq > 0:
+                                await redis_db.set_json(f"METRIC:IMBALANCE:{internal_symbol}", {"ratio": imb})
                 logger.info("Upstox initial REST quotes populated successfully.")
             except Exception as e:
                 logger.warning(f"Failed to fetch initial Upstox REST quotes: {e}")
@@ -613,6 +772,7 @@ class PrimaryDataNode:
                     {
                         "connected": self.is_connected,
                         "token_valid": self.token_valid,
+                        "token_type": token_kind,
                         "instruments": len(instrument_keys),
                     },
                 )

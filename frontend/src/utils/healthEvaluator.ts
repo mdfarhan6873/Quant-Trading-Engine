@@ -155,7 +155,9 @@ export function evaluate32DimensionsHealth(state?: MarketStateData | null): Dime
         : "Waiting Tick",
       latencyMs: 50,
       source: "Volume Delta Engine",
-      message: state.is_market_open ? "Tracking live contract volume delta per cycle" : "Market closed — ΔVol static until 09:15 IST",
+      message: state.is_market_open
+        ? "Tracking live contract volume delta per cycle"
+        : `Session closed (${state.market_session || "POST_CLOSE"}) — ΔVol static until 09:15 IST next open`,
     },
 
     // --- Category B: Options & Greeks Dynamics (Items 6 - 16) ---
@@ -331,7 +333,9 @@ export function evaluate32DimensionsHealth(state?: MarketStateData | null): Dime
       valueFormatted: fl.NIFTY_CVD !== undefined ? `${fl.NIFTY_CVD >= 0 ? "+" : ""}${fl.NIFTY_CVD.toLocaleString()}` : "Offline",
       latencyMs: 25,
       source: "Futures Aggressor Tracker",
-      message: state.is_market_open ? "Tracking live signed Futures volume ticks" : "Market closed — CVD starts at 09:15 IST tick flow",
+      message: state.is_market_open
+        ? "Tracking live signed Futures volume ticks"
+        : `Session closed (${state.market_session || "POST_CLOSE"}) — CVD resets at 09:15 IST next open`,
     },
     {
       id: 20,

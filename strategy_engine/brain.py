@@ -4,7 +4,12 @@ import time
 import datetime
 import pytz
 from core.config import settings
-from strategy_engine.state_builder import StateBuilder
+from strategy_engine.state_builder import (
+    StateBuilder,
+    build_closed_session_fallback_decision,
+    get_market_session_context,
+    is_decision_stale_for_session,
+)
 from strategy_engine.llm_client import LLMClient
 from strategy_engine.risk_manager import RiskManager
 from core.redis_client import redis_db
@@ -53,16 +58,24 @@ class StrategyBrain:
                 market_state = json.dumps(state_dict, separators=(",", ":")) if state_dict else "{}"
                 await redis_db.redis.set("FULL_MARKET_STATE", market_state)
 
-                is_open = state_dict.get("is_market_open", True)
+                session_ctx = state_dict.get("session_context") or get_market_session_context()
+                is_open = bool(session_ctx.get("is_market_open", False))
                 analysis_window = state_dict.get("analysis_window", None)
+                server_factor_audit = state_dict.get("factor_scorecard")
                 self.polling_interval = 5.0
 
                 system_prompt = await self.state_builder.get_system_prompt(
-                    is_open=is_open, analysis_window=analysis_window
+                    is_open=is_open,
+                    analysis_window=analysis_window,
+                    session_ctx=session_ctx,
                 )
 
                 state_hash = hashlib.md5(market_state.encode()).hexdigest()
-                has_open_positions = bool(state_dict.get("portfolio"))
+                raw_portfolio = state_dict.get("portfolio") or {}
+                has_open_positions = any(
+                    abs(int(p.get("net_qty", p.get("qty", 0)) or 0)) > 0
+                    for p in raw_portfolio.values()
+                ) if isinstance(raw_portfolio, dict) else False
 
                 if not getattr(self, "last_state_hash", None):
                     self.last_state_hash = ""
@@ -75,10 +88,14 @@ class StrategyBrain:
 
                 prev_decision = await redis_db.get_json("DECISION:LATEST")
                 exec_state = await redis_db.get_json("EXECUTION:STATE:LATEST")
+                decision_stale = is_decision_stale_for_session(
+                    prev_decision, session_ctx, has_open_positions=has_open_positions
+                )
+                llm_prev = None if decision_stale else prev_decision
                 tripartite_payload = (
                     self.state_builder.build_tripartite_llm_payload(
                         state_dict,
-                        previous_decision=prev_decision,
+                        previous_decision=llm_prev,
                         execution_state=exec_state,
                     )
                     if state_dict
@@ -86,7 +103,8 @@ class StrategyBrain:
                 )
 
                 tz = pytz.timezone("Asia/Kolkata")
-                today_str = datetime.datetime.now(tz).date().isoformat()
+                now_ist = datetime.datetime.now(tz)
+                today_str = session_ctx.get("trade_date") or now_ist.date().isoformat()
 
                 if analysis_window:
                     ran_key = f"ANALYSIS_RAN:{analysis_window}:{today_str}"
@@ -95,7 +113,13 @@ class StrategyBrain:
                         logger.info(f"Triggering Scheduled Market Analysis: {analysis_window}")
                         self.last_llm_call = time.time()
                         should_call_llm = True
-                        decision = await self.llm_client.get_decision(system_prompt, tripartite_payload)
+                        decision = await self.llm_client.get_decision(
+                            system_prompt,
+                            tripartite_payload,
+                            session_ctx=session_ctx,
+                            server_factor_audit=server_factor_audit,
+                            has_open_position=has_open_positions,
+                        )
                         if decision:
                             await redis_db.redis.set(ran_key, "1", ex=86400)
                             history_raw = await redis_db.redis.get("LATEST_MARKET_ANALYSIS")
@@ -104,16 +128,19 @@ class StrategyBrain:
                                 history = [history]
                             history.append({
                                 "window": analysis_window,
-                                "time": datetime.datetime.now(tz).isoformat(),
+                                "time": now_ist.isoformat(),
                                 "analysis": decision,
                             })
                             history = history[-3:]
                             await redis_db.redis.set("LATEST_MARKET_ANALYSIS", json.dumps(history))
                         is_analysis_call = True
                 elif not is_open:
-                    # Trigger automatic once-daily EOD closing archival after 15:35 IST on weekdays
-                    now_ist = datetime.datetime.now(tz)
-                    if now_ist.weekday() < 5 and (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 35)):
+                    # Trigger automatic once-daily EOD closing archival after 15:42 IST on non-holiday weekdays
+                    if (
+                        not session_ctx.get("is_weekend")
+                        and not session_ctx.get("is_holiday")
+                        and (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 42))
+                    ):
                         eod_key = f"EOD_RAN:{today_str}"
                         if not await redis_db.redis.get(eod_key) and state_dict:
                             try:
@@ -124,28 +151,52 @@ class StrategyBrain:
                             except Exception as eod_err:
                                 logger.debug(f"Auto EOD snapshot skipped: {eod_err}")
 
-                    # Run once on startup/afterhours if no decision exists yet so dashboard reflects macro regime
                     existing_signal = await redis_db.get_json("LATEST_AI_SIGNAL")
-                    if not existing_signal and state_dict and time_since_last_call >= 300.0:
-                        self.last_llm_call = time.time()
-                        should_call_llm = True
-                        decision = await self.llm_client.get_decision(system_prompt, tripartite_payload)
-                        is_analysis_call = True
+                    signal_stale = is_decision_stale_for_session(
+                        existing_signal, session_ctx, has_open_positions=has_open_positions
+                    )
+                    if state_dict and (signal_stale or time_since_last_call >= 1800.0):
+                        if self.last_llm_call == 0.0 or time_since_last_call >= 120.0:
+                            self.last_llm_call = time.time()
+                            should_call_llm = True
+                            decision = await self.llm_client.get_decision(
+                                system_prompt,
+                                tripartite_payload,
+                                session_ctx=session_ctx,
+                                server_factor_audit=server_factor_audit,
+                                has_open_position=has_open_positions,
+                            )
+                            is_analysis_call = True
+                        if not decision and signal_stale:
+                            # Immediately replace stale prior-session HOLD with honest closed-session briefing
+                            decision = build_closed_session_fallback_decision(state_dict, exec_state)
+                            is_analysis_call = True
                     else:
-                        logger.debug("Market is closed. Updating state but skipping LLM query to save API quotas.")
+                        logger.debug("Market is closed. Updating state and skipping off-hours LLM query.")
                 else:
-                    if has_open_positions or time_since_last_call >= 60.0:
+                    eval_interval = 15.0 if has_open_positions else 60.0
+                    if decision_stale or time_since_last_call >= eval_interval:
                         should_call_llm = True
                         self.last_state_hash = state_hash
                         self.last_llm_call = time.time()
-                        decision = await self.llm_client.get_decision(system_prompt, tripartite_payload)
+                        decision = await self.llm_client.get_decision(
+                            system_prompt,
+                            tripartite_payload,
+                            session_ctx=session_ctx,
+                            server_factor_audit=server_factor_audit,
+                            has_open_position=has_open_positions,
+                        )
                     else:
-                        logger.debug(f"Throttling LLM query to preserve rate limits (Next call in {60.0 - time_since_last_call:.1f}s)")
+                        logger.debug(f"Throttling LLM query to preserve rate limits (Next call in {eval_interval - time_since_last_call:.1f}s)")
 
                 if decision:
                     if is_open and not is_analysis_call:
                         # Run Risk Gauntlet BEFORE finalizing persistence so risk_controls reflect final approval
+                        decision["_session_ctx"] = session_ctx
+                        decision["_data_age_seconds"] = (state_dict.get("data_sources") or {}).get("data_age_seconds")
                         await self.risk_manager.process_decision(decision)
+                        decision.pop("_session_ctx", None)
+                        decision.pop("_data_age_seconds", None)
 
                     await redis_db.set_json("LATEST_AI_SIGNAL", decision)
                     await redis_db.set_json("DECISION:LATEST", decision)

@@ -9,18 +9,18 @@
   }
 
   body {
-    background: #070A0F;
-    color: #E2E8F0;
+    background: #F8FAFC;
+    color: #0F172A;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
     -webkit-font-smoothing: antialiased;
   }
 
-  ::selection { background: #05B3D0; color: #070A0F; }
+  ::selection { background: #BAE6FD; color: #0F172A; }
 
   ::-webkit-scrollbar { width: 4px; height: 4px; }
-  ::-webkit-scrollbar-track { background: #0A0E17; }
-  ::-webkit-scrollbar-thumb { background: #1E293B; border-radius: 2px; }
-  ::-webkit-scrollbar-thumb:hover { background: #05B3D0; }
+  ::-webkit-scrollbar-track { background: #F1F5F9; }
+  ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 2px; }
+  ::-webkit-scrollbar-thumb:hover { background: #0284C7; }
 }
 
 @keyframes blink {
@@ -36,7 +36,7 @@
 .blink-cursor {
   display: inline-block;
   width: 6px; height: 13px;
-  background: #05B3D0;
+  background: #0284C7;
   vertical-align: middle;
   margin-left: 2px;
   animation: blink 1s step-start infinite;

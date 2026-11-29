@@ -22,10 +22,19 @@ class Config:
     GROWW_API_KEY = os.getenv("GROWW_API_KEY", "")
     GROWW_API_SECRET = os.getenv("GROWW_API_SECRET", "")
 
+    # Market Data & Analytics Feed (Read-Only 1-Year Token — decoupled from live execution)
+    UPSTOX_ANALYTICS_TOKEN = os.getenv("UPSTOX_ANALYTICS_TOKEN", "")
+
+    # Live Broker Execution Credentials (Used ONLY when TRADING_MODE=LIVE)
     UPSTOX_API_KEY = os.getenv("UPSTOX_API_KEY", "")
     UPSTOX_API_SECRET = os.getenv("UPSTOX_API_SECRET", "")
     UPSTOX_REDIRECT_URI = os.getenv("UPSTOX_REDIRECT_URI", "")
     UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "")
+
+    @property
+    def UPSTOX_DATA_TOKEN(self) -> str:
+        """Prefers 1-year read-only Analytics Token for data ingestion, falling back to OAuth token."""
+        return (self.UPSTOX_ANALYTICS_TOKEN or self.UPSTOX_ACCESS_TOKEN or "").strip()
 
 
     # LLM Providers (Paid & Free Tiers + Local Ollama)

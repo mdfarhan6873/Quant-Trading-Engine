@@ -15,7 +15,7 @@ export default function RootLayout({
     <html lang="en" className="h-full antialiased" suppressHydrationWarning>
       <body
         suppressHydrationWarning
-        className="min-h-full flex flex-col font-mono bg-[#070A0F] text-[#E2E8F0] selection:bg-[#05B3D0] selection:text-[#070A0F]"
+        className="min-h-full flex flex-col font-mono bg-slate-50 text-slate-900 selection:bg-sky-200 selection:text-slate-900"
       >
         {children}
       </body>

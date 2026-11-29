@@ -7,11 +7,12 @@ import time
 
 sys.path.insert(0, ".")
 
+from core.config import settings
 from core.redis_client import redis_db
 from data_ingestion.daily_node import DailyDataNode
 from data_ingestion.greeks_engine import GreeksEngine
 from data_ingestion.eod_summarizer import EODSummarizer
-from data_ingestion.live_market_poller import LiveMarketPoller
+from data_ingestion.live_market_poller import HEAVYWEIGHT_SYMBOLS, LiveMarketPoller
 from data_ingestion.macro_node import MacroDataNode
 from data_ingestion.orderflow_engine import OrderflowEngine
 from data_ingestion.primary_node import PrimaryDataNode
@@ -53,6 +54,28 @@ def run_offline_unit_checks():
         assert vix and vix["ltp"] == 16.81 and vix["change"] == -0.86, f"Bad VIX tick: {vix}"
         assert n50 and n50["ltp"] == 25884.5 and n50["source"] == "upstox_ws", f"Bad N50 tick: {n50}"
         print(f"  Upstox V3 indexFF verified -> VIX={vix['ltp']} ({vix['change']}), NIFTY={n50['ltp']}")
+
+        # Upstox Option marketFF prev_oi / delta_oi preservation + 27-heavyweight coverage check
+        pnode._opt_prev_oi["OPT:NIFTY:25850CE"] = 100000
+        pnode.token_manager.key_to_symbol["NSE_FO|TEST25850CE"] = "OPT:NIFTY:25850CE"
+        await pnode.process_tick({
+            "feeds": {
+                "NSE_FO|TEST25850CE": {
+                    "fullFeed": {
+                        "marketFF": {
+                            "ltpc": {"ltp": 145.5, "cp": 130.0},
+                            "vtt": 550000,
+                            "oi": 142500,
+                            "tbq": 25000,
+                            "tsq": 10000,
+                        }
+                    }
+                }
+            }
+        })
+        opt_tick = await redis_db.get_json("LTP:OPT:NIFTY:25850CE")
+        assert opt_tick and opt_tick["delta_oi"] == 42500 and len(HEAVYWEIGHT_SYMBOLS) == 27, f"Bad OPT delta_oi: {opt_tick}"
+        print(f"  Upstox V3 marketFF delta_oi & 27-HW verified -> delta_oi={opt_tick['delta_oi']}, OBI={opt_tick['imbalance']}")
 
         # PaperTrader L2 depth + normalized OPT symbol test
         await redis_db.set_json(
@@ -165,6 +188,82 @@ def run_offline_unit_checks():
         assert trend_ok["action"] == "ENTER_PUT" and trend_ok["risk_controls"]["execution_authorized"] is True
         print(f"  Contract 1 Python Guardrails verified -> low_conf={low_conf['action']}(False), trend={trend_ok['action']}(True)")
 
+        # Situational Awareness: Session Engine, 32-Factor Scorecard, Stale-Decision Expiry & Risk Gates
+        import datetime as _dt
+        import pytz as _pytz
+        from strategy_engine.state_builder import (
+            IST,
+            build_closed_session_fallback_decision,
+            compute_32_factor_audit,
+            get_market_session_context,
+            is_decision_stale_for_session,
+        )
+
+        # Pick deterministic weekday & weekend timestamps in November 2026 (2026-11-28 Sat, 2026-11-25 Wed)
+        sat_ctx = get_market_session_context(IST.localize(_dt.datetime(2026, 11, 28, 23, 37, 27)))
+        assert sat_ctx["market_session"] == "WEEKEND" and not sat_ctx["is_market_open"] and not sat_ctx["new_entries_allowed"]
+        wed_morning = get_market_session_context(IST.localize(_dt.datetime(2026, 11, 25, 10, 30, 0)))
+        assert wed_morning["market_session"] == "MORNING_TREND" and wed_morning["is_market_open"] and wed_morning["new_entries_allowed"]
+        wed_closing = get_market_session_context(IST.localize(_dt.datetime(2026, 11, 25, 15, 6, 0)))
+        assert wed_closing["market_session"] == "CLOSING_WINDOW" and wed_closing["is_market_open"] and not wed_closing["new_entries_allowed"]
+        wed_sqoff = get_market_session_context(IST.localize(_dt.datetime(2026, 11, 25, 15, 15, 30)))
+        assert wed_sqoff["market_session"] == "SQUARE_OFF_ONLY" and wed_sqoff["square_off_window"] and not wed_sqoff["new_entries_allowed"]
+        wed_post = get_market_session_context(IST.localize(_dt.datetime(2026, 11, 25, 15, 41, 0)))
+        assert wed_post["market_session"] == "POST_CLOSE" and not wed_post["is_market_open"]
+
+        friday_stale_hold = {
+            "decision_id": "DEC_152930",
+            "timestamp": "2026-11-27T15:29:30+05:30",
+            "action": "HOLD",
+            "direction": "BEARISH",
+            "confidence": 89,
+            "symbol": "OPT:NIFTY:25600PE",
+        }
+        assert is_decision_stale_for_session(friday_stale_hold, sat_ctx, has_open_positions=False) is True
+
+        sample_state = {
+            "session_context": sat_ctx,
+            "indices": {
+                "NIFTY50": {"ltp": 25593.85, "day_change_pct": -1.12, "vwap": 25814.35, "dist_to_vwap": -220.5, "futures_ltp": 25695.0, "futures_premium": 101.15, "volume": 5000000, "delta_volume": -1000},
+                "BANKNIFTY": {"ltp": 63040.0, "day_change_pct": -0.75},
+                "NIFTYIT": {"ltp": 38000.0, "day_change_pct": -1.84},
+                "INDIAVIX": {"ltp": 16.53, "pct_change": -1.84},
+            },
+            "orderflow": {"NIFTY_PCR": 0.66, "NIFTY_CVD": -40040, "delta_nifty_cvd_1m": -1040, "AD_RATIO": 0.25, "AD_ADVANCES": 10, "AD_DECLINES": 40},
+            "options_data": {"NIFTY_GEX": 236e9, "NIFTY_MAXPAIN": 25700, "chain": {"NIFTY": {"25600PE": {"ltp": 151.35, "oi": 6020000, "delta_oi": -44000, "delta": -0.484, "gamma": 0.001, "theta": -12.5, "vega": 8.4, "iv": 14.74, "bid": 151.0, "ask": 151.4, "bid_ask_spread": 0.4, "tbq": 50000, "tsq": 45000}, "25700CE": {"ltp": 140.0, "oi": 8880000, "delta_oi": -82500}}}},
+            "heavyweights": {f"S{i}": {"day_change_pct": -1.2, "imbalance": 0.7} for i in range(10)},
+            "macro": {"GIFT_NIFTY": 25680.0, "DXY": 100.5, "CRUDE": 72.1, "BOND_10Y": 4.2},
+            "institutional": {"fii_net_crores": 5843.0, "dii_net_crores": 5631.0, "date": "26-Nov"},
+            "prev_ohlc": {"NIFTY50": {"pdh": 25989.2, "pdl": 25733.5}},
+            "indian_news": [{"title": "Market wraps lower"}],
+            "breaking_news": [],
+        }
+        scorecard = compute_32_factor_audit(sample_state)
+        assert scorecard["summary_metrics"]["total_factors_evaluated"] == 32 and len(scorecard["factors"]) == 32
+        sample_state["factor_scorecard"] = scorecard
+        closed_brief = build_closed_session_fallback_decision(sample_state)
+        assert closed_brief["action"] == "MARKET_CLOSED" and closed_brief["entry_confidence"] == 0 and closed_brief["risk_controls"]["execution_authorized"] is False
+        assert is_decision_stale_for_session(closed_brief, sat_ctx, has_open_positions=False) is False
+
+        flat_hold_blocked = lc._enforce_contract1(
+            {"action": "HOLD", "direction": "BEARISH", "confidence": 89, "symbol": "OPT:NIFTY:25600PE", "lots": 1},
+            session_ctx=wed_closing,
+            server_factor_audit=scorecard,
+            has_open_position=False,
+        )
+        assert flat_hold_blocked["action"] == "OBSERVE" and flat_hold_blocked["entry_confidence"] == 0 and flat_hold_blocked["direction_confidence"] == 89
+        assert flat_hold_blocked["factor_audit"]["summary_metrics"]["total_factors_evaluated"] == 32
+
+        embargo_blocked = lc._enforce_contract1(
+            {"action": "ENTER_PUT", "direction": "BEARISH", "confidence": 91, "direction_confidence": 91, "entry_confidence": 88, "symbol": "OPT:NIFTY:25600PE", "lots": 1},
+            session_ctx=wed_closing,
+            server_factor_audit=scorecard,
+            has_open_position=False,
+        )
+        assert embargo_blocked["action"] == "OBSERVE" and embargo_blocked["risk_controls"]["execution_authorized"] is False
+        assert any("CLOSING_WINDOW" in br for br in embargo_blocked["risk_controls"]["block_reasons"])
+        print("  Situational session engine, 32-factor scorecard, and stale-signal expiry verified cleanly")
+
         # OrderflowEngine CVD reconnect/source-mismatch regression check
         oe = OrderflowEngine()
         await oe.process_tick({"symbol": "FUT:NIFTY:CURR", "ltp": 25700.0, "volume": 2700000, "source": "nse_official"})
@@ -193,6 +292,20 @@ def run_offline_unit_checks():
             )
             rm = RiskManager(mode="PAPER")
             await rm.paper_trader.hydrate_from_redis()
+
+            # Verify RiskManager session & staleness blocks (WEEKEND, CLOSING_WINDOW, STALE_DATA)
+            blocked_wknd = {"action": "ENTER_PUT", "symbol": "OPT:NIFTY:25600PE", "confidence": 92, "entry_confidence": 92, "_session_ctx": sat_ctx}
+            await rm.process_decision(blocked_wknd)
+            assert blocked_wknd["risk_controls"]["execution_authorized"] is False and any("WEEKEND" in r for r in blocked_wknd["risk_controls"]["block_reasons"])
+
+            blocked_emb = {"action": "ENTER_PUT", "symbol": "OPT:NIFTY:25600PE", "confidence": 92, "entry_confidence": 92, "_session_ctx": wed_closing}
+            await rm.process_decision(blocked_emb)
+            assert blocked_emb["risk_controls"]["execution_authorized"] is False and any("CLOSING_WINDOW" in r for r in blocked_emb["risk_controls"]["block_reasons"])
+
+            blocked_stale = {"action": "ENTER_PUT", "symbol": "OPT:NIFTY:25600PE", "confidence": 92, "entry_confidence": 92, "_session_ctx": wed_morning, "_data_age_seconds": 185.0}
+            await rm.process_decision(blocked_stale)
+            assert blocked_stale["risk_controls"]["execution_authorized"] is False and any("STALE_MARKET_DATA" in r for r in blocked_stale["risk_controls"]["block_reasons"])
+
             await rm.process_decision({"action": "SELL", "symbol": "OPT:NIFTY:25700CE", "qty": 65, "confidence": 100, "reason": "Unit Exit"})
             pos_after_exit = await redis_db.get_json("PAPER_POSITIONS") or {}
             assert "OPT:NIFTY:25700CE" not in pos_after_exit, f"Closed position lingered in Redis: {pos_after_exit}"
@@ -200,6 +313,40 @@ def run_offline_unit_checks():
             count_before = len(rm.paper_trader.trade_log)
             await rm.process_decision({"action": "SELL", "symbol": "OPT:NIFTY:25700CE", "qty": 65, "confidence": 100, "reason": "Duplicate Exit"})
             assert len(rm.paper_trader.trade_log) == count_before, "Duplicate SELL executed when position already flat!"
+
+            # Verify authorized entry works in MORNING_TREND with fresh feed once cooldown cleared
+            rm.last_trade_closed_time = 0.0
+            await redis_db.set_json("LTP:OPT:NIFTY:25600PE", {"ltp": 150.0, "bid": 149.8, "ask": 150.2})
+            ok_entry = {
+                "action": "ENTER_PUT",
+                "symbol": "OPT:NIFTY:25600PE",
+                "lots": 1,
+                "confidence": 86,
+                "direction_confidence": 88,
+                "setup_confidence": 85,
+                "entry_confidence": 86,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 2.0,
+                "factor_audit": scorecard,
+            }
+            executed = await rm.process_decision(ok_entry)
+            assert executed is True and ok_entry["risk_controls"]["execution_authorized"] is True
+            assert ok_entry["risk_controls"]["max_lots_permitted"] == 1
+
+            # Verify LIVE EOD 15:15+ square-off triggers once per day on groww_router
+            live_rm = RiskManager(mode="PAPER")
+            live_rm.mode = "LIVE"
+            called_close = []
+
+            class _StubRouter:
+                async def close_all_positions(self):
+                    called_close.append(True)
+                    return True
+
+            live_rm.groww_router = _StubRouter()
+            assert await live_rm._maybe_square_off_live_eod(wed_sqoff) is True
+            assert len(called_close) == 1
+            assert await live_rm._maybe_square_off_live_eod(wed_sqoff) is False  # Idempotent per day!
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db
@@ -234,11 +381,18 @@ async def run_live_e2e_pipeline():
 
     daily = DailyDataNode()
     greeks = GreeksEngine()
+    primary = PrimaryDataNode()
     poller = LiveMarketPoller(greeks_engine=greeks)
     macro = MacroDataNode()
     sb = StateBuilder()
 
     await daily.fetch_boot_data()
+    if settings.UPSTOX_DATA_TOKEN:
+        await asyncio.to_thread(primary.token_manager.fetch_master)
+        sub_keys = await primary.get_dynamic_subscription_list()
+        await primary._hydrate_upstox_option_chain()
+        print(f"  Upstox Analytics Live Check -> token_valid={primary.token_valid}, subscribed_keys={len(sub_keys)}")
+        assert primary.token_valid and len(sub_keys) >= 180, f"Expected valid Upstox Analytics keys, got valid={primary.token_valid} count={len(sub_keys)}"
     await poller.poll_once()
     await macro.poll_once()
 
@@ -273,14 +427,16 @@ async def run_live_e2e_pipeline():
     assert len(opt.get("chain", {}).get("NIFTY", {})) > 10, "Option chain incomplete!"
     assert len(candles.get("candles", [])) > 10, "Real 1m candles missing!"
 
-    # Verify long-term & multi-timeframe candle fetchers
+    # Verify long-term & multi-timeframe candle fetchers (including real 1m India VIX from Upstox V3!)
     daily_1y = await asyncio.to_thread(poller._fetch_real_candles_sync, "NIFTY50", "1d", "1Y")
     weekly_5y = await asyncio.to_thread(poller._fetch_real_candles_sync, "BANKNIFTY", "1wk", "5Y")
     hourly_6m = await asyncio.to_thread(poller._fetch_real_candles_sync, "INDIAVIX", "1h", "6M")
+    vix_1m_1d = await asyncio.to_thread(poller._fetch_real_candles_sync, "INDIAVIX", "1m", "1D")
     assert len(daily_1y) > 200, f"Expected >200 1d bars, got {len(daily_1y)}"
     assert len(weekly_5y) > 200, f"Expected >200 1wk bars, got {len(weekly_5y)}"
     assert len(hourly_6m) > 200, f"Expected >200 VIX 1h bars, got {len(hourly_6m)}"
-    print(f"  LONG CANDLES: NIFTY 1d/1Y={len(daily_1y)} | BANK 1wk/5Y={len(weekly_5y)} | VIX 1h/6M={len(hourly_6m)}")
+    assert len(vix_1m_1d) > 200, f"Expected >200 VIX 1m bars from Upstox V3, got {len(vix_1m_1d)}"
+    print(f"  LONG CANDLES: NIFTY 1d/1Y={len(daily_1y)} | BANK 1wk/5Y={len(weekly_5y)} | VIX 1h/6M={len(hourly_6m)} | VIX 1m/1D={len(vix_1m_1d)}")
 
     await redis_db.close()
     print("\nALL LIVE PIPELINE ASSERTIONS PASSED!")

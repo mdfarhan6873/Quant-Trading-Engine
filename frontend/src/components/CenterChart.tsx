@@ -226,27 +226,27 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
 
     const chart = createChart(container, {
       layout: {
-        background: { type: ColorType.Solid, color: "#0C101A" },
-        textColor: "#94A3B8",
+        background: { type: ColorType.Solid, color: "#FFFFFF" },
+        textColor: "#475569",
         fontSize: 10,
         fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
       },
       grid: {
-        vertLines: { color: "#151E2E" },
-        horzLines: { color: "#151E2E" },
+        vertLines: { color: "#F1F5F9" },
+        horzLines: { color: "#F1F5F9" },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
-        vertLine: { color: "#334155", style: LineStyle.Dashed, labelBackgroundColor: "#0E7490" },
-        horzLine: { color: "#334155", style: LineStyle.Dashed, labelBackgroundColor: "#0E7490" },
+        vertLine: { color: "#94A3B8", style: LineStyle.Dashed, labelBackgroundColor: "#0F172A" },
+        horzLine: { color: "#94A3B8", style: LineStyle.Dashed, labelBackgroundColor: "#0F172A" },
       },
       rightPriceScale: {
-        borderColor: "#1E2638",
+        borderColor: "#E2E8F0",
         autoScale: true,
         scaleMargins: { top: 0.1, bottom: 0.22 },
       },
       timeScale: {
-        borderColor: "#1E2638",
+        borderColor: "#E2E8F0",
         timeVisible: !isLongTerm,
         secondsVisible: false,
         rightOffset: 6,
@@ -278,18 +278,18 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     const mainSeries =
       chartType === "candle"
         ? chart.addSeries(CandlestickSeries, {
-            upColor: "#10B981",
-            downColor: "#F43F5E",
-            borderUpColor: "#10B981",
-            borderDownColor: "#F43F5E",
-            wickUpColor: "#34D399",
-            wickDownColor: "#FB7185",
+            upColor: "#059669",
+            downColor: "#DC2626",
+            borderUpColor: "#059669",
+            borderDownColor: "#DC2626",
+            wickUpColor: "#10B981",
+            wickDownColor: "#EF4444",
           })
         : chart.addSeries(AreaSeries, {
-            lineColor: "#06B6D4",
+            lineColor: "#0284C7",
             lineWidth: 2,
-            topColor: "rgba(6, 182, 212, 0.28)",
-            bottomColor: "rgba(6, 182, 212, 0.02)",
+            topColor: "rgba(2, 132, 199, 0.22)",
+            bottomColor: "rgba(2, 132, 199, 0.02)",
           });
 
     const volSeries = chart.addSeries(HistogramSeries, {
@@ -434,7 +434,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       priceLinesRef.current.push(
         mainSeries.createPriceLine({
           price: currentVWAP,
-          color: "#F59E0B",
+          color: "#D97706",
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
@@ -446,7 +446,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       priceLinesRef.current.push(
         mainSeries.createPriceLine({
           price: pdh,
-          color: "#A855F7",
+          color: "#7C3AED",
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
@@ -458,7 +458,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       priceLinesRef.current.push(
         mainSeries.createPriceLine({
           price: pdl,
-          color: "#A855F7",
+          color: "#7C3AED",
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
@@ -501,16 +501,16 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
   const isAboveVwap = currentLTP > 0 && currentVWAP > 0 && currentLTP >= currentVWAP;
 
   return (
-    <div className="flex flex-col bg-[#0C101A] border-b border-[#1E2638] h-full overflow-hidden select-none font-mono">
+    <div className="flex flex-col bg-white border-b border-slate-200 h-full overflow-hidden select-none font-mono">
       {/* Top Toolbar: Indices + Timeframe + Range + Overlays */}
-      <div className="min-h-9 px-3 py-1 bg-[#0A0E17] border-b border-[#1E2638] flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+      <div className="min-h-9 px-3 py-1 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
         <div className="flex items-center gap-1 flex-wrap">
           <button
             onClick={() => setActiveTab("NIFTY50")}
             className={`px-2 py-1 rounded text-[11px] font-bold tracking-wider transition-colors ${
               activeTab === "NIFTY50"
-                ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
-                : "text-slate-400 hover:text-slate-200"
+                ? "bg-sky-50 text-sky-700 border border-sky-300"
+                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
             }`}
           >
             NIFTY 50 ({nifty?.ltp ? `₹${nifty.ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "—"})
@@ -520,8 +520,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
             onClick={() => setActiveTab("BANKNIFTY")}
             className={`px-2 py-1 rounded text-[11px] font-bold tracking-wider transition-colors ${
               activeTab === "BANKNIFTY"
-                ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
-                : "text-slate-400 hover:text-slate-200"
+                ? "bg-sky-50 text-sky-700 border border-sky-300"
+                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
             }`}
           >
             BANK NIFTY ({bank?.ltp ? `₹${bank.ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "—"})
@@ -531,8 +531,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
             onClick={() => setActiveTab("INDIAVIX")}
             className={`px-2 py-1 rounded text-[11px] font-bold tracking-wider transition-colors ${
               activeTab === "INDIAVIX"
-                ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                : "text-slate-400 hover:text-slate-200"
+                ? "bg-amber-50 text-amber-800 border border-amber-300"
+                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
             }`}
           >
             VIX ({vix?.ltp ? vix.ltp.toFixed(2) : "—"})
@@ -541,13 +541,13 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
 
         <div className="flex items-center flex-wrap gap-1.5">
           {/* Timeframe Selector */}
-          <div className="flex items-center bg-[#131926] p-0.5 rounded border border-[#1E2638] text-[10px]">
+          <div className="flex items-center bg-slate-100 p-0.5 rounded border border-slate-200 text-[10px]">
             {TIMEFRAMES.map((tf) => (
               <button
                 key={tf}
                 onClick={() => handleSelectTimeframe(tf)}
                 className={`px-1.5 py-0.5 rounded transition-colors ${
-                  timeframe === tf ? "bg-cyan-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"
+                  timeframe === tf ? "bg-sky-600 text-white font-bold" : "text-slate-600 hover:text-slate-900 hover:bg-white"
                 }`}
               >
                 {tf.toUpperCase()}
@@ -556,13 +556,13 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
           </div>
 
           {/* Horizon Range Presets */}
-          <div className="flex items-center bg-[#131926] p-0.5 rounded border border-[#1E2638] text-[10px]">
+          <div className="flex items-center bg-slate-100 p-0.5 rounded border border-slate-200 text-[10px]">
             {RANGES.map((rng) => (
               <button
                 key={rng}
                 onClick={() => handleSelectRange(rng)}
                 className={`px-1.5 py-0.5 rounded transition-colors ${
-                  range === rng ? "bg-indigo-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"
+                  range === rng ? "bg-indigo-600 text-white font-bold" : "text-slate-600 hover:text-slate-900 hover:bg-white"
                 }`}
               >
                 {rng}
@@ -573,8 +573,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
           {!isLongTerm && activeTab !== "INDIAVIX" && (
             <button
               onClick={() => setShowVWAP(!showVWAP)}
-              className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                showVWAP ? "bg-amber-500/20 text-amber-300 border-amber-500/40" : "text-slate-500 border-[#1E2638]"
+              className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
+                showVWAP ? "bg-amber-50 text-amber-800 border-amber-300" : "bg-white text-slate-500 border-slate-200"
               }`}
             >
               VWAP
@@ -584,8 +584,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
           {activeTab !== "INDIAVIX" && (
             <button
               onClick={() => setShowLevels(!showLevels)}
-              className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                showLevels ? "bg-purple-500/20 text-purple-300 border-purple-500/40" : "text-slate-500 border-[#1E2638]"
+              className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
+                showLevels ? "bg-purple-50 text-purple-700 border-purple-300" : "bg-white text-slate-500 border-slate-200"
               }`}
             >
               PDH/PDL
@@ -594,7 +594,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
 
           <button
             onClick={() => setChartType(chartType === "candle" ? "area" : "candle")}
-            className="text-[10px] text-slate-300 hover:text-cyan-400 px-1.5 py-0.5 rounded bg-[#131926] border border-[#1E2638]"
+            className="text-[10px] text-slate-700 hover:text-sky-700 font-semibold px-1.5 py-0.5 rounded bg-white border border-slate-200"
           >
             {chartType === "candle" ? "CANDLES" : "AREA"}
           </button>
@@ -605,8 +605,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
               setAutoScaleY(nextAuto);
               chartRef.current?.priceScale("right").applyOptions({ autoScale: nextAuto });
             }}
-            className={`text-[10px] px-1.5 py-0.5 rounded border ${
-              autoScaleY ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" : "text-slate-400 border-[#1E2638]"
+            className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
+              autoScaleY ? "bg-emerald-50 text-emerald-700 border-emerald-300" : "bg-white text-slate-500 border-slate-200"
             }`}
             title="Toggle Vertical Y-Axis Auto-Scale (or drag price axis directly)"
           >
@@ -619,7 +619,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
               chartRef.current?.priceScale("right").applyOptions({ autoScale: true });
               chartRef.current?.timeScale().fitContent();
             }}
-            className="p-1 text-slate-400 hover:text-cyan-400 rounded"
+            className="p-1 text-slate-500 hover:text-sky-600 rounded"
             title="Reset horizontal & vertical chart scale"
           >
             <RotateCcw size={12} />
@@ -628,7 +628,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
           {onToggleMaximize && (
             <button
               onClick={onToggleMaximize}
-              className={`p-1 rounded transition-colors ${isMaximized ? "text-cyan-400 bg-cyan-500/15" : "text-slate-400 hover:text-cyan-400"}`}
+              className={`p-1 rounded transition-colors ${isMaximized ? "text-sky-700 bg-sky-100" : "text-slate-500 hover:text-sky-600"}`}
               title={isMaximized ? "Restore split IDE layout" : "Maximize chart panel"}
             >
               {isMaximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
@@ -637,28 +637,28 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
 
           <button
             onClick={() => void fetchCandles(activeTab, timeframe, range, true)}
-            className="p-1 text-slate-400 hover:text-cyan-400 rounded"
+            className="p-1 text-slate-500 hover:text-sky-600 rounded"
             title="Reload OHLC data"
           >
-            <RefreshCw size={12} className={loading ? "animate-spin text-cyan-400" : ""} />
+            <RefreshCw size={12} className={loading ? "animate-spin text-sky-600" : ""} />
           </button>
         </div>
       </div>
 
       {/* Live OHLCV Crosshair Readout Bar */}
-      <div className="px-3 py-1 bg-[#0B0F18] border-b border-[#161E2E] flex flex-wrap items-center justify-between gap-2 text-[10px] shrink-0">
+      <div className="px-3 py-1 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[10px] shrink-0">
         {displayLegend ? (
-          <div className="flex flex-wrap items-center gap-3 text-slate-300">
-            <span className="text-cyan-400 font-bold">{displayLegend.timeLabel} IST</span>
-            <span>O: <b className="text-white">{displayLegend.open.toFixed(2)}</b></span>
-            <span>H: <b className="text-emerald-400">{displayLegend.high.toFixed(2)}</b></span>
-            <span>L: <b className="text-rose-400">{displayLegend.low.toFixed(2)}</b></span>
+          <div className="flex flex-wrap items-center gap-3 text-slate-600">
+            <span className="text-sky-700 font-bold">{displayLegend.timeLabel} IST</span>
+            <span>O: <b className="text-slate-900">{displayLegend.open.toFixed(2)}</b></span>
+            <span>H: <b className="text-emerald-700">{displayLegend.high.toFixed(2)}</b></span>
+            <span>L: <b className="text-rose-600">{displayLegend.low.toFixed(2)}</b></span>
             <span>
-              C: <b className={displayLegend.changePct >= 0 ? "text-emerald-400" : "text-rose-400"}>{displayLegend.close.toFixed(2)}</b>
+              C: <b className={displayLegend.changePct >= 0 ? "text-emerald-700" : "text-rose-600"}>{displayLegend.close.toFixed(2)}</b>
               {" "}({displayLegend.changePct >= 0 ? "+" : ""}{displayLegend.changePct.toFixed(2)}%)
             </span>
             {displayLegend.volume > 0 && (
-              <span>VOL: <b className="text-slate-200">{displayLegend.volume.toLocaleString("en-IN")}</b></span>
+              <span>VOL: <b className="text-slate-800">{displayLegend.volume.toLocaleString("en-IN")}</b></span>
             )}
           </div>
         ) : (
@@ -667,8 +667,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
 
         {activeTab !== "INDIAVIX" && currentVWAP > 0 && !isLongTerm && (
           <div className="flex items-center gap-2">
-            <span className="text-amber-300">VWAP: {currentVWAP.toFixed(2)}</span>
-            <span className={`font-bold ${isAboveVwap ? "text-emerald-400" : "text-rose-400"}`}>
+            <span className="text-amber-700 font-semibold">VWAP: {currentVWAP.toFixed(2)}</span>
+            <span className={`font-bold ${isAboveVwap ? "text-emerald-700" : "text-rose-600"}`}>
               ({isAboveVwap ? "+" : ""}{(currentLTP - currentVWAP).toFixed(1)} pts)
             </span>
           </div>
@@ -676,26 +676,26 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       </div>
 
       {/* Lightweight Charts Canvas Container */}
-      <div className="relative flex-1 w-full min-h-[140px] overflow-hidden bg-[#0C101A]">
+      <div className="relative flex-1 w-full min-h-[140px] overflow-hidden bg-white">
         <div ref={containerRef} className="w-full h-full" />
         {(candles.length === 0 || loading) && (
-          <div className="absolute inset-0 flex items-center justify-center bg-[#0C101A]/75 text-slate-400 text-xs pointer-events-none">
+          <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-slate-600 text-xs pointer-events-none">
             {loading ? `Loading ${activeTab} ${timeframe.toUpperCase()} (${range}) real exchange bars...` : `Waiting for ${activeTab} candles...`}
           </div>
         )}
       </div>
 
       {/* Footer Info Strip */}
-      <div className="h-6 px-3 bg-[#090D15] border-t border-[#182030] flex items-center justify-between text-[10px] text-slate-400 shrink-0">
+      <div className="h-6 px-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-[10px] text-slate-600 shrink-0">
         <div className="flex items-center gap-3">
           <span>
-            SOURCE: <span className="text-emerald-400 font-bold">{feedSource} ({candles.length} BARS • {timeframe.toUpperCase()} / {range})</span>
+            SOURCE: <span className="text-emerald-700 font-bold">{feedSource} ({candles.length} BARS • {timeframe.toUpperCase()} / {range})</span>
           </span>
-          {pdh > 0 && <span>PDH: <span className="text-slate-200">{pdh.toFixed(1)}</span></span>}
-          {pdl > 0 && <span>PDL: <span className="text-slate-200">{pdl.toFixed(1)}</span></span>}
+          {pdh > 0 && <span>PDH: <span className="text-slate-900 font-semibold">{pdh.toFixed(1)}</span></span>}
+          {pdl > 0 && <span>PDL: <span className="text-slate-900 font-semibold">{pdl.toFixed(1)}</span></span>}
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-cyan-400 font-bold">INTERACTIVE ZOOM &amp; PAN</span>
+          <span className="text-sky-700 font-bold">INTERACTIVE ZOOM &amp; PAN</span>
         </div>
       </div>
     </div>

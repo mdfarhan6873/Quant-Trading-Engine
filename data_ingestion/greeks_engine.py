@@ -23,7 +23,7 @@ class GreeksEngine:
 
     def compute_dte_from_date(self, expiry_str: str = "") -> float:
         """
-        Calculates exact fractional Days to Expiry (DTE) until 15:30 IST on expiry date.
+        Calculates exact fractional Days to Expiry (DTE) until 15:40 IST (NSE F&O close) on expiry date.
         Supports 'YYYY-MM-DD' and 'DD-Mon-YYYY' (e.g. '01-Dec-2026').
         """
         now = datetime.datetime.now(self.tz)
@@ -33,7 +33,7 @@ class GreeksEngine:
             for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y"):
                 try:
                     d = datetime.datetime.strptime(expiry_str.strip()[:11], fmt).date()
-                    expiry_dt = self.tz.localize(datetime.datetime.combine(d, datetime.time(15, 30)))
+                    expiry_dt = self.tz.localize(datetime.datetime.combine(d, datetime.time(15, 40)))
                     break
                 except Exception:
                     continue
@@ -43,7 +43,7 @@ class GreeksEngine:
             today = now.date()
             days_ahead = (1 - today.weekday()) % 7
             exp_date = today + datetime.timedelta(days=days_ahead)
-            expiry_dt = self.tz.localize(datetime.datetime.combine(exp_date, datetime.time(15, 30)))
+            expiry_dt = self.tz.localize(datetime.datetime.combine(exp_date, datetime.time(15, 40)))
             if expiry_dt <= now:
                 expiry_dt += datetime.timedelta(days=7)
 

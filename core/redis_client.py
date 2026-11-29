@@ -132,11 +132,12 @@ class RedisManager:
             self.redis_pool = None
             logger.info("Redis connection closed.")
 
-    async def set_json(self, key: str, value: dict, expire: int = None):
+    async def set_json(self, key: str, value: dict, expire: int = None, ex: int = None):
         """Stores a dictionary as a JSON string in Redis (and memory mirror)."""
         try:
+            ttl = ex if ex is not None else expire
             json_str = json.dumps(value)
-            await self.redis.set(key, json_str, ex=expire)
+            await self.redis.set(key, json_str, ex=ttl)
         except Exception as e:
             logger.error(f"Failed to set JSON for key {key}: {e}")
 
