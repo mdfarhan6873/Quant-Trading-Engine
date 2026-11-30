@@ -59,6 +59,7 @@ class RiskManager:
         self.max_data_stale_seconds = 120.0
         self.max_entry_spread_pts = 8.0
         self._live_eod_squared_off_date: Optional[str] = None
+        self._cooldown_was_active: bool = False
 
     async def initialize(self) -> bool:
         """Arms the risk manager, hydrates open Paper positions & today's SQLite counts, and authenticates routers."""
@@ -102,13 +103,17 @@ class RiskManager:
             buy_count = 0
             realized_pnl = 0.0
             last_sell_ts = 0.0
+            tz_ist = pytz.timezone("Asia/Kolkata")
             for act, pnl_val, ts_str in rows:
                 if act == "BUY":
                     buy_count += 1
                 elif act == "SELL":
                     realized_pnl += float(pnl_val or 0.0)
                     try:
-                        last_sell_ts = datetime.datetime.fromisoformat(ts_str).timestamp()
+                        dt_parsed = datetime.datetime.fromisoformat(ts_str)
+                        if dt_parsed.tzinfo is None:
+                            dt_parsed = tz_ist.localize(dt_parsed)
+                        last_sell_ts = dt_parsed.timestamp()
                     except Exception:
                         pass
 
@@ -235,6 +240,15 @@ class RiskManager:
         if raw_action in ["OBSERVE", "HOLD", "NO_TRADE", "PRESERVE_CAPITAL", "ANALYSIS", "MARKET_CLOSED"]:
             risk_controls["execution_authorized"] = False
             risk_controls["max_lots_permitted"] = 0
+            cooldown_rem = 0
+            if self.last_trade_closed_time > 0:
+                cooldown_rem = max(0, int(self.post_trade_cooldown_seconds - (time.time() - self.last_trade_closed_time)))
+            if cooldown_rem > 0:
+                risk_controls["post_trade_cooldown_active"] = True
+                if not any(r.startswith("COOLDOWN_ACTIVE") for r in block_reasons):
+                    block_reasons.append(f"COOLDOWN_ACTIVE:{cooldown_rem}s")
+            else:
+                block_reasons = [r for r in block_reasons if not r.startswith("COOLDOWN_ACTIVE")]
             risk_controls["block_reasons"] = block_reasons
             logger.debug(f"Patience Engine: Maintaining {raw_action} state. Zero capital committed.")
             return True
@@ -641,6 +655,14 @@ class RiskManager:
                         await self.process_decision(exit_request)
                     elif updated_positions is not None:
                         await self.sync_execution_state()
+
+                # Keep EXECUTION:STATE:LATEST countdown fresh even when 0 positions are open
+                cooldown_now = 0
+                if self.last_trade_closed_time > 0:
+                    cooldown_now = max(0, int(self.post_trade_cooldown_seconds - (time.time() - self.last_trade_closed_time)))
+                if cooldown_now > 0 or self._cooldown_was_active:
+                    self._cooldown_was_active = cooldown_now > 0
+                    await self.sync_execution_state()
 
             except Exception as e:
                 logger.error(f"Error in Risk Manager Fast Loop: {e}")

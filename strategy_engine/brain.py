@@ -87,7 +87,8 @@ class StrategyBrain:
                 should_call_llm = False
 
                 prev_decision = await redis_db.get_json("DECISION:LATEST")
-                exec_state = await redis_db.get_json("EXECUTION:STATE:LATEST")
+                # Always recompute live execution state (cooldown countdown, market_session, capital) before LLM evaluation
+                exec_state = await self.risk_manager.sync_execution_state()
                 decision_stale = is_decision_stale_for_session(
                     prev_decision, session_ctx, has_open_positions=has_open_positions
                 )

@@ -347,6 +347,28 @@ def run_offline_unit_checks():
             assert await live_rm._maybe_square_off_live_eod(wed_sqoff) is True
             assert len(called_close) == 1
             assert await live_rm._maybe_square_off_live_eod(wed_sqoff) is False  # Idempotent per day!
+
+            # Cooldown countdown & expiry regression test (no frozen 1199s in Redis when flat!)
+            import time as _t
+            rm.last_trade_closed_time = _t.time() - 300.0
+            es_active = await rm.sync_execution_state()
+            assert 885 <= es_active["cooldown_remaining_seconds"] <= 901, f"Bad active cooldown: {es_active}"
+            obs_during = {"action": "OBSERVE", "symbol": "", "confidence": 65, "_session_ctx": wed_morning}
+            await rm.process_decision(obs_during)
+            assert any("COOLDOWN_ACTIVE:" in b for b in obs_during["risk_controls"]["block_reasons"])
+
+            rm.last_trade_closed_time = _t.time() - 1250.0  # > 20 mins elapsed
+            es_expired = await rm.sync_execution_state()
+            assert es_expired["cooldown_remaining_seconds"] == 0, f"Cooldown did not expire: {es_expired}"
+            obs_after = {
+                "action": "OBSERVE",
+                "symbol": "",
+                "confidence": 65,
+                "_session_ctx": wed_morning,
+                "risk_controls": {"block_reasons": ["COOLDOWN_ACTIVE:1199s"]},
+            }
+            await rm.process_decision(obs_after)
+            assert not any("COOLDOWN_ACTIVE:" in b for b in obs_after["risk_controls"]["block_reasons"])
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db
