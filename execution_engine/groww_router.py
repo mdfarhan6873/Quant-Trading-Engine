@@ -50,11 +50,22 @@ class GrowwRouter:
             logger.critical(f"Groww Authentication Exception: {e}")
             return False
 
+    @staticmethod
+    def _to_broker_symbol(symbol: str) -> str:
+        """Converts internal symbols like OPT:NIFTY:25900PE to exchange-safe format when needed."""
+        sym = (symbol or "").strip()
+        if sym.startswith("OPT:"):
+            parts = sym.split(":")
+            if len(parts) == 3:
+                return f"{parts[1]}{parts[2]}"
+        return sym
+
     async def place_order(self, symbol: str, qty: int, side: str, order_type: str = "MKT", price: float = 0.0) -> Optional[str]:
         """
         Places a live order to the exchange via Groww REST API.
         """
-        logger.info(f"PLACING ORDER VIA GROWW: {side} {qty}x {symbol} | Type: {order_type}")
+        broker_sym = self._to_broker_symbol(symbol)
+        logger.info(f"PLACING ORDER VIA GROWW: {side} {qty}x {broker_sym} ({symbol}) | Type: {order_type}")
         
         try:
             start_time = time.time()
@@ -63,7 +74,7 @@ class GrowwRouter:
                 "transaction_type": side.upper(),
                 "quantity": qty,
                 "order_type": order_type.upper(),
-                "trading_symbol": symbol,
+                "trading_symbol": broker_sym,
                 "product_type": "MIS", # Intraday
                 "price": price
             }

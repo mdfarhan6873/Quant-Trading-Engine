@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from typing import Any, Dict, List
 
 import pytz
@@ -25,6 +26,7 @@ class MultiDayMemoryEngine:
         self.redis_key_sessions = "MEMORY:ROLLING_SESSIONS"
         self.redis_key_anchors = "MEMORY:MULTI_DAY_ANCHORS"
         self.redis_key_reflection = "MEMORY:SESSION_REFLECTIONS"
+        self._last_seed_attempt_ts = 0.0
 
     async def get_multi_day_context(self) -> Dict[str, Any]:
         """Retrieves rolling multi-day intelligence from Redis/SQLite/Yahoo Finance."""
@@ -41,7 +43,8 @@ class MultiDayMemoryEngine:
                 if live_spot > 0 and cached_close > 0 and abs(live_spot - cached_close) / live_spot > 0.10:
                     needs_refresh = True
 
-            if needs_refresh:
+            if needs_refresh and (time.time() - self._last_seed_attempt_ts) >= 300.0:
+                self._last_seed_attempt_ts = time.time()
                 await self._seed_real_multi_day_history()
                 raw_sessions = await redis_db.redis.get(self.redis_key_sessions)
                 sessions = json.loads(raw_sessions) if raw_sessions else []
@@ -85,26 +88,26 @@ class MultiDayMemoryEngine:
             max_pe_oi, max_pe_strike = -1.0, 0
             cursor = 0
             try:
+                opt_keys = []
                 while True:
                     cursor, keys = await redis_db.redis.scan(cursor, match=f"LTP:OPT:{prefix}:*", count=200)
                     for rk in keys:
-                        k = rk.decode("utf-8") if isinstance(rk, bytes) else rk
-                        raw = await redis_db.redis.get(k)
-                        if not raw:
-                            continue
-                        d = json.loads(raw)
-                        sym = d.get("symbol", "")
-                        oi = float(d.get("oi", 0) or 0)
-                        parts = sym.split(":")
-                        if len(parts) < 3 or oi <= 0:
-                            continue
-                        strike = int(float(parts[2][:-2]))
-                        if sym.endswith("CE") and oi > max_ce_oi:
-                            max_ce_oi, max_ce_strike = oi, strike
-                        elif sym.endswith("PE") and oi > max_pe_oi:
-                            max_pe_oi, max_pe_strike = oi, strike
+                        opt_keys.append(rk.decode("utf-8") if isinstance(rk, bytes) else rk)
                     if not cursor:
                         break
+                for d in (await redis_db.mget_json(opt_keys) if opt_keys else []):
+                    if not d:
+                        continue
+                    sym = d.get("symbol", "")
+                    oi = float(d.get("oi", 0) or 0)
+                    parts = sym.split(":")
+                    if len(parts) < 3 or oi <= 0:
+                        continue
+                    strike = int(float(parts[2][:-2]))
+                    if sym.endswith("CE") and oi > max_ce_oi:
+                        max_ce_oi, max_ce_strike = oi, strike
+                    elif sym.endswith("PE") and oi > max_pe_oi:
+                        max_pe_oi, max_pe_strike = oi, strike
             except Exception:
                 pass
             if max_ce_strike > 0:
@@ -145,6 +148,20 @@ class MultiDayMemoryEngine:
         fii_flows = [float(s["fii_net_crores"]) for s in recent if s.get("fii_net_crores") is not None]
         fii_total = round(sum(fii_flows), 2) if fii_flows else (fii_dii.get("fii_net_crores") if fii_dii else None)
 
+        fii_long_pct = None
+        if fii_dii:
+            if fii_dii.get("fii_index_futures_long_pct") is not None:
+                fii_long_pct = float(fii_dii["fii_index_futures_long_pct"])
+            elif fii_dii.get("fii_index_futures") is not None:
+                # Normalize daily net FPI index futures flow (crores) around 50% neutral baseline
+                raw_fut = float(fii_dii["fii_index_futures"] or 0.0)
+                fii_long_pct = round(max(10.0, min(90.0, 50.0 + (raw_fut / 200.0))), 1)
+        if fii_long_pct is None:
+            for s in reversed(sessions):
+                if s.get("fii_index_futures_long_pct") is not None:
+                    fii_long_pct = float(s["fii_index_futures_long_pct"])
+                    break
+
         return {
             "nifty_3d_high": round(max(n_highs), 2) if n_highs else None,
             "nifty_3d_low": round(min(n_lows), 2) if n_lows else None,
@@ -153,7 +170,7 @@ class MultiDayMemoryEngine:
             "banknifty_3d_low": round(min(bn_lows), 2) if bn_lows else None,
             "banknifty_weekly_vwap": round(sum(bn_closes) / len(bn_closes), 2) if bn_closes else None,
             "fii_3d_net_crores": fii_total,
-            "fii_index_futures_long_pct": None,
+            "fii_index_futures_long_pct": fii_long_pct,
             "weekly_expiry_oi_walls": oi_walls or {},
         }
 

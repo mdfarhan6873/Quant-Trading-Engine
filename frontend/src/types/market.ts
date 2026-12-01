@@ -155,6 +155,22 @@ export interface ShortTermTechnicalsData {
   bars_5m_count?: number;
 }
 
+export interface QuantIntelData {
+  gamma_regime?: string;
+  max_pain_dist_pts?: number;
+  pin_risk?: string;
+  atm_straddle_px?: number;
+  implied_move_pts?: number;
+  expected_upper?: number;
+  expected_lower?: number;
+  ce_oi_delta_core?: number;
+  pe_oi_delta_core?: number;
+  oi_flow_bias?: string;
+  hw_weighted_chg_pct?: number;
+  banknifty_rel_strength_pct?: number;
+  quant_playbook?: string;
+}
+
 export interface NewsItemData {
   title?: string;
   headline?: string;
@@ -216,6 +232,11 @@ export interface QuantRAGPrecedent {
   regime_id: string;
   name: string;
   similarity_pct: number;
+  raw_cosine_sim?: number;
+  relevance_tier?: "HIGH" | "MODERATE" | "WEAK_ADVISORY" | string;
+  advisory_only?: boolean;
+  sample_count?: number;
+  trade_dir?: string;
   market_phase: string;
   empirical_win_rate: string;
   historical_outcome: string;
@@ -226,6 +247,10 @@ export interface QuantRAGPrecedent {
 export interface QuantRAGContext {
   matched_archetype: string;
   similarity_score: number;
+  relevance_tier?: "HIGH" | "MODERATE" | "WEAK_ADVISORY" | string;
+  advisory_only?: boolean;
+  sample_count?: number;
+  direction_cluster_stats?: Record<string, { n: number; wins: number; bayesian_wr?: number; raw_wr?: number }>;
   regimes: QuantRAGPrecedent[];
   key_risk_warning: string;
   quant_directive: string;
@@ -282,9 +307,11 @@ export interface MarketStateData {
   expiry_context?: {
     dte_nifty?: number | null;
     dte_banknifty?: number | null;
+    dte_nifty_fut?: number | null;
     is_nifty_expiry_day?: boolean;
     is_banknifty_expiry_day?: boolean;
   };
+  quant_intel?: QuantIntelData;
   quant_rag_context?: QuantRAGContext;
   indices?: {
     NIFTY50?: {

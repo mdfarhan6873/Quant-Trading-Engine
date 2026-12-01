@@ -58,9 +58,11 @@ async def main():
         await live_poller.stop()
         await primary_node.stop()
         await macro_node.stop()
+        await ai_brain.stop()
     except Exception as e:
         logger.critical(f"System crashed: {e}")
         await primary_node.stop()
+        await ai_brain.stop()
 
 
 if __name__ == "__main__":

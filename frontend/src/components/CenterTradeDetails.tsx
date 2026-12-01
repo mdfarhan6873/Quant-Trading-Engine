@@ -70,9 +70,10 @@ export function CenterTradeDetails({
       }
     };
     fetchTrades();
-    const id = setInterval(fetchTrades, 10000);
+    const pollMs = activeTab === "orders" || posCount > 0 ? 10000 : 30000;
+    const id = setInterval(fetchTrades, pollMs);
     return () => clearInterval(id);
-  }, [posCount, decisionKey]);
+  }, [posCount, decisionKey, activeTab]);
 
   const action = lastDecision?.action || lastSignal?.action || "OBSERVE";
   const confidence = lastDecision?.confidence || lastSignal?.confidence || 0;
@@ -363,6 +364,21 @@ export function CenterTradeDetails({
                     A/D Ratio: {fl.AD_RATIO.toFixed(2)}
                   </span>
                 ) : null}
+                {marketState?.quant_intel?.atm_straddle_px ? (
+                  <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+                    Straddle: ₹{marketState.quant_intel.atm_straddle_px.toFixed(1)} (±{marketState.quant_intel.implied_move_pts?.toFixed(0)} pts)
+                  </span>
+                ) : null}
+                {marketState?.quant_intel?.gamma_regime && (
+                  <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300 font-semibold">
+                    {marketState.quant_intel.gamma_regime.replace(/_/g, " ")}
+                  </span>
+                )}
+                {marketState?.quant_intel?.oi_flow_bias && (
+                  <span className="px-2 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200 font-semibold">
+                    OI Flow: {marketState.quant_intel.oi_flow_bias.replace(/_/g, " ")}
+                  </span>
+                )}
               </div>
             </div>
           </div>

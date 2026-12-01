@@ -95,7 +95,7 @@ async def lifespan(app: FastAPI):
         await live_poller.stop()
         await macro_node.stop()
         await primary_node.stop()
-        ai_brain.is_running = False
+        await ai_brain.stop()
         orderflow_engine.is_running = False
         greeks_engine.is_running = False
         for t in bg_tasks:
@@ -231,9 +231,21 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"WebSocket error: {e}")
 
 
+_CANDLE_MEM_CACHE: dict[str, tuple[float, dict]] = {}
+_CANDLE_INFLIGHT: dict[str, asyncio.Task] = {}
+
+
+def _candle_cache_ttl(iv_lower: str, range_clean: str) -> float:
+    if iv_lower in ("1d", "1wk", "1w") or range_clean in ("6M", "1Y", "5Y", "MAX"):
+        return 900.0
+    if iv_lower in ("15m", "30m", "1h", "60m"):
+        return 60.0
+    return 20.0
+
+
 @app.get("/api/candles/{symbol}")
 async def get_market_candles(symbol: str = "NIFTY50", interval: str = "1m", range: str = "1D"):
-    """Returns real exchange intraday (1m..1h) or long-term historical (1d/1wk across 1M..MAX) OHLC candles."""
+    """Returns cached or live exchange intraday (1m..1h) and long-term (1d/1wk) OHLC candles quickly without API stampedes."""
     sym_upper = symbol.upper()
     if "BANK" in sym_upper:
         norm_sym = "BANKNIFTY"
@@ -245,27 +257,72 @@ async def get_market_candles(symbol: str = "NIFTY50", interval: str = "1m", rang
         norm_sym = "NIFTY50"
 
     iv_clean = interval.strip()
+    iv_lower = iv_clean.lower()
     range_clean = range.strip().upper()
 
-    if norm_sym in ("NIFTY50", "BANKNIFTY") and iv_clean.lower() == "1m" and range_clean == "1D":
+    # Instant 0-external-API path for 1D intraday timeframes derived from live 1m Redis stream
+    resample_mins_map = {"3m": 3, "5m": 5, "15m": 15, "30m": 30}
+    if norm_sym in ("NIFTY50", "BANKNIFTY") and range_clean == "1D" and iv_lower in ("1m", "3m", "5m", "15m", "30m"):
         cached = await redis_db.get_json(f"CHART:CANDLES:{norm_sym}")
         if cached and cached.get("candles"):
-            return {
-                "symbol": norm_sym,
-                "interval": "1m",
-                "range": "1D",
-                "candles": cached["candles"],
-                "source": "live_cache",
-            }
+            if iv_lower == "1m":
+                return {
+                    "symbol": norm_sym,
+                    "interval": "1m",
+                    "range": "1D",
+                    "candles": cached["candles"],
+                    "source": "live_cache",
+                }
+            resampled = live_poller.resample_ohlc_bars(cached["candles"], resample_mins_map[iv_lower])
+            if resampled:
+                return {
+                    "symbol": norm_sym,
+                    "interval": iv_clean,
+                    "range": "1D",
+                    "candles": resampled,
+                    "source": "live_cache_resampled",
+                }
 
-    candles = await asyncio.to_thread(live_poller._fetch_real_candles_sync, norm_sym, iv_clean, range_clean)
-    return {
-        "symbol": norm_sym,
-        "interval": iv_clean,
-        "range": range_clean,
-        "candles": candles,
-        "source": "exchange_direct",
-    }
+    ttl = _candle_cache_ttl(iv_lower, range_clean)
+    cache_key = f"{norm_sym}:{iv_lower}:{range_clean}"
+    now_ts = asyncio.get_running_loop().time()
+
+    mem_hit = _CANDLE_MEM_CACHE.get(cache_key)
+    if mem_hit and (now_ts - mem_hit[0]) < ttl and mem_hit[1].get("candles"):
+        return {**mem_hit[1], "source": f"{mem_hit[1].get('source', 'cache')}_fast"}
+
+    redis_key = f"CHART:CACHE:{cache_key}"
+    redis_hit = await redis_db.get_json(redis_key)
+    if redis_hit and redis_hit.get("candles"):
+        _CANDLE_MEM_CACHE[cache_key] = (now_ts, redis_hit)
+        return {**redis_hit, "source": "redis_cache"}
+
+    task = _CANDLE_INFLIGHT.get(cache_key)
+    if task is None or task.done():
+        async def _load():
+            bars = await asyncio.to_thread(live_poller._fetch_real_candles_sync, norm_sym, iv_clean, range_clean)
+            doc = {
+                "symbol": norm_sym,
+                "interval": iv_clean,
+                "range": range_clean,
+                "candles": bars,
+                "source": "exchange_direct",
+            }
+            if bars:
+                if len(_CANDLE_MEM_CACHE) > 64:
+                    _CANDLE_MEM_CACHE.clear()
+                _CANDLE_MEM_CACHE[cache_key] = (asyncio.get_running_loop().time(), doc)
+                await redis_db.set_json(redis_key, doc, expire=int(ttl))
+            return doc
+
+        task = asyncio.create_task(_load())
+        _CANDLE_INFLIGHT[cache_key] = task
+
+    try:
+        return await task
+    finally:
+        if _CANDLE_INFLIGHT.get(cache_key) is task and task.done():
+            _CANDLE_INFLIGHT.pop(cache_key, None)
 
 
 @app.post("/api/kill_switch")
@@ -510,16 +567,20 @@ async def get_trades(mode: str = "ALL", start_date: str = None, end_date: str = 
         trades = [dict(row) for row in rows]
         conn.close()
 
-        # Enrich with live option LTP from Redis
+        # Enrich with live option LTP from Redis concurrently
         live_ltp_map: dict[str, Optional[float]] = {}
-        unique_syms = {str(t.get("symbol") or "") for t in trades if t.get("symbol")}
-        for sym in unique_syms:
-            try:
-                tick = await ai_brain.risk_manager.paper_trader.get_live_quote(sym)
-                ltp_val = float(tick.get("ltp") or 0.0) if tick else 0.0
-                live_ltp_map[sym] = round(ltp_val, 2) if ltp_val > 0 else None
-            except Exception:
-                live_ltp_map[sym] = None
+        unique_syms = sorted({str(t.get("symbol") or "") for t in trades if t.get("symbol")})
+        if unique_syms:
+            quotes = await asyncio.gather(
+                *(ai_brain.risk_manager.paper_trader.get_live_quote(sym) for sym in unique_syms),
+                return_exceptions=True,
+            )
+            for sym, tick in zip(unique_syms, quotes):
+                if isinstance(tick, dict):
+                    ltp_val = float(tick.get("ltp") or 0.0)
+                    live_ltp_map[sym] = round(ltp_val, 2) if ltp_val > 0 else None
+                else:
+                    live_ltp_map[sym] = None
 
         for t in trades:
             t["current_ltp"] = live_ltp_map.get(str(t.get("symbol") or ""))

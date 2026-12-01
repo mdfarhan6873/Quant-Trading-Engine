@@ -75,7 +75,8 @@ export function evaluate32DimensionsHealth(state?: MarketStateData | null): Dime
 
   const tbqTotal = (atmCE?.tbq || 0) + (atmPE?.tbq || 0);
   const tsqTotal = (atmCE?.tsq || 0) + (atmPE?.tsq || 0);
-  const atmObi = tsqTotal > 0 ? tbqTotal / tsqTotal : hw.HDFCBANK?.imbalance;
+  const firstHwObi = Object.values(hw).find((d) => d?.imbalance !== undefined)?.imbalance;
+  const atmObi = tsqTotal > 0 ? tbqTotal / tsqTotal : firstHwObi;
 
   const indexSource = state.data_sources?.nifty_source || nifty?.source || "NSE Official";
   const vixSource = state.data_sources?.vix_source || vix?.source || "NSE India VIX";

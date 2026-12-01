@@ -55,10 +55,17 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
   const niftyChain = opt?.chain?.NIFTY || {};
   const { ceKey: atmCEKey, peKey: atmPEKey, ce: optCE, pe: optPE } = findNearestATMOptions(niftyChain, niftySpot);
 
-  // Order book imbalance & spread directly from ATM options
-  const tbqTotal = (optCE?.tbq || 0) + (optPE?.tbq || 0);
-  const tsqTotal = (optCE?.tsq || 0) + (optPE?.tsq || 0);
-  const atmObi = tsqTotal > 0 ? tbqTotal / tsqTotal : null;
+  // Polarity-aware Order Book Imbalance: CE Bid/Ask vs PE Bid/Ask skew (>1 bullish, <1 bearish)
+  const ceObi = (optCE?.tsq || 0) > 0 ? (optCE!.tbq || 0) / optCE!.tsq! : null;
+  const peObi = (optPE?.tsq || 0) > 0 ? (optPE!.tbq || 0) / optPE!.tsq! : null;
+  const atmObi =
+    ceObi !== null && peObi !== null
+      ? ceObi / Math.max(peObi, 0.05)
+      : ceObi !== null
+      ? ceObi
+      : peObi !== null
+      ? 1.0 / Math.max(peObi, 0.05)
+      : null;
   const atmSpread = optCE?.bid_ask_spread ?? optPE?.bid_ask_spread ?? null;
 
   const fiiCash = inst?.fii_net_crores ?? inst?.fii_cash ?? null;
@@ -199,26 +206,36 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
             <span className="font-bold">{multiDay?.structural_bias || "SYNCING_AUCTION_CONTEXT"}</span>
           </div>
 
-          {ms?.quant_rag_context && (
-            <div className="p-2 rounded bg-indigo-50/70 border border-indigo-200 space-y-1">
-              <div className="flex items-center justify-between text-[9px]">
-                <span className="font-bold text-indigo-700 flex items-center gap-1">
-                  <Zap size={10} className="text-indigo-600" />
-                  QUANT RAG ARCHETYPE
-                </span>
-                <span className="text-indigo-700 font-bold bg-white px-1.5 py-0.2 rounded border border-indigo-200">
-                  {ms.quant_rag_context.similarity_score}% MATCH
-                </span>
+          {ms?.quant_rag_context && (() => {
+            const rag = ms.quant_rag_context;
+            const isAdv = rag.advisory_only ?? (rag.similarity_score < 72 || rag.relevance_tier === "WEAK_ADVISORY");
+            const tierLabel =
+              rag.relevance_tier === "HIGH"
+                ? `${rag.similarity_score}% HIGH`
+                : isAdv
+                ? `${rag.similarity_score}% ADVISORY${rag.sample_count ? ` · N=${rag.sample_count}` : ""}`
+                : `${rag.similarity_score}% MATCH`;
+            return (
+              <div className={`p-2 rounded border space-y-1 ${isAdv ? "bg-slate-50/90 border-slate-200" : "bg-indigo-50/70 border-indigo-200"}`}>
+                <div className="flex items-center justify-between text-[9px]">
+                  <span className={`font-bold flex items-center gap-1 ${isAdv ? "text-slate-600" : "text-indigo-700"}`}>
+                    <Zap size={10} className={isAdv ? "text-slate-500" : "text-indigo-600"} />
+                    QUANT RAG {isAdv ? "(NON-BINDING)" : "ARCHETYPE"}
+                  </span>
+                  <span className={`font-bold bg-white px-1.5 py-0.2 rounded border ${isAdv ? "text-slate-600 border-slate-300" : "text-indigo-700 border-indigo-200"}`}>
+                    {tierLabel}
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-900 font-bold truncate">
+                  {rag.matched_archetype}
+                </div>
+                <div className={`text-[9px] leading-tight ${isAdv ? "text-slate-600" : "text-amber-800"}`}>
+                  <span className="text-slate-500 font-semibold">{isAdv ? "ADVISORY: " : "DIRECTIVE: "}</span>
+                  {rag.quant_directive}
+                </div>
               </div>
-              <div className="text-[10px] text-slate-900 font-bold truncate">
-                {ms.quant_rag_context.matched_archetype}
-              </div>
-              <div className="text-[9px] text-amber-800 leading-tight">
-                <span className="text-slate-500 font-semibold">DIRECTIVE: </span>
-                {ms.quant_rag_context.quant_directive}
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {engineExp && (
             <div className="p-1.5 rounded bg-emerald-50 border border-emerald-200 text-[9px] text-emerald-900 leading-tight">

@@ -409,6 +409,138 @@ def compute_short_term_technicals(
     }
 
 
+def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Computes institutional options-desk positioning intelligence:
+    - Dealer Gamma Regime (Long-Gamma Mean Revert vs Short-Gamma Accelerator) & Max Pain Pin Risk
+    - Live ATM Straddle & 0.85x Market-Implied Expected Move
+    - Core ATM±3 CE vs PE ΔOI Flow Skew (Call Writing Cap vs Put Writing Floor vs Short Covering)
+    - Weight-Adjusted Heavyweight Index Leadership & Synthesized Quant Playbook
+    """
+    indices = state_dict.get("indices", {}) or {}
+    nifty = indices.get("NIFTY50", {}) or {}
+    bank = indices.get("BANKNIFTY", {}) or {}
+    opt = state_dict.get("options_data", {}) or {}
+    exp_ctx = state_dict.get("expiry_context", {}) or {}
+    hw = state_dict.get("heavyweights") or {}
+    st = nifty.get("short_term") or {}
+    of = state_dict.get("orderflow", {}) or {}
+
+    spot = float(nifty.get("ltp") or 0.0)
+    nifty_chg = float(nifty.get("day_change_pct") or 0.0)
+    bank_chg = float(bank.get("day_change_pct") or 0.0)
+    gex = float(opt.get("NIFTY_GEX") or 0.0)
+    max_pain = float(opt.get("NIFTY_MAXPAIN") or 0.0)
+    dte_nifty = exp_ctx.get("dte_nifty")
+    chain = (opt.get("chain") or {}).get("NIFTY") or {}
+
+    if gex >= 25e9:
+        gamma_regime = "LONG_GAMMA_PIN"
+    elif gex <= -25e9:
+        gamma_regime = "SHORT_GAMMA_ACCELERATOR"
+    else:
+        gamma_regime = "NEUTRAL_GAMMA"
+
+    mp_dist = round(spot - max_pain, 2) if (spot > 0 and max_pain > 0) else 0.0
+    is_exp = bool(dte_nifty is not None and float(dte_nifty) < 0.6)
+    if gamma_regime == "LONG_GAMMA_PIN" and max_pain > 0 and abs(mp_dist) <= 55.0 and is_exp:
+        pin_risk = "HIGH"
+    elif gamma_regime == "LONG_GAMMA_PIN" and max_pain > 0 and abs(mp_dist) <= 75.0:
+        pin_risk = "MODERATE"
+    else:
+        pin_risk = "LOW"
+
+    # ATM Straddle & ATM±3 Core ΔOI Skew
+    atm_straddle = 0.0
+    implied_move = 0.0
+    ce_doi_core = 0
+    pe_doi_core = 0
+    if spot > 0 and chain:
+        atm = int(round(spot / 50.0)) * 50
+        atm_ce = chain.get(f"{atm}CE") or {}
+        atm_pe = chain.get(f"{atm}PE") or {}
+        ce_p = float(atm_ce.get("ltp") or 0.0)
+        pe_p = float(atm_pe.get("ltp") or 0.0)
+        if ce_p > 0 and pe_p > 0:
+            atm_straddle = round(ce_p + pe_p, 2)
+            implied_move = round(0.85 * atm_straddle, 1)
+
+        core_set = {atm + (i * 50) for i in range(-3, 4)}
+        for k, v in chain.items():
+            digits = "".join(ch for ch in k if ch.isdigit())
+            strike = int(digits) if digits else 0
+            if strike not in core_set:
+                continue
+            doi = int((v or {}).get("delta_oi") or 0)
+            if k.endswith("CE"):
+                ce_doi_core += doi
+            elif k.endswith("PE"):
+                pe_doi_core += doi
+
+    if ce_doi_core > 250_000 and pe_doi_core > 250_000:
+        oi_flow_bias = "STRADDLE_WRITING_PIN"
+    elif ce_doi_core < -150_000 and pe_doi_core > 0:
+        oi_flow_bias = "CALL_SHORT_COVERING"
+    elif pe_doi_core < -150_000 and ce_doi_core > 0:
+        oi_flow_bias = "PUT_UNWINDING_CAPITULATION"
+    elif ce_doi_core > 200_000 and ce_doi_core > (pe_doi_core + 200_000):
+        oi_flow_bias = "CALL_WRITING_CAP"
+    elif pe_doi_core > 200_000 and pe_doi_core > (ce_doi_core + 200_000):
+        oi_flow_bias = "PUT_WRITING_FLOOR"
+    else:
+        oi_flow_bias = "BALANCED_FLOW"
+
+    # Weighted heavyweight return vs raw simple average
+    weighted_num = 0.0
+    weighted_den = 0.0
+    simple_sum = 0.0
+    hw_cnt = 0
+    for item in hw.values():
+        if not isinstance(item, dict):
+            continue
+        chg = float(item.get("day_change_pct") or 0.0)
+        wt = float(item.get("weight") or 0.0)
+        simple_sum += chg
+        hw_cnt += 1
+        if wt > 0:
+            weighted_num += wt * chg
+            weighted_den += wt
+    hw_weighted_chg = round(weighted_num / weighted_den, 2) if weighted_den > 0 else (round(simple_sum / hw_cnt, 2) if hw_cnt > 0 else 0.0)
+
+    bn_rel_strength = round(bank_chg - nifty_chg, 2)
+    st_regime = str(st.get("short_term_regime") or "RANGE_CHOP")
+    dcvd = int(of.get("delta_nifty_cvd_1m") or 0)
+
+    if pin_risk == "HIGH" and st_regime == "RANGE_CHOP":
+        playbook = "GAMMA_PIN_THETA_TRAP"
+    elif gamma_regime == "SHORT_GAMMA_ACCELERATOR" and st_regime in ("BULLISH_IMPULSE", "BEARISH_IMPULSE"):
+        playbook = "SHORT_GAMMA_TREND_CASCADE"
+    elif st_regime in ("BULLISH_REVERSAL_SCALP", "BEARISH_REJECTION_SCALP") and pin_risk != "HIGH":
+        playbook = "SCALP_REVERSAL_WITH_FLOW"
+    elif gamma_regime == "LONG_GAMMA_PIN" and oi_flow_bias == "STRADDLE_WRITING_PIN":
+        playbook = "MEAN_REVERT_RANGE_FADE"
+    elif abs(dcvd) >= 1000 and abs(float(st.get("momentum_5m_pts") or 0.0)) >= 20.0:
+        playbook = "VWAP_ORDERFLOW_EXPANSION"
+    else:
+        playbook = "PATIENT_STRUCTURE_MONITOR"
+
+    return {
+        "gamma_regime": gamma_regime,
+        "max_pain_dist_pts": mp_dist,
+        "pin_risk": pin_risk,
+        "atm_straddle_px": atm_straddle,
+        "implied_move_pts": implied_move,
+        "expected_upper": round(spot + implied_move, 1) if (spot > 0 and implied_move > 0) else 0.0,
+        "expected_lower": round(spot - implied_move, 1) if (spot > 0 and implied_move > 0) else 0.0,
+        "ce_oi_delta_core": ce_doi_core,
+        "pe_oi_delta_core": pe_doi_core,
+        "oi_flow_bias": oi_flow_bias,
+        "hw_weighted_chg_pct": hw_weighted_chg,
+        "banknifty_rel_strength_pct": bn_rel_strength,
+        "quant_playbook": playbook,
+    }
+
+
 def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     """
     Deterministically evaluates all 32 market intelligence dimensions from live telemetry.
@@ -494,10 +626,15 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     ev_bn = "BULLISH" if bank_chg_pct >= 0.25 else ("BEARISH" if bank_chg_pct <= -0.25 else "NEUTRAL")
     factors.append(_f(2, "BankNifty Spot", "Spot & Futures", float(bank.get("ltp") or 0) > 0, f"{float(bank.get('ltp') or 0):.2f} ({bank_chg_pct:+.2f}%)", ev_bn, True))
 
-    fair_carry = nifty_spot * 0.0035 if (nifty_spot > 0 and fut_prem > 25.0) else 0.0
+    fut_dte = (state_dict.get("expiry_context") or {}).get("dte_nifty_fut")
+    if fut_dte is not None and nifty_spot > 0:
+        fair_carry = nifty_spot * 0.0675 * (min(max(float(fut_dte), 0.5), 38.0) / 365.0)
+    else:
+        fair_carry = nifty_spot * 0.0040 if (nifty_spot > 0 and fut_prem > 25.0) else 0.0
     adj_basis = fut_prem - fair_carry
-    ev_basis = "BULLISH" if adj_basis >= 12.0 else ("BEARISH" if adj_basis <= -12.0 else "NEUTRAL")
-    factors.append(_f(3, "Futures Cost-of-Carry Basis", "Spot & Futures", fut_ltp > 0, f"Prem {fut_prem:+.1f} (adj {adj_basis:+.1f})", ev_basis, True))
+    ev_basis = "BULLISH" if adj_basis >= 15.0 else ("BEARISH" if adj_basis <= -15.0 else "NEUTRAL")
+    carry_tag = f" | dte {fut_dte:.0f}d" if fut_dte is not None else ""
+    factors.append(_f(3, "Futures Cost-of-Carry Basis", "Spot & Futures", fut_ltp > 0, f"Prem {fut_prem:+.1f} (adj {adj_basis:+.1f}{carry_tag})", ev_basis, True))
 
     ev_vwap = "BULLISH" if dist_vwap >= 20.0 else ("BEARISH" if dist_vwap <= -20.0 else "NEUTRAL")
     factors.append(_f(4, "VWAP Trend & Distance", "Spot & Futures", vwap > 0 and nifty_spot > 0, f"VWAP {vwap:.1f} ({dist_vwap:+.1f} pts)", ev_vwap, True))
@@ -522,8 +659,9 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     factors.append(_f(9, "Put Wall & ATM ΔOI Flow", "Options & Greeks", bool(top_pe_key), f"{top_pe_key or 'N/A'} OI {top_pe_oi/1e6:.2f}M (ATM dOI {pe_doi:+,})", ev_pw_flow, False))
 
     sample_opt = atm_pe if ev_spot == "BEARISH" else (atm_ce or atm_pe)
+    sample_opt_key = atm_pe_key if sample_opt is atm_pe else (atm_ce_key or atm_pe_key)
     delta_v = float(sample_opt.get("delta") or 0.0)
-    factors.append(_f(10, "ATM Option Delta", "Options & Greeks", delta_v != 0.0, f"Delta {delta_v:+.3f}", ev_spot if delta_v != 0 else "NEUTRAL", False))
+    factors.append(_f(10, "ATM Option Delta", "Options & Greeks", delta_v != 0.0, f"{sample_opt_key or 'ATM'} Δ {delta_v:+.3f}", ev_spot if delta_v != 0 else "NEUTRAL", False))
 
     gex_val = float(opt.get("NIFTY_GEX") or 0.0)
     ev_gex = "BULLISH" if gex_val > 1e10 and nifty_chg_pct > 0 else ("BEARISH" if gex_val < 0 else "NEUTRAL")
@@ -536,21 +674,48 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     factors.append(_f(14, "Implied Volatility (ATM IV)", "Options & Greeks", iv_v > 0.0, f"IV {iv_v:.2f}%", "NEUTRAL", False))
 
     pcr_val = float(of.get("NIFTY_PCR") or 0.0)
-    ev_pcr = "BEARISH" if 0 < pcr_val <= 0.78 else ("BULLISH" if pcr_val >= 1.15 else "NEUTRAL")
-    factors.append(_f(15, "Nifty Put-Call Ratio (PCR)", "Options & Greeks", pcr_val > 0.0, f"PCR {pcr_val:.3f}", ev_pcr, True))
+    ev_pcr = "BEARISH" if 0 < pcr_val < 0.85 else ("BULLISH" if pcr_val >= 1.15 else "NEUTRAL")
+    pcr_desc = "Call-heavy" if 0 < pcr_val < 0.90 else ("Put-heavy" if pcr_val >= 1.15 else "Balanced")
+    factors.append(_f(15, "Nifty Put-Call Ratio (PCR)", "Options & Greeks", pcr_val > 0.0, f"PCR {pcr_val:.3f} ({pcr_desc})", ev_pcr, True))
 
     maxpain = float(opt.get("NIFTY_MAXPAIN") or 0.0)
     ev_mp = "BEARISH" if (maxpain > 0 and nifty_spot < maxpain - 50) else ("BULLISH" if (maxpain > 0 and nifty_spot > maxpain + 50) else "NEUTRAL")
     factors.append(_f(16, "Max Pain Strike Anchor", "Options & Greeks", maxpain > 0.0, f"MaxPain {maxpain:.0f} (Spot {nifty_spot - maxpain:+.0f})", ev_mp, False))
 
-    # C: Orderflow & Microstructure (17-20)
-    tbq = int(sample_opt.get("tbq") or 0)
-    tsq = int(sample_opt.get("tsq") or 0)
-    obi = (tbq / tsq) if tsq > 0 else float((hw.get("HDFCBANK") or {}).get("imbalance") or 1.0)
-    has_depth = (tbq + tsq) > 0
-    factors.append(_f(17, "Level 2 Queue Depth", "Orderflow", has_depth or not is_open, f"TBQ {tbq:,} / TSQ {tsq:,}", "NEUTRAL", False))
-    ev_obi = "BULLISH" if obi > 1.2 else ("BEARISH" if obi < 0.8 else "NEUTRAL")
-    factors.append(_f(18, "Order Book Imbalance (OBI)", "Orderflow", obi > 0, f"OBI {obi:.2f}x", ev_obi, False))
+    # C: Orderflow & Microstructure (17-20) — polarity-aware CE vs PE Option OBI
+    ce_tbq, ce_tsq = int(atm_ce.get("tbq") or 0), int(atm_ce.get("tsq") or 0)
+    pe_tbq, pe_tsq = int(atm_pe.get("tbq") or 0), int(atm_pe.get("tsq") or 0)
+    ce_obi = (ce_tbq / ce_tsq) if ce_tsq > 0 else None
+    pe_obi = (pe_tbq / pe_tsq) if pe_tsq > 0 else None
+    first_hw_imb = next((float(v.get("imbalance") or 1.0) for v in hw.values() if isinstance(v, dict) and v.get("imbalance") is not None), 1.0)
+
+    if ce_obi is not None and pe_obi is not None:
+        net_obi = ce_obi / max(pe_obi, 0.05)
+        depth_str = f"CE {ce_tbq:,}/{ce_tsq:,} | PE {pe_tbq:,}/{pe_tsq:,}"
+        obi_val_str = f"CE/PE Skew {net_obi:.2f}x (CE {ce_obi:.2f}x | PE {pe_obi:.2f}x)"
+        ev_obi = "BULLISH" if net_obi > 1.25 else ("BEARISH" if net_obi < 0.80 else "NEUTRAL")
+        has_depth = True
+    elif pe_obi is not None and (sample_opt is atm_pe or ce_obi is None):
+        # High bid queue on a PUT reflects bearish demand / hedging, so >1.2x on PE is BEARISH
+        depth_str = f"PE TBQ {pe_tbq:,} / TSQ {pe_tsq:,}"
+        obi_val_str = f"PE OBI {pe_obi:.2f}x ({'Put-Bid' if pe_obi >= 1.0 else 'Put-Ask'})"
+        ev_obi = "BEARISH" if pe_obi > 1.20 else ("BULLISH" if pe_obi < 0.80 else "NEUTRAL")
+        has_depth = True
+    elif ce_obi is not None:
+        depth_str = f"CE TBQ {ce_tbq:,} / TSQ {ce_tsq:,}"
+        obi_val_str = f"CE OBI {ce_obi:.2f}x ({'Call-Bid' if ce_obi >= 1.0 else 'Call-Ask'})"
+        ev_obi = "BULLISH" if ce_obi > 1.20 else ("BEARISH" if ce_obi < 0.80 else "NEUTRAL")
+        has_depth = True
+    else:
+        tbq = int(sample_opt.get("tbq") or 0)
+        tsq = int(sample_opt.get("tsq") or 0)
+        has_depth = (tbq + tsq) > 0
+        depth_str = f"TBQ {tbq:,} / TSQ {tsq:,}"
+        obi_val_str = f"Eq OBI {first_hw_imb:.2f}x"
+        ev_obi = "BULLISH" if first_hw_imb > 1.20 else ("BEARISH" if first_hw_imb < 0.80 else "NEUTRAL")
+
+    factors.append(_f(17, "Level 2 Queue Depth", "Orderflow", has_depth or not is_open, depth_str, "NEUTRAL", False))
+    factors.append(_f(18, "Order Book Imbalance (OBI)", "Orderflow", has_depth or first_hw_imb > 0, obi_val_str, ev_obi, False))
 
     cvd = int(of.get("NIFTY_CVD") or 0)
     dcvd = int(of.get("delta_nifty_cvd_1m") or 0)
@@ -569,7 +734,13 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     ev_hw = "BULLISH" if adv_hw >= dec_hw + 5 else ("BEARISH" if dec_hw >= adv_hw + 5 else "NEUTRAL")
     expected_hw = int((state_dict.get("heavyweights_meta") or {}).get("count") or len(hw) or 27)
     factors.append(_f(21, "Heavyweights Constituent Flow", "Breadth", len(hw_items) >= 5, f"{len(hw_items)}/{expected_hw} ({adv_hw} Up / {dec_hw} Down)", ev_hw, True))
-    avg_hw_imb = sum(float(v.get("imbalance") or 1.0) for v in hw_items[:8]) / max(1, len(hw_items[:8]))
+    hw_ranked = sorted(
+        hw_items,
+        key=lambda v: (float((v or {}).get("weight") or 0.0) + 1.0) * abs(float((v or {}).get("day_change_pct") or 0.0))
+        + float((v or {}).get("weight") or 0.0) * 0.01,
+        reverse=True,
+    )[:8]
+    avg_hw_imb = sum(float(v.get("imbalance") or 1.0) for v in hw_ranked) / max(1, len(hw_ranked))
     factors.append(_f(22, "Heavyweights Depth Imbalance", "Breadth", len(hw_items) > 0, f"Top8 Avg OBI {avg_hw_imb:.2f}x", "BULLISH" if avg_hw_imb > 1.25 else ("BEARISH" if avg_hw_imb < 0.8 else "NEUTRAL"), False))
 
     ad_ratio = float(of.get("AD_RATIO") or 0.0)
@@ -605,7 +776,7 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     fii_net = inst.get("fii_net_crores") if inst.get("fii_net_crores") is not None else inst.get("fii_cash")
     dii_net = inst.get("dii_net_crores") if inst.get("dii_net_crores") is not None else inst.get("dii_cash")
     ev_fii = "BULLISH" if (fii_net or 0) > 500 else ("BEARISH" if (fii_net or 0) < -500 else "NEUTRAL")
-    factors.append(_f(32, "FII/DII Cash Flow (Lagging EOD)", "Macro & News", fii_net is not None, f"FII {fii_net:+.0f}Cr / DII {(dii_net or 0):+.0f}Cr ({inst.get('date', 'N/A')})" if fii_net is not None else "Pending", ev_fii, False, stale=True))
+    factors.append(_f(32, "FII/DII Cash Flow (Lagging EOD)", "Macro & News", fii_net is not None, f"FII {fii_net:+.0f}Cr / DII {(dii_net or 0):+.0f}Cr ({inst.get('date', 'N/A')})" if fii_net is not None else "Pending", ev_fii, False, stale=False))
 
     available = sum(1 for x in factors if x["status"] == "AVAILABLE")
     conflicting = sum(1 for x in factors if x["status"] == "CONFLICTING")
@@ -1119,16 +1290,21 @@ class StateBuilder:
 
             dte_nifty = None
             dte_banknifty = None
+            dte_nifty_fut = None
             try:
                 from data_ingestion.greeks_engine import GreeksEngine
 
                 exp_n_doc = await redis_db.get_json("SYSTEM:EXPIRY:NIFTY") or {}
                 exp_bn_doc = await redis_db.get_json("SYSTEM:EXPIRY:BANKNIFTY") or {}
+                fut_exp_n_doc = await redis_db.get_json("SYSTEM:FUT_EXPIRY:NIFTY") or {}
                 ge = GreeksEngine()
                 if exp_n_doc.get("expiry_date"):
                     dte_nifty = round(ge.compute_dte_from_date(exp_n_doc["expiry_date"]), 3)
                 if exp_bn_doc.get("expiry_date"):
                     dte_banknifty = round(ge.compute_dte_from_date(exp_bn_doc["expiry_date"]), 3)
+                fut_exp_str = str(fut_exp_n_doc.get("expiry_date") or nifty_fut_tick.get("expiry_date") or "").strip()
+                if fut_exp_str:
+                    dte_nifty_fut = round(ge.compute_dte_from_date(fut_exp_str), 2)
             except Exception:
                 pass
 
@@ -1154,6 +1330,7 @@ class StateBuilder:
                 "expiry_context": {
                     "dte_nifty": dte_nifty,
                     "dte_banknifty": dte_banknifty,
+                    "dte_nifty_fut": dte_nifty_fut,
                     "is_nifty_expiry_day": bool(dte_nifty is not None and dte_nifty < 0.6),
                     "is_banknifty_expiry_day": bool(dte_banknifty is not None and dte_banknifty < 0.6),
                 },
@@ -1257,6 +1434,7 @@ class StateBuilder:
 
             rag_context = self.rag_engine.search_similar_regimes(state)
             state["quant_rag_context"] = rag_context
+            state["quant_intel"] = compute_institutional_quant_intel(state)
             state["factor_scorecard"] = compute_32_factor_audit(state)
             self.prev_state = state
             self._history_snapshots.append((now_ts, state))
@@ -1391,6 +1569,7 @@ class StateBuilder:
                 "source": (state_dict.get("heavyweights_meta") or {}).get("source", "fallback"),
             },
             "expiry_context": state_dict.get("expiry_context", {}),
+            "quant_intel": state_dict.get("quant_intel") or compute_institutional_quant_intel(state_dict),
             "macro": state_dict.get("macro", {}),
             "institutional": state_dict.get("institutional", {}),
             "prev_ohlc": state_dict.get("prev_ohlc", {}),
@@ -1431,7 +1610,10 @@ class StateBuilder:
                     "If 5m/15m momentum confirms a sharp intraday bounce/rejection (short_term_regime == BULLISH_REVERSAL_SCALP or BEARISH_REJECTION_SCALP) with >=50 pts runway to VWAP and confirming 1m CVD + option flow, use setup='SCALP_BOUNCE_CALL' or 'SCALP_REJECTION_PUT' instead of staying blinded by full-day VWAP."
                 ),
                 "rag_direction_isolation_rule": (
-                    "Check Direction-Isolated tags in quant_rag_context: NEVER reject a confirmed CALL reversal solely because an earlier PUT episode lost money."
+                    "Check Direction-Isolated, sample_count, and advisory_only tags in quant_rag_context: NEVER reject a confirmed CALL reversal because an earlier PUT lost money, and NEVER let advisory_only=true (weak sim or N=1 anecdote) override live quant_intel/orderflow."
+                ),
+                "pcr_terminology_rule": (
+                    "PCR = Put_OI / Call_OI. PCR < 0.85 is CALL-HEAVY overhead resistance (bearish cap; NEVER write 'put-heavy' for PCR < 1.0). PCR > 1.15 is PUT-HEAVY support."
                 ),
             },
         }
@@ -1493,12 +1675,14 @@ class StateBuilder:
             f"and ACT decisively with ENTER_CALL or ENTER_PUT (1-3 high-conviction trades/day) whenever directional & timing alignment reaches >= {min_conf}% and Entries Allowed is True."
             f"{phase_directive}\n"
             "INDIAN MARKET CALIBRATION:\n"
-            "- Monthly Nifty/BankNifty Futures carry ~0.35%-0.45% (~90-125 pts) baseline cost-of-carry; treat tightening/widening basis change as the signal, NOT raw positive points as bullish.\n"
+            "- Monthly Nifty/BankNifty Futures cost-of-carry scales with days left (`dte_nifty_fut` * ~6.75%/365 — e.g. ~125-135 pts on day 1 of expiry vs ~40 pts mid-cycle); treat adjusted basis & tightening/widening delta as the signal, NEVER raw positive points as bullish.\n"
+            "- PCR DEFINITIONS (`orderflow.NIFTY_PCR` = Put OI / Call OI): PCR < 0.85 means **Call-heavy overhead resistance** (calls exceed puts — NEVER call it 'put-heavy'); PCR > 1.15 means Put-heavy downside support.\n"
             "- Yesterday's EOD FII cash (`FII_DII_DATA`) is a lagging contextual factor (`critical: false`): NEVER veto a live -0.6%+ intraday breakdown solely because yesterday's FII figure was net positive.\n"
             "- Orderly trend breakdowns/breakouts often occur with flat/drifting VIX (`14-18`). Strong Spot vs VWAP + PDL/PDH break + broad Heavyweight alignment + negative/positive CVD + skewed A/D (<0.45 or >2.0) is sufficient for conviction >= 80%.\n"
             "- ANTI-LATE-CHASE: NEVER output ENTER_PUT when `indices.NIFTY50.short_term.late_put_chase == true` (day already dropped >=135 pts into Day Low exhaustion with PDL unbroken and no waterfall crash), and NEVER output ENTER_CALL when `late_call_chase == true`.\n"
             "- SHORT-TERM REVERSAL / SIDEWAYS SCALP: When `indices.NIFTY50.short_term.short_term_regime == 'BULLISH_REVERSAL_SCALP'` (+22/+35 pt 5m/15m impulse, >=35 pt off 30m low, >=50 pt runway to VWAP), you MAY trigger `ENTER_CALL` with `setup='SCALP_BOUNCE_CALL'` ONLY IF ALL 3 confirm: (1) `orderflow.delta_nifty_cvd_1m > 0`, (2) `runway_to_vwap_pts >= 50` & `spot >= ema9_5m`, and (3) ATM option flow supports calls (CE buying / PE unwinding / rising PCR). Mirror symmetrically for `SCALP_REJECTION_PUT`. NEVER scalp low-velocity sideways noise.\n"
             "- 0-DTE EXPIRY RULE: Check `expiry_context.is_nifty_expiry_day` and contract `theta`. On expiry days (DTE < 0.6), ATM Theta burn is extreme (-200+/d); demand crisp 5m velocity and avoid chop (RiskManager auto-upgrades ATM to 1-strike ITM when quoted).\n"
+            "- INSTITUTIONAL DESK QUANT INTEL & RAG GUARD: Reason explicitly with `quant_intel` (`gamma_regime`, `pin_risk`, `atm_straddle_px` / `implied_move_pts`, `oi_flow_bias`, `hw_weighted_chg_pct`, `quant_playbook`). In `LONG_GAMMA_PIN` + `HIGH` pin_risk or `STRADDLE_WRITING_PIN`, fade false chop breakouts and demand exceptional flow before risking capital; in `SHORT_GAMMA_ACCELERATOR` + `CALL_SHORT_COVERING` / `PUT_UNWINDING_CAPITULATION`, ride momentum aligned with CVD. Treat `quant_rag_context` with `advisory_only=true` (weak similarity or N=1 anecdote) strictly as non-binding context — never let it override live telemetry.\n"
             "- ONLY output 'HOLD' if part_c_current_execution_state.open_positions has an active position! When flat (0 open positions), output 'OBSERVE'.\n"
             "- When triggering ENTER_CALL or ENTER_PUT, set `symbol` to the nearest liquid ATM contract e.g. `OPT:NIFTY:<ATM_STRIKE>PE` or `OPT:NIFTY:<ATM_STRIKE>CE` and `lots` >= 1.\n"
             "RULE 1 (CONTINUITY): Compare part_b_current_market_state against part_a_previous_decision and state what changed.\n"

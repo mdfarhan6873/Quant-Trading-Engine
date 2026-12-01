@@ -39,6 +39,7 @@ class TokenManager:
         }
         self.key_to_symbol: Dict[str, str] = {v: k for k, v in self.symbol_to_key.items()}
         self.csv_data: str = ""
+        self.fut_expiries: Dict[str, str] = {}
 
     def fetch_master(self):
         logger.info("Downloading Daily Broker Scrip Master (Tokens) from Upstox...")
@@ -127,7 +128,8 @@ class TokenManager:
             if front_key:
                 self.symbol_to_key["FUT:NIFTY:CURR"] = front_key
                 self.key_to_symbol[front_key] = "FUT:NIFTY:CURR"
-                logger.info(f"Mapped FUT:NIFTY:CURR -> {front_key} ({nifty_futs[0].get('tradingsymbol')})")
+                self.fut_expiries["NIFTY"] = nifty_futs[0].get("_exp_iso", "")
+                logger.info(f"Mapped FUT:NIFTY:CURR -> {front_key} ({nifty_futs[0].get('tradingsymbol')}, exp={self.fut_expiries['NIFTY']})")
 
         if banknifty_futs:
             banknifty_futs.sort(key=lambda x: x["_exp_iso"])
@@ -135,7 +137,8 @@ class TokenManager:
             if front_key:
                 self.symbol_to_key["FUT:BANKNIFTY:CURR"] = front_key
                 self.key_to_symbol[front_key] = "FUT:BANKNIFTY:CURR"
-                logger.info(f"Mapped FUT:BANKNIFTY:CURR -> {front_key} ({banknifty_futs[0].get('tradingsymbol')})")
+                self.fut_expiries["BANKNIFTY"] = banknifty_futs[0].get("_exp_iso", "")
+                logger.info(f"Mapped FUT:BANKNIFTY:CURR -> {front_key} ({banknifty_futs[0].get('tradingsymbol')}, exp={self.fut_expiries['BANKNIFTY']})")
 
     def map_lot_sizes(self):
         """Extracts dynamic lot sizes directly from Upstox CSV."""
@@ -231,6 +234,8 @@ class PrimaryDataNode:
         self.streamer = None
         self.greeks = GreeksEngine()
         self._opt_prev_oi: Dict[str, int] = {}
+        self._reconnecting = False
+        self._last_chain_hydrate_ts = 0.0
 
         self.configuration = upstox_client.Configuration()
         self.configuration.access_token = settings.UPSTOX_DATA_TOKEN
@@ -309,9 +314,12 @@ class PrimaryDataNode:
                 opt_instruments.append(self.token_manager.find_option_instrument_key("BANKNIFTY", strike, "CE"))
                 opt_instruments.append(self.token_manager.find_option_instrument_key("BANKNIFTY", strike, "PE"))
 
-        # Persist nearest expiry metadata for accurate DTE calculation
+        # Persist nearest option & futures expiry metadata for accurate DTE calculation
         for idx_name, exp_iso in getattr(self.token_manager, "nearest_expiries", {}).items():
             await redis_db.set_json(f"SYSTEM:EXPIRY:{idx_name}", {"expiry_date": exp_iso})
+        for idx_name, fut_exp_iso in getattr(self.token_manager, "fut_expiries", {}).items():
+            if fut_exp_iso:
+                await redis_db.set_json(f"SYSTEM:FUT_EXPIRY:{idx_name}", {"expiry_date": fut_exp_iso})
 
         seen = set()
         ordered = []
@@ -414,12 +422,15 @@ class PrimaryDataNode:
                     delta_oi = 0
                     if internal_symbol.startswith("OPT:"):
                         prev_oi = self._opt_prev_oi.get(internal_symbol)
+                        if prev_oi is None:
+                            cached_opt = await redis_db.get_json(f"LTP:{internal_symbol}")
+                            if cached_opt and cached_opt.get("prev_oi"):
+                                prev_oi = int(cached_opt.get("prev_oi", 0) or 0)
+                                self._opt_prev_oi[internal_symbol] = prev_oi
+                            elif cached_opt and cached_opt.get("delta_oi"):
+                                delta_oi = int(cached_opt.get("delta_oi", 0) or 0)
                         if prev_oi is not None and oi > 0:
                             delta_oi = int(oi - prev_oi)
-                        else:
-                            cached_opt = await redis_db.get_json(f"LTP:{internal_symbol}")
-                            if cached_opt and cached_opt.get("delta_oi"):
-                                delta_oi = int(cached_opt.get("delta_oi", 0) or 0)
 
                     imbalance = round(tbq / tsq, 2) if (tbq > 0 and tsq > 0) else 1.0
 
@@ -496,16 +507,25 @@ class PrimaryDataNode:
         logger.warning(f"Upstox WebSocket CLOSED: {code} - {reason}")
         self.is_connected = False
 
+        if self._reconnecting:
+            return
+        self._reconnecting = True
+
         async def reconnect_task():
-            await asyncio.sleep(10)
-            if not self.is_connected and self.token_valid:
-                keys = await self.get_dynamic_subscription_list()
-                if keys:
-                    t = threading.Thread(target=self.start_streamer_thread, args=(keys,), daemon=True)
-                    t.start()
+            try:
+                await asyncio.sleep(10)
+                if not self.is_connected and self.token_valid:
+                    keys = await self.get_dynamic_subscription_list()
+                    if keys:
+                        t = threading.Thread(target=self.start_streamer_thread, args=(keys,), daemon=True)
+                        t.start()
+            finally:
+                self._reconnecting = False
 
         if hasattr(self, "loop") and self.loop.is_running():
             asyncio.run_coroutine_threadsafe(reconnect_task(), self.loop)
+        else:
+            self._reconnecting = False
 
     def on_error(self, error):
         err_str = str(error)
@@ -676,6 +696,7 @@ class PrimaryDataNode:
             await self.greeks.calculate_pcr(f"INDEX:{metric_key}")
             await self.greeks.calculate_max_pain(f"INDEX:{metric_key}")
             await self.greeks.calculate_gex(f"INDEX:{metric_key}")
+        self._last_chain_hydrate_ts = time.time()
 
     async def run(self):
         """Main entry point for Upstox Primary Data Node (powered by 1-year Analytics Token)."""
@@ -769,6 +790,11 @@ class PrimaryDataNode:
 
             while True:
                 await asyncio.sleep(5)
+                if (time.time() - self._last_chain_hydrate_ts) >= 300.0:
+                    try:
+                        await self._hydrate_upstox_option_chain()
+                    except Exception as he:
+                        logger.debug(f"Periodic option chain refresh notice: {he}")
                 await redis_db.set_json(
                     "SYSTEM:UPSTOX_STATUS",
                     {

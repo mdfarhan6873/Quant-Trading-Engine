@@ -85,6 +85,16 @@ class _RedisShim:
         matched = [k for k in list(self._mgr._mem_store.keys()) if fnmatch.fnmatch(k, match)]
         return 0, matched
 
+    async def mget(self, keys: list[str]) -> list:
+        if not keys:
+            return []
+        if self._mgr._live_redis is not None:
+            try:
+                return await self._mgr._live_redis.mget(keys)
+            except Exception as e:
+                logger.debug(f"Redis MGET error, using memory cache: {e}")
+        return [await self.get(k) for k in keys]
+
 
 class RedisManager:
     def __init__(self):
@@ -151,6 +161,26 @@ class RedisManager:
         except Exception as e:
             logger.error(f"Failed to get JSON for key {key}: {e}")
             return None
+
+    async def mget_json(self, keys: list[str]) -> list:
+        """Batch-fetches and parses JSON objects for many keys in a single Redis round-trip."""
+        if not keys:
+            return []
+        try:
+            raw_vals = await self.redis.mget(keys)
+            out = []
+            for raw in raw_vals:
+                if raw:
+                    try:
+                        out.append(json.loads(raw))
+                    except Exception:
+                        out.append(None)
+                else:
+                    out.append(None)
+            return out
+        except Exception as e:
+            logger.debug(f"Redis mget_json error: {e}")
+            return [None] * len(keys)
 
     async def publish_message(self, channel: str, message: dict):
         """Publishes a JSON message to Redis Pub/Sub (or in-memory bus if offline)."""

@@ -75,44 +75,34 @@ const DEFAULT_TF_FOR_RANGE: Record<RangeKey, TimeframeKey> = {
   "MAX": "1wk",
 };
 
+const TF_SECONDS: Partial<Record<TimeframeKey, number>> = {
+  "1m": 60,
+  "3m": 180,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+};
+
+const FMT_YEAR = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", year: "numeric" });
+const FMT_MONTH = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", month: "short" });
+const FMT_DAY_MONTH = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short" });
+const FMT_TIME = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
+const FMT_LONG_DT = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "2-digit" });
+const FMT_SHORT_DT = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+
 function formatIstAxisTick(time: Time, tickMarkType: TickMarkType): string {
   if (typeof time !== "number") return String(time);
   const date = new Date(time * 1000);
-  if (tickMarkType === 0) {
-    return new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", year: "numeric" }).format(date);
-  }
-  if (tickMarkType === 1) {
-    return new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", month: "short" }).format(date);
-  }
-  if (tickMarkType === 2) {
-    return new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short" }).format(date);
-  }
-  return new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(date);
+  if (tickMarkType === 0) return FMT_YEAR.format(date);
+  if (tickMarkType === 1) return FMT_MONTH.format(date);
+  if (tickMarkType === 2) return FMT_DAY_MONTH.format(date);
+  return FMT_TIME.format(date);
 }
 
 function formatIstTime(unixSec: number, isLongTerm: boolean): string {
   const date = new Date(unixSec * 1000);
-  if (isLongTerm) {
-    return new Intl.DateTimeFormat("en-IN", {
-      timeZone: "Asia/Kolkata",
-      day: "2-digit",
-      month: "short",
-      year: "2-digit",
-    }).format(date);
-  }
-  return new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
-    day: "2-digit",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(date);
+  return isLongTerm ? FMT_LONG_DT.format(date) : FMT_SHORT_DT.format(date);
 }
 
 function sanitizeBars(raw: Candle[]): Candle[] {
@@ -152,6 +142,11 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const shouldFitNextDataRef = useRef(true);
   const lastViewKeyRef = useRef("");
+  const candlesCacheRef = useRef<Map<string, { candles: Candle[]; source: string; fetchedAt: number }>>(new Map());
+  const abortRef = useRef<AbortController | null>(null);
+  const isLongTermRef = useRef(false);
+  const liveBarRef = useRef<{ key: string; ts: number; open: number; high: number; low: number } | null>(null);
+  const lastPlottedTsRef = useRef<number>(0);
 
   const ind = marketState?.indices;
   const nifty = ind?.NIFTY50;
@@ -160,6 +155,9 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
   const prevOHLC = marketState?.prev_ohlc;
 
   const isLongTerm = timeframe === "1d" || timeframe === "1wk";
+  useEffect(() => {
+    isLongTermRef.current = isLongTerm;
+  }, [isLongTerm]);
 
   const currentLTP = useMemo(() => {
     if (activeTab === "NIFTY50") return nifty?.ltp ?? 0;
@@ -179,45 +177,75 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       ? (prevOHLC?.BANKNIFTY?.pdl ?? prevOHLC?.BANKNIFTY?.low ?? 0)
       : 0;
 
-  const fetchCandles = useCallback(async (sym: IndexTab, tf: TimeframeKey, rng: RangeKey, isUserSwitch = false) => {
-    if (isUserSwitch) setLoading(true);
+  const fetchCandles = useCallback(async (sym: IndexTab, tf: TimeframeKey, rng: RangeKey, forceRefresh = false) => {
+    const key = `${sym}|${tf}|${rng}`;
+    const longTf = tf === "1d" || tf === "1wk";
+    const cached = candlesCacheRef.current.get(key);
+    if (cached && cached.candles.length > 0) {
+      setCandles(cached.candles);
+      setFeedSource(cached.source);
+      setLoading(false);
+      const staleMs = longTf ? 120000 : 12000;
+      if (!forceRefresh && (Date.now() - cached.fetchedAt) < staleMs) {
+        return;
+      }
+    } else if (forceRefresh) {
+      setLoading(true);
+    } else {
+      setLoading(true);
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
-      const res = await fetch(`${API_CONFIG.BASE_URL}/api/candles/${sym}?interval=${tf}&range=${rng}`);
+      const res = await fetch(`${API_CONFIG.BASE_URL}/api/candles/${sym}?interval=${tf}&range=${rng}`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
       if (res.ok) {
         const json = await res.json();
         const cleaned = sanitizeBars(json.candles || []);
+        const srcLabel = (json.source || "EXCHANGE").toUpperCase();
+        if (cleaned.length > 0) {
+          candlesCacheRef.current.set(key, { candles: cleaned, source: srcLabel, fetchedAt: Date.now() });
+        }
         setCandles(cleaned);
-        setFeedSource((json.source || "EXCHANGE").toUpperCase());
+        setFeedSource(srcLabel);
       }
     } catch {
-      // Preserve last rendered series on transient reconnect
+      // Preserve last rendered / cached series on abort or transient reconnect
     } finally {
-      if (isUserSwitch) setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, []);
 
-  // Reload whenever symbol, timeframe, or range changes + auto-refresh active intraday views
+  // Reload whenever symbol, timeframe, or range changes (toggling CANDLES <-> AREA uses existing candles cleanly)
   useEffect(() => {
-    const viewKey = `${activeTab}|${timeframe}|${range}|${chartType}`;
+    const viewKey = `${activeTab}|${timeframe}|${range}`;
     if (lastViewKeyRef.current !== viewKey) {
       shouldFitNextDataRef.current = true;
       lastViewKeyRef.current = viewKey;
     }
 
     const initTimer = setTimeout(() => {
-      void fetchCandles(activeTab, timeframe, range, true);
+      void fetchCandles(activeTab, timeframe, range, false);
     }, 0);
 
-    const refreshMs = isLongTerm ? 120000 : 30000;
+    const refreshMs = isLongTerm ? 120000 : 15000;
     const pollId = setInterval(() => {
-      void fetchCandles(activeTab, timeframe, range, false);
+      void fetchCandles(activeTab, timeframe, range, true);
     }, refreshMs);
 
     return () => {
       clearTimeout(initTimer);
       clearInterval(pollId);
+      abortRef.current?.abort();
     };
-  }, [activeTab, timeframe, range, chartType, isLongTerm, fetchCandles]);
+  }, [activeTab, timeframe, range, isLongTerm, fetchCandles]);
 
   // Initialize & clean up Lightweight Charts canvas cleanly
   useEffect(() => {
@@ -247,13 +275,13 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       },
       timeScale: {
         borderColor: "#E2E8F0",
-        timeVisible: !isLongTerm,
+        timeVisible: !isLongTermRef.current,
         secondsVisible: false,
         rightOffset: 6,
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => formatIstAxisTick(time, tickMarkType),
       },
       localization: {
-        timeFormatter: (t: Time) => (typeof t === "number" ? formatIstTime(t, isLongTerm) : String(t)),
+        timeFormatter: (t: Time) => (typeof t === "number" ? formatIstTime(t, isLongTermRef.current) : String(t)),
       },
       handleScroll: {
         mouseWheel: true,
@@ -322,7 +350,17 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       mainSeriesRef.current = null;
       volumeSeriesRef.current = null;
     };
-  }, [chartType, isLongTerm]);
+  }, [chartType]);
+
+  // Update axis formatting immediately when switching between intraday and daily/weekly without recreating canvas
+  useEffect(() => {
+    chartRef.current?.applyOptions({
+      timeScale: { timeVisible: !isLongTerm },
+      localization: {
+        timeFormatter: (t: Time) => (typeof t === "number" ? formatIstTime(t, isLongTerm) : String(t)),
+      },
+    });
+  }, [isLongTerm]);
 
   // Populate historical/intraday candle + volume data whenever fetched candles change
   useEffect(() => {
@@ -362,6 +400,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       chart.timeScale().fitContent();
       shouldFitNextDataRef.current = false;
     }
+    liveBarRef.current = null;
+    lastPlottedTsRef.current = candles[candles.length - 1].timestamp;
 
     const barMap = new Map<number, Candle>();
     candles.forEach((c) => barMap.set(c.timestamp, c));
@@ -394,18 +434,46 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     };
   }, [candles, chartType, isLongTerm]);
 
-  // Live tick overlay onto latest candle bar without resetting viewport zoom/pan
+  // Live tick overlay onto active candle bar with 1s intra-session bar rollover
   useEffect(() => {
     const mainSeries = mainSeriesRef.current;
     if (!mainSeries || candles.length === 0 || currentLTP <= 0) return;
     const latest = candles[candles.length - 1];
-    const t = latest.timestamp as UTCTimestamp;
+    const tfSec = TF_SECONDS[timeframe];
+    let targetTs = latest.timestamp;
+    let barOpen = latest.open;
+    let barHigh = Math.max(latest.high, currentLTP);
+    let barLow = Math.min(latest.low, currentLTP);
+
+    if (tfSec && marketState?.is_market_open) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const bucketsAhead = Math.floor((nowSec - latest.timestamp) / tfSec);
+      if (bucketsAhead >= 1 && bucketsAhead <= 5) {
+        const nextTs = latest.timestamp + (bucketsAhead * tfSec);
+        const liveKey = `${activeTab}|${timeframe}|${range}|${nextTs}`;
+        if (!liveBarRef.current || liveBarRef.current.key !== liveKey) {
+          liveBarRef.current = { key: liveKey, ts: nextTs, open: currentLTP, high: currentLTP, low: currentLTP };
+        } else {
+          liveBarRef.current.high = Math.max(liveBarRef.current.high, currentLTP);
+          liveBarRef.current.low = Math.min(liveBarRef.current.low, currentLTP);
+        }
+        targetTs = nextTs;
+        barOpen = liveBarRef.current.open;
+        barHigh = liveBarRef.current.high;
+        barLow = liveBarRef.current.low;
+      }
+    }
+
+    if (targetTs < lastPlottedTsRef.current) return;
+    lastPlottedTsRef.current = targetTs;
+
+    const t = targetTs as UTCTimestamp;
     if (chartType === "candle") {
       (mainSeries as ISeriesApi<"Candlestick">).update({
         time: t,
-        open: latest.open,
-        high: Math.max(latest.high, currentLTP),
-        low: Math.min(latest.low, currentLTP),
+        open: barOpen,
+        high: barHigh,
+        low: barLow,
         close: currentLTP,
       });
     } else {
@@ -414,7 +482,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
         value: currentLTP,
       });
     }
-  }, [candles, currentLTP, chartType]);
+  }, [candles, currentLTP, chartType, timeframe, activeTab, range, marketState?.is_market_open]);
 
   // Draw VWAP, PDH, and PDL dashed overlays cleanly
   useEffect(() => {
@@ -466,7 +534,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
         })
       );
     }
-  }, [showVWAP, showLevels, isLongTerm, currentVWAP, pdh, pdl, chartType, candles.length]);
+  }, [showVWAP, showLevels, isLongTerm, currentVWAP, pdh, pdl, chartType]);
 
   const handleSelectTimeframe = (tf: TimeframeKey) => {
     setTimeframe(tf);

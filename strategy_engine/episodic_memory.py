@@ -53,9 +53,99 @@ class QuantEpisodicMemoryRAG:
             if count == 0:
                 self._seed_canonical_episodes(cursor, conn)
 
+            # Non-destructive schema evolution for direction/sample-size/entry-vector provenance
+            for col_sql in (
+                "ALTER TABLE historical_episodes ADD COLUMN trade_dir TEXT DEFAULT ''",
+                "ALTER TABLE historical_episodes ADD COLUMN setup_tag TEXT DEFAULT ''",
+                "ALTER TABLE historical_episodes ADD COLUMN symbol TEXT DEFAULT ''",
+                "ALTER TABLE historical_episodes ADD COLUMN sample_count INTEGER DEFAULT 1",
+                "ALTER TABLE historical_episodes ADD COLUMN is_entry_vector INTEGER DEFAULT 0",
+            ):
+                try:
+                    cursor.execute(col_sql)
+                except sqlite3.OperationalError:
+                    pass
+
+            self._backfill_legacy_sell_episodes(cursor)
+            conn.commit()
             conn.close()
         except Exception as e:
             logger.error(f"Failed to initialize episodic memory database: {e}")
+
+    def _backfill_legacy_sell_episodes(self, cursor: sqlite3.Cursor) -> None:
+        """
+        Idempotently repairs legacy 'LIVE_TRADE_SELL_*' rows by cross-referencing trade_logs
+        so historical CALL vs PUT trades are accurately labeled instead of generic '(SELL)'.
+        """
+        try:
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='trade_logs'")
+            if not cursor.fetchone():
+                return
+            cursor.execute(
+                """
+                SELECT id, timestamp, regime_id, outcome_result, lesson_learned, trade_dir
+                FROM historical_episodes
+                WHERE regime_id LIKE 'LIVE_TRADE_SELL_%'
+                   OR ((trade_dir IS NULL OR trade_dir = '') AND regime_id LIKE 'LIVE_TRADE_%')
+                """
+            )
+            legacy_rows = cursor.fetchall()
+            if not legacy_rows:
+                return
+
+            cursor.execute(
+                "SELECT timestamp, symbol, action, pnl FROM trade_logs WHERE action = 'SELL' ORDER BY id DESC LIMIT 200"
+            )
+            sell_trades = cursor.fetchall()
+
+            for ep_id, ep_ts, rid, out_res, lesson, cur_dir in legacy_rows:
+                rid_u = str(rid or "").upper()
+                ts_prefix = str(ep_ts or "")[:16]
+                matched_sym = ""
+                inferred_dir = str(cur_dir or "").upper()
+
+                if "LIVE_TRADE_CALL" in rid_u:
+                    inferred_dir = "CALL"
+                elif "LIVE_TRADE_PUT" in rid_u:
+                    inferred_dir = "PUT"
+
+                if not inferred_dir or not matched_sym:
+                    for t_ts, t_sym, _t_act, t_pnl in sell_trades:
+                        t_sym_u = str(t_sym or "").upper()
+                        if ts_prefix and str(t_ts or "")[:16] == ts_prefix:
+                            matched_sym = t_sym_u
+                            if t_sym_u.endswith("CE"):
+                                inferred_dir = "CALL"
+                            elif t_sym_u.endswith("PE"):
+                                inferred_dir = "PUT"
+                            break
+
+                if inferred_dir in ("CALL", "PUT"):
+                    new_rid = rid
+                    if rid_u.startswith("LIVE_TRADE_SELL_"):
+                        suffix = str(rid)[len("LIVE_TRADE_SELL_"):]
+                        new_rid = f"LIVE_TRADE_{inferred_dir}_LEGACY_{suffix}"
+                    new_name = f"Live Execution Episode ({inferred_dir})"
+                    lesson_str = str(lesson or "")
+                    if not lesson_str.startswith(f"[{inferred_dir}]"):
+                        lesson_str = f"[{inferred_dir}] {lesson_str}"
+                    sym_label = f" {matched_sym}" if matched_sym else ""
+                    new_dir_txt = (
+                        f"On prior {inferred_dir}{sym_label} exit snapshot, {str(out_res or '').lower()} — {lesson_str}"
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE historical_episodes
+                        SET regime_id = ?, name = ?, lesson_learned = ?, quant_directive = ?,
+                            trade_dir = ?, symbol = COALESCE(NULLIF(symbol, ''), ?),
+                            sample_count = COALESCE(sample_count, 1),
+                            is_entry_vector = COALESCE(is_entry_vector, 0)
+                        WHERE id = ?
+                        """,
+                        (new_rid, new_name, lesson_str, new_dir_txt, inferred_dir, matched_sym, ep_id),
+                    )
+        except Exception as e:
+            logger.debug(f"Legacy episode backfill skipped: {e}")
 
     def _get_canonical_archetypes(self) -> List[Dict[str, Any]]:
         """
@@ -172,6 +262,7 @@ class QuantEpisodicMemoryRAG:
             options = state_dict.get("options_data", {})
             heavyweights = state_dict.get("heavyweights", {})
             multi_day = state_dict.get("multi_day_memory", {}).get("anchors", {})
+            exp_ctx = state_dict.get("expiry_context", {}) or {}
 
             # 1. Spot vs VWAP
             spot = float(nifty.get("ltp") or 0.0)
@@ -189,15 +280,19 @@ class QuantEpisodicMemoryRAG:
             pcr_norm = (pcr - 1.0) / 0.4
             dim_2 = float(np.clip(pcr_norm, -1.0, 1.0))
 
-            # 4. GEX Sticky / Pin Breakout factor (GEX is in INR billions; breaks >0.25% from MaxPain weaken pinning)
+            # 4. GEX Sticky / Pin Breakout factor (GEX is in INR billions; decay stickiness ONLY when spot escapes MaxPain)
             gex = float(options.get("NIFTY_GEX") or 0.0)
             maxpain = float(options.get("NIFTY_MAXPAIN") or 0.0)
             gex_bil = gex / 1e9 if abs(gex) > 1e6 else gex
             base_sticky = float(np.clip(gex_bil / 250.0, -1.0, 1.0))
             pin_break_pct = abs(spot - maxpain) / spot * 100.0 if (spot > 0 and maxpain > 0) else 0.0
             day_chg_pct = float(nifty.get("day_change_pct") or 0.0)
-            if pin_break_pct >= 0.25 or abs(day_chg_pct) >= 0.65:
-                dim_3 = float(np.clip(base_sticky - max(pin_break_pct * 2.5, abs(day_chg_pct) * 1.1), -1.0, 1.0))
+            dte_opt = exp_ctx.get("dte_nifty")
+            is_exp_day = bool(dte_opt is not None and float(dte_opt) < 0.6)
+            if pin_break_pct >= 0.30 and base_sticky > 0:
+                dim_3 = float(np.clip(base_sticky - (pin_break_pct * 2.2), -1.0, 1.0))
+            elif is_exp_day and gex_bil >= 50.0 and pin_break_pct < 0.25:
+                dim_3 = float(np.clip(max(base_sticky, 0.85), -1.0, 1.0))
             else:
                 dim_3 = base_sticky
 
@@ -249,9 +344,13 @@ class QuantEpisodicMemoryRAG:
             trend_component = day_chg_pct / 0.8
             dim_9 = float(np.clip((0.35 * fii_component) + (0.65 * trend_component), -1.0, 1.0))
 
-            # 11. Futures Basis Spread (adjust out baseline ~0.35% monthly cost-of-carry so normal rollover doesn't look bullish)
+            # 11. Futures Basis Spread (adjust out DTE-scaled risk-free cost-of-carry so rollover carry isn't misread)
             prem = float(nifty.get("futures_premium") or 0.0)
-            fair_carry = (spot * 0.0035) if (spot > 0 and prem > 25.0) else 0.0
+            fut_dte = exp_ctx.get("dte_nifty_fut")
+            if fut_dte is not None and spot > 0:
+                fair_carry = spot * 0.0675 * (min(max(float(fut_dte), 0.5), 38.0) / 365.0)
+            else:
+                fair_carry = (spot * 0.0040) if (spot > 0 and prem > 25.0) else 0.0
             dim_10 = float(np.clip((prem - fair_carry) / 50.0, -1.0, 1.0))
 
             # 12. India VIX / Volatility expansion state
@@ -268,17 +367,41 @@ class QuantEpisodicMemoryRAG:
             logger.error(f"Error extracting microstructure vector: {e}")
             return np.zeros(12, dtype=float)
 
+    @staticmethod
+    def _infer_episode_dir(regime_id: str, trade_dir: str, lesson: str, target_vec: np.ndarray) -> str:
+        td = str(trade_dir or "").strip().upper()
+        if td in ("CALL", "PUT"):
+            return td
+        rid_u = str(regime_id or "").upper()
+        les_u = str(lesson or "").upper()
+        if "LIVE_TRADE_CALL" in rid_u or "[CALL]" in les_u or "CE" in les_u or "CALL" in les_u:
+            return "CALL"
+        if "LIVE_TRADE_PUT" in rid_u or "[PUT]" in les_u or "PE" in les_u or "PUT" in les_u:
+            return "PUT"
+        if rid_u.startswith("LIVE_TRADE_"):
+            if float(target_vec[0]) > 0.2 or float(target_vec[1]) > 0.2:
+                return "CALL"
+            if float(target_vec[0]) < -0.2 or float(target_vec[1]) < -0.2:
+                return "PUT"
+        return ""
+
+    @staticmethod
+    def _bayesian_win_rate(wins: float, total: int, prior_wins: float = 2.0, prior_n: float = 4.0) -> float:
+        """Beta-binomial smoothed win rate preventing N=1 0%/100% overconfidence or panic bias."""
+        return round(((wins + prior_wins) / (max(0, total) + prior_n)) * 100.0, 1)
+
     def search_similar_regimes(self, state_dict: Dict[str, Any], top_k: int = 2) -> Dict[str, Any]:
         """
         Executes sub-millisecond cosine similarity search across canonical archetypes
-        and past recorded episodes. Returns the top matched precedents with empirical stats.
+        and past recorded episodes with statistical sample-size weighting, entry-vector
+        provenance checks, direction isolation, and anti-anecdote calibration.
         """
         try:
             live_vector = self.extract_microstructure_vector(state_dict)
             live_norm = np.linalg.norm(live_vector)
 
             if live_norm == 0:
-                live_norm = 1.0 # Prevent division by zero
+                live_norm = 1.0  # Prevent division by zero
 
             episodes_to_compare = []
 
@@ -292,47 +415,94 @@ class QuantEpisodicMemoryRAG:
                     "outcome_result": arch["outcome_result"],
                     "win_rate_pct": arch["win_rate_pct"],
                     "lesson_learned": arch["lesson_learned"],
-                    "quant_directive": arch["quant_directive"]
+                    "quant_directive": arch["quant_directive"],
+                    "is_canonical": True,
+                    "trade_dir": "",
+                    "sample_count": 20,
+                    "is_entry_vector": 1,
                 })
 
-            # Pull past trade episodes from SQLite if any
+            # Aggregate cluster stats for live episodes (CALL vs PUT) to prevent N=1 recency bias
+            cluster_stats: Dict[str, Dict[str, Any]] = {
+                "CALL": {"n": 0, "wins": 0, "bayesian_wr": 50.0},
+                "PUT": {"n": 0, "wins": 0, "bayesian_wr": 50.0},
+            }
+
             try:
                 conn = sqlite3.connect(DB_PATH, timeout=5.0)
                 conn.execute('PRAGMA busy_timeout=5000')
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
                 cursor.execute('''
-                    SELECT regime_id, name, market_phase, feature_vector, outcome_result, win_rate_pct, lesson_learned, quant_directive
+                    SELECT regime_id, name, market_phase, feature_vector, outcome_result,
+                           win_rate_pct, lesson_learned, quant_directive,
+                           trade_dir, setup_tag, symbol, sample_count, is_entry_vector
                     FROM historical_episodes
-                    ORDER BY id DESC LIMIT 50
+                    ORDER BY id DESC LIMIT 100
                 ''')
                 rows = cursor.fetchall()
                 conn.close()
 
                 for r in rows:
-                    if r["feature_vector"]:
-                        vec = np.array(json.loads(r["feature_vector"]), dtype=float)
-                        if len(vec) == 12:
-                            episodes_to_compare.append({
-                                "regime_id": r["regime_id"],
-                                "name": r["name"],
-                                "market_phase": r["market_phase"],
-                                "vector": vec,
-                                "outcome_result": r["outcome_result"],
-                                "win_rate_pct": float(r["win_rate_pct"]) if r["win_rate_pct"] is not None else 50.0,
-                                "lesson_learned": r["lesson_learned"],
-                                "quant_directive": r["quant_directive"]
-                            })
+                    if not r["feature_vector"]:
+                        continue
+                    vec = np.array(json.loads(r["feature_vector"]), dtype=float)
+                    if len(vec) != 12:
+                        continue
+                    rid = r["regime_id"]
+                    is_canon = not str(rid or "").upper().startswith("LIVE_TRADE_")
+                    if is_canon:
+                        continue
+                    ep_dir = self._infer_episode_dir(rid, r["trade_dir"] or "", r["lesson_learned"] or "", vec)
+                    wr = float(r["win_rate_pct"]) if r["win_rate_pct"] is not None else 50.0
+                    if ep_dir in cluster_stats:
+                        cluster_stats[ep_dir]["n"] += 1
+                        if wr >= 50.0:
+                            cluster_stats[ep_dir]["wins"] += 1
+
+                    episodes_to_compare.append({
+                        "regime_id": rid,
+                        "name": r["name"],
+                        "market_phase": r["market_phase"],
+                        "vector": vec,
+                        "outcome_result": r["outcome_result"],
+                        "win_rate_pct": wr,
+                        "lesson_learned": r["lesson_learned"],
+                        "quant_directive": r["quant_directive"],
+                        "is_canonical": False,
+                        "trade_dir": ep_dir,
+                        "symbol": r["symbol"] or "",
+                        "sample_count": int(r["sample_count"] or 1),
+                        "is_entry_vector": int(r["is_entry_vector"] or 0),
+                    })
+
+                for side_k, st_d in cluster_stats.items():
+                    if st_d["n"] > 0:
+                        st_d["bayesian_wr"] = self._bayesian_win_rate(st_d["wins"], st_d["n"])
+                        st_d["raw_wr"] = round((st_d["wins"] / st_d["n"]) * 100.0, 1)
             except Exception as e:
                 logger.error(f"Failed to query custom SQLite episodes: {e}")
 
-            # Compute Cosine Similarities
+            # Shared context for phase, trend, and expiry gating
             scored_episodes = []
             seen_regimes = set()
-            st_meta = (state_dict.get("indices", {}).get("NIFTY50") or {}).get("short_term") or {}
+            nifty_st = state_dict.get("indices", {}).get("NIFTY50") or {}
+            st_meta = nifty_st.get("short_term") or {}
             st_regime = str(st_meta.get("short_term_regime") or "")
             st_is_bull = "BULLISH" in st_regime
             st_is_bear = "BEARISH" in st_regime
+
+            nifty_spot = float(nifty_st.get("ltp") or 0.0)
+            nifty_chg_pct = abs(float(nifty_st.get("day_change_pct") or 0.0))
+            ad_val = float((state_dict.get("orderflow") or {}).get("AD_RATIO") or 1.0)
+            opt_block = state_dict.get("options_data") or {}
+            gex_val = float(opt_block.get("NIFTY_GEX") or 0.0)
+            gex_bil = gex_val / 1e9 if abs(gex_val) > 1e6 else gex_val
+            maxpain = float(opt_block.get("NIFTY_MAXPAIN") or 0.0)
+            pin_break_pct = (abs(nifty_spot - maxpain) / nifty_spot * 100.0) if (nifty_spot > 0 and maxpain > 0) else 0.0
+            dte_opt = (state_dict.get("expiry_context") or {}).get("dte_nifty")
+            now_hm = datetime.datetime.now(self.tz).hour * 60 + datetime.datetime.now(self.tz).minute
+            is_strong_trend = nifty_chg_pct >= 0.60 and (ad_val <= 0.55 or ad_val >= 1.8)
 
             for ep in episodes_to_compare:
                 regime_id = ep["regime_id"]
@@ -346,40 +516,74 @@ class QuantEpisodicMemoryRAG:
                     target_norm = 1.0
 
                 cosine_sim = float(np.dot(live_vector, target_vec) / (live_norm * target_norm))
-                # Map -1..1 to 0..100%
                 match_pct = round(((cosine_sim + 1.0) / 2.0) * 100, 1)
 
-                # Phase & directional sanity filter: do not let midday-chop / pin regimes override an active >0.6% trend breakout/breakdown
-                nifty_chg_pct = abs(float((state_dict.get("indices", {}).get("NIFTY50") or {}).get("day_change_pct") or 0.0))
-                ad_val = float((state_dict.get("orderflow") or {}).get("AD_RATIO") or 1.0)
-                now_hm = datetime.datetime.now(self.tz).hour * 60 + datetime.datetime.now(self.tz).minute
-                is_strong_trend = nifty_chg_pct >= 0.60 and (ad_val <= 0.55 or ad_val >= 1.8)
-                if regime_id in ("LUNCHTIME_SIDELINES_CHOP", "EXPIRY_DAY_GAMMA_PIN") and (is_strong_trend or now_hm >= (13 * 60 + 45)):
-                    match_pct = round(max(10.0, match_pct - 25.0), 1)
+                is_canon = bool(ep.get("is_canonical"))
+                ep_dir = str(ep.get("trade_dir") or "")
+                is_entry_vec = bool(ep.get("is_entry_vector", 1 if is_canon else 0))
 
-                # Isolate live loss contamination across opposing intraday reversal directions:
-                # a losing PUT chase at support must NOT block a genuine CALL bounce (and vice versa).
+                # Phase & expiry sanity filter:
+                # 1. Suppress LUNCHTIME chop outside lunchtime or during strong trend breakouts.
+                # 2. Suppress EXPIRY_DAY_GAMMA_PIN ONLY when non-expiry (DTE > 1.2), negative GEX, strong trend, or MaxPain escaped (>0.45%)
+                #    — NEVER suppress it after 13:45 on an active 0-DTE Long-Gamma expiry pin!
+                if regime_id == "LUNCHTIME_SIDELINES_CHOP" and (is_strong_trend or now_hm >= (13 * 60 + 45)):
+                    match_pct = round(max(10.0, match_pct - 25.0), 1)
+                elif regime_id == "EXPIRY_DAY_GAMMA_PIN":
+                    non_expiry = dte_opt is not None and float(dte_opt) > 1.2
+                    escaped_pin = is_strong_trend or pin_break_pct >= 0.45 or gex_bil < 0
+                    if non_expiry or escaped_pin:
+                        match_pct = round(max(10.0, match_pct - 25.0), 1)
+                elif not is_canon and not is_entry_vec:
+                    # Legacy exit-time snapshots carry hindsight contamination; down-weight relative to entry/canonical states
+                    match_pct = round(max(10.0, match_pct - 10.0), 1)
+
+                # Isolate live loss contamination across opposing intraday reversal directions
                 ep_directive = ep["quant_directive"]
-                rid_upper = str(regime_id).upper()
-                lesson_upper = str(ep.get("lesson_learned") or "").upper()
-                is_zero_wr = float(ep["win_rate_pct"]) == 0.0
-                inferred_bear_legacy = rid_upper.startswith("LIVE_TRADE_") and "LIVE_TRADE_CALL" not in rid_upper and (float(target_vec[0]) < -0.2 or float(target_vec[1]) < -0.2)
-                inferred_bull_legacy = rid_upper.startswith("LIVE_TRADE_") and "LIVE_TRADE_PUT" not in rid_upper and (float(target_vec[0]) > 0.2 or float(target_vec[1]) > 0.2)
-                ep_is_put_loss = is_zero_wr and ("LIVE_TRADE_PUT" in rid_upper or "PE" in lesson_upper or "PUT" in lesson_upper or "BEAR" in rid_upper or inferred_bear_legacy)
-                ep_is_call_loss = is_zero_wr and ("LIVE_TRADE_CALL" in rid_upper or "CE" in lesson_upper or "CALL" in lesson_upper or "BULL" in rid_upper or inferred_bull_legacy)
-                if ep_is_put_loss and st_is_bull:
+                is_loss = float(ep["win_rate_pct"]) < 50.0
+                if not is_canon and ep_dir == "PUT" and is_loss and st_is_bull:
                     match_pct = round(max(10.0, match_pct - 35.0), 1)
                     ep_directive = f"[Direction-Isolated] Prior loss was PUT chase only; does NOT block confirmed BULLISH reversal. ({ep_directive})"
-                elif ep_is_call_loss and st_is_bear:
+                elif not is_canon and ep_dir == "CALL" and is_loss and st_is_bear:
                     match_pct = round(max(10.0, match_pct - 35.0), 1)
                     ep_directive = f"[Direction-Isolated] Prior loss was CALL chase only; does NOT block confirmed BEARISH rejection. ({ep_directive})"
+
+                # Statistical calibration: blend N=1 single live outcomes using Beta prior + side cluster context
+                raw_wr = float(ep["win_rate_pct"])
+                if is_canon:
+                    eff_samples = int(ep.get("sample_count") or 20)
+                    wr_display = f"{raw_wr:.1f}% (canonical baseline)"
+                else:
+                    eff_samples = cluster_stats.get(ep_dir, {}).get("n", 1) if ep_dir in cluster_stats else 1
+                    single_bayes = self._bayesian_win_rate(1.0 if raw_wr >= 50.0 else 0.0, 1)
+                    if ep_dir in cluster_stats and cluster_stats[ep_dir]["n"] > 1:
+                        cl = cluster_stats[ep_dir]
+                        wr_display = f"{cl['bayesian_wr']:.1f}% bayes ({cl['wins']}W/{cl['n']-cl['wins']}L {ep_dir}s, N={cl['n']})"
+                    else:
+                        wr_display = f"{single_bayes:.1f}% shrunk (1-trade {int(raw_wr)}% raw, N=1 anecdote)"
+
+                if match_pct >= 78.0 and (is_canon or eff_samples >= 3):
+                    relevance_tier = "HIGH"
+                elif match_pct >= 68.0 and (is_canon or eff_samples >= 2):
+                    relevance_tier = "MODERATE"
+                else:
+                    relevance_tier = "WEAK_ADVISORY"
+
+                advisory_only = (relevance_tier == "WEAK_ADVISORY") or (not is_canon and eff_samples < 3)
+                if advisory_only and "[Direction-Isolated]" not in ep_directive:
+                    src_tag = "legacy exit snapshot" if (not is_canon and not is_entry_vec) else f"N={eff_samples} anecdote"
+                    ep_directive = f"[Advisory Only — {match_pct:.1f}% sim, {src_tag}; do NOT override live quant_intel/orderflow] {ep_directive}"
 
                 scored_episodes.append({
                     "regime_id": regime_id,
                     "name": ep["name"],
                     "similarity_pct": match_pct,
+                    "raw_cosine_sim": round(cosine_sim, 3),
+                    "relevance_tier": relevance_tier,
+                    "advisory_only": advisory_only,
+                    "sample_count": eff_samples,
+                    "trade_dir": ep_dir or "REGIME",
                     "market_phase": ep["market_phase"],
-                    "empirical_win_rate": f"{ep['win_rate_pct']:.1f}%",
+                    "empirical_win_rate": wr_display,
                     "historical_outcome": ep["outcome_result"],
                     "lesson_learned": ep["lesson_learned"],
                     "quant_directive": ep_directive,
@@ -394,6 +598,10 @@ class QuantEpisodicMemoryRAG:
             return {
                 "matched_archetype": best_match.get("name", "NEUTRAL_MARKET_EQUILIBRIUM"),
                 "similarity_score": best_match.get("similarity_pct", 50.0),
+                "relevance_tier": best_match.get("relevance_tier", "WEAK_ADVISORY"),
+                "advisory_only": bool(best_match.get("advisory_only", True)),
+                "sample_count": int(best_match.get("sample_count", 0)),
+                "direction_cluster_stats": cluster_stats,
                 "regimes": top_matches,
                 "key_risk_warning": best_match.get("lesson_learned", "Maintain extreme discipline."),
                 "quant_directive": best_match.get("quant_directive", "OBSERVE until high-conviction trigger occurs.")
@@ -404,45 +612,75 @@ class QuantEpisodicMemoryRAG:
             return {
                 "matched_archetype": "SYSTEM_WARMUP",
                 "similarity_score": 50.0,
+                "relevance_tier": "WEAK_ADVISORY",
+                "advisory_only": True,
+                "sample_count": 0,
                 "regimes": [],
                 "key_risk_warning": "Episodic RAG running in defensive mode.",
                 "quant_directive": "OBSERVE"
             }
 
-    def record_episode_outcome(self, state_dict: Dict[str, Any], action: str, pnl: float, lesson: str, symbol: str = ""):
+    def record_episode_outcome(
+        self,
+        state_dict: Dict[str, Any],
+        action: str,
+        pnl: float,
+        lesson: str,
+        symbol: str = "",
+        entry_vector: Optional[List[float]] = None,
+        setup_tag: str = "",
+        hold_seconds: float = 0.0,
+    ):
         """
-        Dynamically records a finished trade episode into SQLite vector memory,
-        tagging explicit CALL vs PUT direction so opposite reversals stay isolated.
+        Records a completed trade episode into SQLite vector memory.
+        Prefers the true ENTRY-time microstructure vector when available (avoiding hindsight/exit contamination)
+        and tags explicit CALL vs PUT direction so opposite reversals stay isolated.
         """
         try:
-            vector = self.extract_microstructure_vector(state_dict)
+            is_entry_vec = 0
+            if isinstance(entry_vector, (list, tuple)) and len(entry_vector) == 12:
+                vector = np.array(entry_vector, dtype=float)
+                is_entry_vec = 1
+            else:
+                vector = self.extract_microstructure_vector(state_dict)
+                is_entry_vec = 1 if setup_tag else 0
+
             now_iso = datetime.datetime.now(self.tz).isoformat()
             win_pct = 100.0 if pnl > 0 else 0.0
             sym_u = str(symbol or "").upper()
             act_u = str(action or "").upper()
             trade_dir = "CALL" if ("CE" in sym_u or "CALL" in act_u) else ("PUT" if ("PE" in sym_u or "PUT" in act_u) else act_u)
-            directive = f"On {trade_dir} setup, prior outcome was ₹{pnl:+.1f}. {lesson}"
+            sym_tag = f" {sym_u}" if sym_u else ""
+            setup_str = f" [{setup_tag}]" if setup_tag else ""
+            hold_str = f" ({int(hold_seconds // 60)}m held)" if hold_seconds > 0 else ""
+            directive = f"Prior {trade_dir}{sym_tag}{setup_str} outcome: ₹{pnl:+.1f}{hold_str}. {lesson}"
 
             conn = sqlite3.connect(DB_PATH, timeout=5.0)
             conn.execute('PRAGMA busy_timeout=5000')
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT INTO historical_episodes 
-                (timestamp, regime_id, name, market_phase, feature_vector, outcome_result, win_rate_pct, lesson_learned, quant_directive)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (timestamp, regime_id, name, market_phase, feature_vector, outcome_result,
+                 win_rate_pct, lesson_learned, quant_directive, trade_dir, setup_tag, symbol, sample_count, is_entry_vector)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 now_iso,
-                f"LIVE_TRADE_{trade_dir}_{act_u}_{now_iso}",
+                f"LIVE_TRADE_{trade_dir}_{now_iso}",
                 f"Live Execution Episode ({trade_dir})",
-                "INTRADAY_COMPLETED",
+                setup_tag or "INTRADAY_COMPLETED",
                 json.dumps(vector.tolist()),
-                f"Realized P&L: ₹{pnl:+.2f}",
+                f"Realized P&L: ₹{pnl:+.2f}{hold_str}",
                 win_pct,
                 f"[{trade_dir}] {lesson}",
-                directive
+                directive,
+                trade_dir,
+                setup_tag,
+                sym_u,
+                1,
+                is_entry_vec,
             ))
             conn.commit()
             conn.close()
-            logger.info(f"Recorded live trade episode into Quant RAG vector memory (PnL: ₹{pnl:+.2f}).")
+            logger.info(f"Recorded live {trade_dir} episode into Quant RAG vector memory (PnL: ₹{pnl:+.2f}, entry_vec={bool(is_entry_vec)}).")
         except Exception as e:
             logger.error(f"Failed to record live trade episode: {e}")

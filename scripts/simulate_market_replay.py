@@ -62,14 +62,15 @@ def run_verification():
 
     # 4. Multi-Day Auction Continuity Anchors
     mem = MultiDayMemoryEngine()
-    anchors = mem._calculate_default_anchors([])
+    anchors = mem._calculate_real_anchors([], {"NIFTY_CALL_WALL": 25900, "NIFTY_PUT_WALL": 25700})
     print(f"\n✓ 4. Multi-Day Auction Continuity Anchors:", flush=True)
-    print(f"     NIFTY 3D High (Resistance): ₹{anchors['nifty_3d_high']}", flush=True)
-    print(f"     NIFTY 3D Low (Support): ₹{anchors['nifty_3d_low']}", flush=True)
-    print(f"     Weekly Developing VWAP: ₹{anchors['nifty_weekly_vwap']}", flush=True)
-    print(f"     FII 3D Cumulative Flow: ₹{anchors['fii_3d_net_crores']} Cr", flush=True)
-    print(f"     FII Index Futures Long: {anchors['fii_index_futures_long_pct']}%", flush=True)
-    print(f"     Weekly Expiry Walls: Call @ {anchors['weekly_expiry_oi_walls']['NIFTY_CALL_WALL']} | Put @ {anchors['weekly_expiry_oi_walls']['NIFTY_PUT_WALL']}", flush=True)
+    print(f"     NIFTY 3D High (Resistance): ₹{anchors.get('nifty_3d_high')}", flush=True)
+    print(f"     NIFTY 3D Low (Support): ₹{anchors.get('nifty_3d_low')}", flush=True)
+    print(f"     Weekly Developing VWAP: ₹{anchors.get('nifty_weekly_vwap')}", flush=True)
+    print(f"     FII 3D Cumulative Flow: ₹{anchors.get('fii_3d_net_crores')} Cr", flush=True)
+    print(f"     FII Index Futures Long: {anchors.get('fii_index_futures_long_pct')}%", flush=True)
+    walls = anchors.get("weekly_expiry_oi_walls") or {}
+    print(f"     Weekly Expiry Walls: Call @ {walls.get('NIFTY_CALL_WALL')} | Put @ {walls.get('NIFTY_PUT_WALL')}", flush=True)
 
     # 5. Risk Manager Patience Protocol Shield
     rm = RiskManager(mode="PAPER")

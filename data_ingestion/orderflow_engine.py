@@ -70,23 +70,19 @@ class OrderflowEngine:
                 vwap = self.vwap_state["BANKNIFTY"]["cumulative_pv"] / self.vwap_state["BANKNIFTY"]["cumulative_vol"]
                 await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(vwap, 2)})
 
-        # 2. Cumulative Volume Delta (CVD) - preserve prior Redis value cleanly across reconnects
+        # 2. Cumulative Volume Delta (CVD) - preserve & stay synchronized with Redis across poller/WS switches
         if prev_tick_str and tick_volume > 0:
             direction = 1 if ltp > prev_ltp else (-1 if ltp < prev_ltp else 0)
             if direction != 0:
                 if symbol == "FUT:NIFTY:CURR":
-                    if self.cumulative_volume_delta["NIFTY50"] == 0:
-                        existing = await redis_db.get_json("METRIC:CVD:NIFTY50")
-                        if existing and isinstance(existing.get("cvd"), (int, float)):
-                            self.cumulative_volume_delta["NIFTY50"] = int(existing["cvd"])
-                    self.cumulative_volume_delta["NIFTY50"] += direction * tick_volume
+                    existing = await redis_db.get_json("METRIC:CVD:NIFTY50")
+                    base_cvd = int(existing["cvd"]) if (existing and isinstance(existing.get("cvd"), (int, float))) else self.cumulative_volume_delta["NIFTY50"]
+                    self.cumulative_volume_delta["NIFTY50"] = base_cvd + (direction * tick_volume)
                     await redis_db.set_json("METRIC:CVD:NIFTY50", {"cvd": int(self.cumulative_volume_delta["NIFTY50"])})
                 elif symbol == "FUT:BANKNIFTY:CURR":
-                    if self.cumulative_volume_delta["BANKNIFTY"] == 0:
-                        existing = await redis_db.get_json("METRIC:CVD:BANKNIFTY")
-                        if existing and isinstance(existing.get("cvd"), (int, float)):
-                            self.cumulative_volume_delta["BANKNIFTY"] = int(existing["cvd"])
-                    self.cumulative_volume_delta["BANKNIFTY"] += direction * tick_volume
+                    existing = await redis_db.get_json("METRIC:CVD:BANKNIFTY")
+                    base_cvd = int(existing["cvd"]) if (existing and isinstance(existing.get("cvd"), (int, float))) else self.cumulative_volume_delta["BANKNIFTY"]
+                    self.cumulative_volume_delta["BANKNIFTY"] = base_cvd + (direction * tick_volume)
                     await redis_db.set_json("METRIC:CVD:BANKNIFTY", {"cvd": int(self.cumulative_volume_delta["BANKNIFTY"])})
 
         await redis_db.set_json(f"PREV_TICK:{symbol}", tick)
@@ -162,24 +158,28 @@ class OrderflowEngine:
                     )
                     return
 
+            eq_keys: list[str] = []
             cursor = 0
-            adv = 0
-            dec = 0
             while True:
                 cursor, keys = await redis_db.redis.scan(cursor, match="LTP:EQ:*", count=100)
                 for raw_key in keys:
-                    key = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else raw_key
-                    data_str = await redis_db.redis.get(key)
-                    if data_str:
-                        data = json.loads(data_str)
-                        ltp = float(data.get("ltp", 0.0) or 0.0)
-                        prev_close = float(data.get("close", ltp) or ltp)
-                        if ltp > prev_close:
-                            adv += 1
-                        elif ltp < prev_close:
-                            dec += 1
+                    eq_keys.append(raw_key.decode("utf-8") if isinstance(raw_key, bytes) else raw_key)
                 if not cursor:
                     break
+
+            adv = 0
+            dec = 0
+            if eq_keys:
+                docs = await redis_db.mget_json(eq_keys)
+                for data in docs:
+                    if not data:
+                        continue
+                    ltp = float(data.get("ltp", 0.0) or 0.0)
+                    prev_close = float(data.get("close", ltp) or ltp)
+                    if ltp > prev_close:
+                        adv += 1
+                    elif ltp < prev_close:
+                        dec += 1
 
             if adv + dec > 0:
                 ad_ratio = round(adv / max(dec, 1), 2)
@@ -188,9 +188,8 @@ class OrderflowEngine:
             logger.error(f"Error calculating A/D Ratio: {e}")
 
     async def periodic_aggregations(self):
-        """Runs aggregate PCR and A/D Ratio every 5 seconds."""
+        """Updates fallback A/D Ratio every 5 seconds (PCR is maintained exclusively by GreeksEngine)."""
         while self.is_running:
-            await self.calculate_pcr()
             await self.calculate_adv_dec()
             await asyncio.sleep(5)
 

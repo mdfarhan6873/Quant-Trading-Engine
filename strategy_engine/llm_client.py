@@ -48,7 +48,23 @@ class LLMClient:
         is_live = str(getattr(settings, "TRADING_MODE", "PAPER")).upper() == "LIVE"
         self.min_confidence = 90 if is_live else max(70, int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78))
         self._client: Optional[httpx.AsyncClient] = None
+        self._rate_limit_until: Dict[str, float] = {}
         self.provider_status: Dict[str, Dict[str, Any]] = self._init_provider_status()
+
+    def _is_provider_cooling(self, provider: str) -> bool:
+        return time.time() < float(self._rate_limit_until.get(provider, 0.0) or 0.0)
+
+    def _mark_rate_limited(self, provider: str, response: Optional[httpx.Response] = None, default_secs: float = 90.0):
+        wait_sec = default_secs
+        if response is not None:
+            raw_ra = response.headers.get("retry-after") or response.headers.get("Retry-After")
+            if raw_ra:
+                try:
+                    wait_sec = max(15.0, min(300.0, float(raw_ra)))
+                except Exception:
+                    wait_sec = default_secs
+        self._rate_limit_until[provider] = time.time() + wait_sec
+        logger.warning(f"{provider.upper()} rate-limited (429): pausing calls for {int(wait_sec)}s to respect quota.")
 
     def _init_provider_status(self) -> Dict[str, Dict[str, Any]]:
         gemini_hint = None
@@ -193,9 +209,9 @@ class LLMClient:
             user_content = market_state_json
 
         tasks: List[tuple[str, Any]] = []
-        if self.tokenrouter_key:
+        if self.tokenrouter_key and not self._is_provider_cooling("tokenrouter"):
             tasks.append(("tokenrouter", self._call_tokenrouter(system_prompt, user_content)))
-        if self.groq_key:
+        if self.groq_key and not self._is_provider_cooling("groq"):
             tasks.append((
                 "groq",
                 self._call_openai_compatible(
@@ -207,9 +223,9 @@ class LLMClient:
                     user_content,
                 ),
             ))
-        if self.gemini_key:
+        if self.gemini_key and not self._is_provider_cooling("gemini"):
             tasks.append(("gemini", self._call_gemini(system_prompt, user_content)))
-        if self.openrouter_key:
+        if self.openrouter_key and not self._is_provider_cooling("openrouter"):
             tasks.append((
                 "openrouter",
                 self._call_openai_compatible(
@@ -222,7 +238,7 @@ class LLMClient:
                     extra_headers={"HTTP-Referer": "http://localhost:3000", "X-Title": "JINI Quant Terminal"},
                 ),
             ))
-        if self.cerebras_key:
+        if self.cerebras_key and not self._is_provider_cooling("cerebras"):
             tasks.append((
                 "cerebras",
                 self._call_openai_compatible(
@@ -234,7 +250,7 @@ class LLMClient:
                     user_content,
                 ),
             ))
-        if self.anthropic_key:
+        if self.anthropic_key and not self._is_provider_cooling("anthropic"):
             tasks.append(("anthropic", self._call_anthropic(system_prompt, user_content)))
 
         valid_decisions: List[Dict[str, Any]] = []
@@ -619,12 +635,12 @@ class LLMClient:
                 logger.error(f"{provider_name.upper()} Auth Error ({response.status_code}): {err_txt}")
                 return None
             elif response.status_code == 429:
+                self._mark_rate_limited(provider_name, response)
                 self.provider_status[provider_name].update({
                     "status": "RATE_LIMITED",
-                    "last_error": "HTTP 429 rate/token limit reached",
+                    "last_error": "HTTP 429 rate/token limit reached (cooling down)",
                     "latency_ms": latency_ms,
                 })
-                logger.warning(f"{provider_name.upper()} rate limited (429).")
                 return None
             else:
                 err_txt = response.text[:260]
@@ -694,6 +710,8 @@ class LLMClient:
                     if is_auth:
                         return None
                 elif response.status_code in (429, 500, 502, 503, 404):
+                    if response.status_code == 429:
+                        self._mark_rate_limited("gemini", response)
                     self.provider_status["gemini"].update({
                         "status": "RATE_LIMITED" if response.status_code == 429 else "ERROR",
                         "last_error": f"HTTP {response.status_code} on {model}",

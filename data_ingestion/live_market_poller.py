@@ -53,6 +53,11 @@ class LiveMarketPoller:
         self.heavyweight_weights: Dict[str, float] = {}
         self.heavyweight_isins: Dict[str, str] = {}
         self._last_constituents_ts: float = 0.0
+        self._hist_tail_cache: Dict[str, tuple[str, float, Dict[int, Dict[str, Any]]]] = {}
+        self._upstox_backoff_until: float = 0.0
+        self._nse_backoff_until: float = 0.0
+        self._last_nse_indices_ts: float = 0.0
+        self._last_nse_oc_ts: float = 0.0
 
     def _get_nse_session(self):
         from curl_cffi import requests as creq
@@ -88,7 +93,10 @@ class LiveMarketPoller:
                 headers={"Referer": "https://www.nseindia.com/"},
                 timeout=8,
             )
-            if r.status_code == 200:
+            if r.status_code in (403, 429):
+                self._nse_backoff_until = time.time() + 60.0
+                logger.warning(f"NSE allIndices throttled ({r.status_code}); cooling NSE polling for 60s.")
+            elif r.status_code == 200:
                 j = r.json()
                 target_map = {
                     "NIFTY 50": "INDEX:NIFTY50",
@@ -252,7 +260,10 @@ class LiveMarketPoller:
                     headers={"Referer": "https://www.nseindia.com/option-chain"},
                     timeout=8,
                 )
-                if r_oc.status_code == 200:
+                if r_oc.status_code in (403, 429):
+                    self._nse_backoff_until = time.time() + 60.0
+                    logger.warning(f"NSE option-chain-v3 throttled ({r_oc.status_code}); cooling NSE polling for 60s.")
+                elif r_oc.status_code == 200:
                     rows = r_oc.json().get("records", {}).get("data", [])
                     step = 50 if index_name == "NIFTY" else 100
                     atm = int(round((spot_price or 25850) / step)) * step
@@ -583,6 +594,54 @@ class LiveMarketPoller:
                 continue
         return hw_data
 
+    def resample_ohlc_bars(
+        self,
+        candles_1m: List[Dict[str, Any]],
+        interval_mins: int,
+        time_fmt: str = "%H:%M",
+    ) -> List[Dict[str, Any]]:
+        """Resamples chronological 1m OHLCV bars into IST-aligned (09:15-anchored) multi-minute candles."""
+        if not candles_1m or interval_mins <= 1:
+            return list(candles_1m or [])
+        buckets: Dict[int, Dict[str, Any]] = {}
+        for bar in candles_1m:
+            ts = int(bar.get("timestamp") or 0)
+            o = float(bar.get("open") or 0.0)
+            c = float(bar.get("close") or 0.0)
+            if ts <= 0 or o <= 0 or c <= 0:
+                continue
+            h = float(bar.get("high") or max(o, c))
+            l = float(bar.get("low") or min(o, c))
+            v = int(bar.get("volume") or 0)
+
+            dt_ist = datetime.datetime.fromtimestamp(ts, tz=self.tz)
+            day_open_dt = dt_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+            open_epoch = int(day_open_dt.timestamp())
+            mins_off = max(0, (ts - open_epoch) // 60)
+            bucket_idx = mins_off // interval_mins
+            b_ts = open_epoch + (bucket_idx * interval_mins * 60)
+
+            existing = buckets.get(b_ts)
+            if existing is None:
+                b_dt = datetime.datetime.fromtimestamp(b_ts, tz=self.tz)
+                buckets[b_ts] = {
+                    "timestamp": b_ts,
+                    "time": b_dt.strftime(time_fmt),
+                    "open": round(o, 2),
+                    "high": round(h, 2),
+                    "low": round(l, 2),
+                    "close": round(c, 2),
+                    "volume": v,
+                }
+            else:
+                if h > existing["high"]:
+                    existing["high"] = round(h, 2)
+                if l < existing["low"]:
+                    existing["low"] = round(l, 2)
+                existing["close"] = round(c, 2)
+                existing["volume"] += v
+        return [buckets[k] for k in sorted(buckets.keys())]
+
     def _fetch_upstox_candles_sync(
         self,
         norm_key: str,
@@ -590,9 +649,9 @@ class LiveMarketPoller:
         req_days: int,
         time_fmt: str,
     ) -> List[Dict[str, Any]]:
-        """Fetches authoritative exchange OHLC candles (including 1m India VIX) via Upstox Historical & Intraday V3 API."""
+        """Fetches authoritative exchange OHLC candles via Upstox V3 with historical tail caching & 429 guard."""
         token = getattr(settings, "UPSTOX_DATA_TOKEN", "")
-        if not token:
+        if not token or time.time() < self._upstox_backoff_until:
             return []
 
         upstox_key_map = {
@@ -623,41 +682,61 @@ class LiveMarketPoller:
         now_ist = datetime.datetime.now(self.tz)
         end_dt = now_ist.date()
         start_dt = end_dt - datetime.timedelta(days=req_days)
+        today_iso = end_dt.isoformat()
 
         by_ts: Dict[int, Dict[str, Any]] = {}
+        cache_key = f"{norm_key}:{iv_lower}:{req_days}"
+        hist_cached = self._hist_tail_cache.get(cache_key)
+        reuse_hist = (
+            unit in ("minutes", "hours")
+            and req_days <= 5
+            and hist_cached is not None
+            and hist_cached[0] == today_iso
+            and (time.time() - hist_cached[1]) < 3600.0
+        )
+
         try:
             with httpx.Client(timeout=10.0) as client:
-                cur_to = end_dt
-                chunks = 0
-                while cur_to >= start_dt and chunks < 4:
-                    cur_from = max(start_dt, cur_to - datetime.timedelta(days=max_chunk_days))
-                    hist_url = (
-                        f"https://api.upstox.com/v3/historical-candle/{encoded_key}"
-                        f"/{unit}/{iv_num}/{cur_to.isoformat()}/{cur_from.isoformat()}"
-                    )
-                    r = client.get(hist_url, headers=headers)
-                    if r.status_code == 200:
-                        for c in r.json().get("data", {}).get("candles", []):
-                            if len(c) >= 5 and c[4] is not None:
-                                dt_bar = datetime.datetime.fromisoformat(str(c[0]))
-                                ts = int(dt_bar.timestamp())
-                                dt_ist = dt_bar.astimezone(self.tz)
-                                by_ts[ts] = {
-                                    "timestamp": ts,
-                                    "time": dt_ist.strftime(time_fmt),
-                                    "open": round(float(c[1]), 2),
-                                    "high": round(float(c[2]), 2),
-                                    "low": round(float(c[3]), 2),
-                                    "close": round(float(c[4]), 2),
-                                    "volume": int(c[5] or 0) if len(c) > 5 else 0,
-                                }
-                    elif r.status_code == 401:
-                        return []
-                    cur_to = cur_from - datetime.timedelta(days=1)
-                    chunks += 1
+                if reuse_hist:
+                    by_ts.update(hist_cached[2])
+                else:
+                    cur_to = end_dt
+                    chunks = 0
+                    while cur_to >= start_dt and chunks < 4:
+                        cur_from = max(start_dt, cur_to - datetime.timedelta(days=max_chunk_days))
+                        hist_url = (
+                            f"https://api.upstox.com/v3/historical-candle/{encoded_key}"
+                            f"/{unit}/{iv_num}/{cur_to.isoformat()}/{cur_from.isoformat()}"
+                        )
+                        r = client.get(hist_url, headers=headers)
+                        if r.status_code == 200:
+                            for c in r.json().get("data", {}).get("candles", []):
+                                if len(c) >= 5 and c[4] is not None:
+                                    dt_bar = datetime.datetime.fromisoformat(str(c[0]))
+                                    ts = int(dt_bar.timestamp())
+                                    dt_ist = dt_bar.astimezone(self.tz)
+                                    by_ts[ts] = {
+                                        "timestamp": ts,
+                                        "time": dt_ist.strftime(time_fmt),
+                                        "open": round(float(c[1]), 2),
+                                        "high": round(float(c[2]), 2),
+                                        "low": round(float(c[3]), 2),
+                                        "close": round(float(c[4]), 2),
+                                        "volume": int(c[5] or 0) if len(c) > 5 else 0,
+                                    }
+                        elif r.status_code == 429:
+                            self._upstox_backoff_until = time.time() + 60.0
+                            logger.warning("Upstox V3 rate limit (429): cooling candle requests for 60s.")
+                            break
+                        elif r.status_code == 401:
+                            return []
+                        cur_to = cur_from - datetime.timedelta(days=1)
+                        chunks += 1
+                    if by_ts and unit in ("minutes", "hours") and req_days <= 5:
+                        self._hist_tail_cache[cache_key] = (today_iso, time.time(), dict(by_ts))
 
-                # Merge today's live intraday bars cleanly for intraday intervals
-                if unit in ("minutes", "hours"):
+                # Merge today's live intraday bars cleanly (fast single HTTP call)
+                if unit in ("minutes", "hours") and time.time() >= self._upstox_backoff_until:
                     intra_url = f"https://api.upstox.com/v3/historical-candle/intraday/{encoded_key}/{unit}/{iv_num}"
                     ri = client.get(intra_url, headers=headers)
                     if ri.status_code == 200:
@@ -675,9 +754,12 @@ class LiveMarketPoller:
                                     "close": round(float(c[4]), 2),
                                     "volume": int(c[5] or 0) if len(c) > 5 else 0,
                                 }
+                    elif ri.status_code == 429:
+                        self._upstox_backoff_until = time.time() + 60.0
         except Exception as e:
             logger.debug(f"Upstox V3 candles failed for {norm_key} ({iv_lower}/{req_days}d): {e}")
-            return []
+            if not by_ts:
+                return []
 
         if not by_ts:
             return []
@@ -856,22 +938,30 @@ class LiveMarketPoller:
         return candles
 
     async def poll_once(self):
-        """Executes a complete live market snapshot update across indices, futures, options, heavyweights, and candles."""
+        """Executes a rate-limit-aware live market snapshot across indices, futures, options, heavyweights, and candles."""
         self._cycle_count += 1
+        now_ts = time.time()
 
-        # 1. Indices + VIX
-        indices = await asyncio.to_thread(self._fetch_nse_indices_sync)
-        for internal_sym, data in indices.items():
-            if not internal_sym.startswith("INDEX:"):
-                continue
-            redis_key = f"LTP:{internal_sym}"
-            if not await self._is_upstox_ws_fresh(redis_key):
-                await redis_db.set_json(redis_key, data)
+        ws_nifty_fresh, ws_fut_fresh = await asyncio.gather(
+            self._is_upstox_ws_fresh("LTP:INDEX:NIFTY50", max_age_sec=8.0),
+            self._is_upstox_ws_fresh("LTP:FUT:NIFTY:CURR", max_age_sec=10.0),
+        )
+        nse_ready = now_ts >= self._nse_backoff_until
+        indices_interval = 15.0 if ws_nifty_fresh else 5.0
+        oc_interval = 25.0 if (ws_nifty_fresh and ws_fut_fresh) else 5.0
 
-        nifty_spot = indices.get("INDEX:NIFTY50", {}).get("ltp", 0.0)
-        bank_spot = indices.get("INDEX:NIFTYBANK", {}).get("ltp", 0.0)
+        # 1. Indices + VIX + Official 50-stock A/D Ratio (throttled cleanly when Upstox WS is live)
+        indices: Dict[str, Any] = {}
+        if nse_ready and (now_ts - self._last_nse_indices_ts) >= indices_interval:
+            indices = await asyncio.to_thread(self._fetch_nse_indices_sync)
+            self._last_nse_indices_ts = now_ts
+            for internal_sym, data in indices.items():
+                if not internal_sym.startswith("INDEX:"):
+                    continue
+                redis_key = f"LTP:{internal_sym}"
+                if not await self._is_upstox_ws_fresh(redis_key):
+                    await redis_db.set_json(redis_key, data)
 
-        # Store official NIFTY 50 breadth A/D Ratio immediately if provided by NSE
         n50 = indices.get("INDEX:NIFTY50", {})
         if n50.get("advances") is not None and n50.get("declines") is not None:
             adv = int(n50["advances"])
@@ -885,63 +975,74 @@ class LiveMarketPoller:
                         "unchanged": int(n50.get("unchanged", 0)),
                         "ratio": round(adv / max(dec, 1), 2),
                         "source": "nse_official",
-                        "updated_at": time.time(),
+                        "updated_at": now_ts,
                     },
                 )
 
-        # 2. Futures + Option Chain + Vollib Greeks (NIFTY & BANKNIFTY)
-        for idx_name, spot_val in (("NIFTY", nifty_spot), ("BANKNIFTY", bank_spot)):
-            deriv = await asyncio.to_thread(self._fetch_nse_derivatives_sync, idx_name, spot_val)
-            if deriv.get("expiry"):
-                await redis_db.set_json(f"SYSTEM:EXPIRY:{idx_name}", {"expiry_date": deriv["expiry"]})
-            await redis_db.redis.set(f"SYSTEM:LOT:{idx_name}", str(deriv.get("lot_size", 65)))
+        n_cached, bn_cached, vix_cached = await asyncio.gather(
+            redis_db.get_json("LTP:INDEX:NIFTY50"),
+            redis_db.get_json("LTP:INDEX:NIFTYBANK"),
+            redis_db.get_json("LTP:INDEX:INDIAVIX"),
+        )
+        nifty_spot = float((n50 or n_cached or {}).get("ltp") or 0.0)
+        bank_spot = float((indices.get("INDEX:NIFTYBANK") or bn_cached or {}).get("ltp") or 0.0)
+        vix_spot_val = float((indices.get("INDEX:INDIAVIX") or vix_cached or {}).get("ltp") or 0.0)
 
-            metric_key = "NIFTY50" if idx_name == "NIFTY" else "BANKNIFTY"
+        # 2. Futures + Option Chain + Vollib Greeks (throttled when Upstox WS is streaming cleanly)
+        if nse_ready and (now_ts - self._last_nse_oc_ts) >= oc_interval:
+            self._last_nse_oc_ts = now_ts
+            for idx_name, spot_val in (("NIFTY", nifty_spot), ("BANKNIFTY", bank_spot)):
+                deriv = await asyncio.to_thread(self._fetch_nse_derivatives_sync, idx_name, spot_val)
+                if deriv.get("expiry"):
+                    await redis_db.set_json(f"SYSTEM:EXPIRY:{idx_name}", {"expiry_date": deriv["expiry"]})
+                await redis_db.redis.set(f"SYSTEM:LOT:{idx_name}", str(deriv.get("lot_size", 65)))
 
-            fut = deriv.get("futures")
-            if fut:
-                fut_key = f"LTP:{fut['symbol']}"
-                if not await self._is_upstox_ws_fresh(fut_key):
-                    await redis_db.set_json(fut_key, fut)
-                    if fut.get("vwap", 0) > 0:
-                        await redis_db.set_json(f"METRIC:VWAP:{metric_key}", {"vwap": fut["vwap"]})
+                metric_key = "NIFTY50" if idx_name == "NIFTY" else "BANKNIFTY"
 
-                    # Compute deterministic delta volume & signed volume delta when ticking (never overwrite existing CVD on unit/source switch)
-                    prev_f = self._prev_fut_state.get(metric_key)
-                    if prev_f:
-                        dv = fut["volume"] - prev_f.get("volume", fut["volume"])
-                        if 0 < dv <= 500000:
-                            existing_cvd = await redis_db.get_json(f"METRIC:CVD:{metric_key}")
-                            cur_cvd = int(existing_cvd.get("cvd", self._cvd_state[metric_key])) if existing_cvd else self._cvd_state[metric_key]
-                            direction = 1 if fut["ltp"] > prev_f["ltp"] else (-1 if fut["ltp"] < prev_f["ltp"] else 0)
-                            self._cvd_state[metric_key] = cur_cvd + (direction * dv)
-                            await redis_db.set_json(f"METRIC:CVD:{metric_key}", {"cvd": self._cvd_state[metric_key]})
-                    self._prev_fut_state[metric_key] = {"ltp": fut["ltp"], "volume": fut["volume"]}
+                fut = deriv.get("futures")
+                if fut:
+                    if fut.get("expiry_date"):
+                        await redis_db.set_json(f"SYSTEM:FUT_EXPIRY:{idx_name}", {"expiry_date": fut["expiry_date"]})
+                    fut_key = f"LTP:{fut['symbol']}"
+                    if not await self._is_upstox_ws_fresh(fut_key):
+                        await redis_db.set_json(fut_key, fut)
+                        if fut.get("vwap", 0) > 0:
+                            await redis_db.set_json(f"METRIC:VWAP:{metric_key}", {"vwap": fut["vwap"]})
 
-            opts = deriv.get("options", [])
-            if opts:
-                for opt in opts:
-                    opt_key = f"LTP:{opt['symbol']}"
-                    if not await self._is_upstox_ws_fresh(opt_key):
-                        await redis_db.set_json(opt_key, opt, expire=300)
-                        await redis_db.set_json(
-                            f"GREEKS:{opt['symbol']}",
-                            {
-                                "iv": opt["iv"],
-                                "delta": opt["delta"],
-                                "gamma": opt["gamma"],
-                                "theta": opt["theta"],
-                                "vega": opt["vega"],
-                                "rho": opt["rho"],
-                                "source": "nse_vollib",
-                            },
-                            expire=300,
-                        )
+                        prev_f = self._prev_fut_state.get(metric_key)
+                        if prev_f:
+                            dv = fut["volume"] - prev_f.get("volume", fut["volume"])
+                            if 0 < dv <= 500000:
+                                existing_cvd = await redis_db.get_json(f"METRIC:CVD:{metric_key}")
+                                cur_cvd = int(existing_cvd.get("cvd", self._cvd_state[metric_key])) if existing_cvd else self._cvd_state[metric_key]
+                                direction = 1 if fut["ltp"] > prev_f["ltp"] else (-1 if fut["ltp"] < prev_f["ltp"] else 0)
+                                self._cvd_state[metric_key] = cur_cvd + (direction * dv)
+                                await redis_db.set_json(f"METRIC:CVD:{metric_key}", {"cvd": self._cvd_state[metric_key]})
+                        self._prev_fut_state[metric_key] = {"ltp": fut["ltp"], "volume": fut["volume"]}
 
-                # Recompute PCR, GEX, Max Pain cleanly after full option batch
-                await self.greeks.calculate_pcr(f"INDEX:{metric_key}")
-                await self.greeks.calculate_max_pain(f"INDEX:{metric_key}")
-                await self.greeks.calculate_gex(f"INDEX:{metric_key}")
+                opts = deriv.get("options", [])
+                if opts:
+                    for opt in opts:
+                        opt_key = f"LTP:{opt['symbol']}"
+                        if not await self._is_upstox_ws_fresh(opt_key):
+                            await redis_db.set_json(opt_key, opt, expire=300)
+                            await redis_db.set_json(
+                                f"GREEKS:{opt['symbol']}",
+                                {
+                                    "iv": opt["iv"],
+                                    "delta": opt["delta"],
+                                    "gamma": opt["gamma"],
+                                    "theta": opt["theta"],
+                                    "vega": opt["vega"],
+                                    "rho": opt["rho"],
+                                    "source": "nse_vollib",
+                                },
+                                expire=300,
+                            )
+
+                    await self.greeks.calculate_pcr(f"INDEX:{metric_key}")
+                    await self.greeks.calculate_max_pain(f"INDEX:{metric_key}")
+                    await self.greeks.calculate_gex(f"INDEX:{metric_key}")
 
         # 3. Dynamic Heavyweights Discovery (refresh constituents & weights every 6 hours from NSE)
         seeded_quotes = False
@@ -991,8 +1092,8 @@ class LiveMarketPoller:
                         await redis_db.set_json(eq_key, hw_tick)
                         await redis_db.set_json(f"METRIC:IMBALANCE:EQ:{sym}", {"ratio": hw_tick["imbalance"]})
 
-        # 4. Real 1-Minute Intraday Candles (refresh every 30s)
-        if (time.time() - self._last_candles_ts) >= 30.0:
+        # 4. Real 1-Minute Intraday Candles (single fast /intraday call every 15s using cached hist tail)
+        if (time.time() - self._last_candles_ts) >= 15.0:
             n_candles, bn_candles = await asyncio.gather(
                 asyncio.to_thread(self._fetch_real_candles_sync, "NIFTY50", 1),
                 asyncio.to_thread(self._fetch_real_candles_sync, "BANKNIFTY", 1),
@@ -1006,16 +1107,16 @@ class LiveMarketPoller:
         await redis_db.set_json(
             "SYSTEM:FEED_STATUS",
             {
-                "primary_feed": "NSE_OFFICIAL + GROWW + YAHOO",
+                "primary_feed": "UPSTOX_WS + NSE_OFFICIAL + GROWW" if ws_nifty_fresh else "NSE_OFFICIAL + GROWW + YAHOO",
                 "last_poll_ts": time.time(),
                 "nifty_ltp": nifty_spot,
-                "vix_ltp": indices.get("INDEX:INDIAVIX", {}).get("ltp", 0.0),
+                "vix_ltp": vix_spot_val,
                 "cycle": self._cycle_count,
             },
         )
         logger.info(
             f"Live Feed Synced [#{self._cycle_count}] -> NIFTY: {nifty_spot} | BANK: {bank_spot} | "
-            f"VIX: {indices.get('INDEX:INDIAVIX', {}).get('ltp', 0.0)}"
+            f"VIX: {vix_spot_val}"
         )
 
     async def run(self):

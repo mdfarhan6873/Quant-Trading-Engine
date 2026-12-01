@@ -108,35 +108,43 @@ class GreeksEngine:
         if res:
             await redis_db.set_json(f"GREEKS:{symbol}", res)
 
+    async def _scan_opt_keys(self, pattern: str) -> list[str]:
+        keys_out: list[str] = []
+        cursor = 0
+        while True:
+            cursor, keys = await redis_db.redis.scan(cursor, match=pattern, count=200)
+            for rk in keys:
+                keys_out.append(rk.decode("utf-8") if isinstance(rk, bytes) else rk)
+            if not cursor:
+                break
+        return keys_out
+
     async def calculate_max_pain(self, spot_symbol: str):
         """Calculates Max Pain strike for the given index based on live OI near current spot."""
         try:
-            spot_str = await redis_db.redis.get(f"LTP:{spot_symbol}")
-            spot_price = float(json.loads(spot_str).get("ltp", 0.0) or 0.0) if spot_str else 0.0
+            spot_doc = await redis_db.get_json(f"LTP:{spot_symbol}") or {}
+            spot_price = float(spot_doc.get("ltp", 0.0) or 0.0)
 
-            cursor = 0
-            options = []
             prefix = "NIFTY" if "NIFTY50" in spot_symbol else "BANKNIFTY"
+            opt_keys = await self._scan_opt_keys(f"LTP:OPT:{prefix}:*")
+            if not opt_keys:
+                return
+            docs = await redis_db.mget_json(opt_keys)
 
-            while True:
-                cursor, keys = await redis_db.redis.scan(cursor, match=f"LTP:OPT:{prefix}:*", count=200)
-                for raw_key in keys:
-                    key = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else raw_key
-                    data_str = await redis_db.redis.get(key)
-                    if data_str:
-                        data = json.loads(data_str)
-                        symbol = data.get("symbol", "")
-                        oi = float(data.get("oi", 0) or 0)
-                        parts = symbol.split(":")
-                        if len(parts) >= 3 and oi > 0:
-                            strike_type = parts[2]
-                            strike = float(strike_type[:-2])
-                            if spot_price > 0 and not (spot_price * 0.94 <= strike <= spot_price * 1.06):
-                                continue
-                            flag = "c" if strike_type.endswith("CE") else "p"
-                            options.append({"strike": strike, "type": flag, "oi": oi})
-                if not cursor:
-                    break
+            options = []
+            for data in docs:
+                if not data:
+                    continue
+                symbol = data.get("symbol", "")
+                oi = float(data.get("oi", 0) or 0)
+                parts = symbol.split(":")
+                if len(parts) >= 3 and oi > 0:
+                    strike_type = parts[2]
+                    strike = float(strike_type[:-2])
+                    if spot_price > 0 and not (spot_price * 0.94 <= strike <= spot_price * 1.06):
+                        continue
+                    flag = "c" if strike_type.endswith("CE") else "p"
+                    options.append({"strike": strike, "type": flag, "oi": oi})
 
             if not options:
                 return
@@ -166,80 +174,73 @@ class GreeksEngine:
         GEX = Sum(Call_Gamma * Call_OI * Spot^2 * 0.01) - Sum(Put_Gamma * Put_OI * Spot^2 * 0.01)
         """
         try:
-            spot_str = await redis_db.redis.get(f"LTP:{spot_symbol}")
-            if not spot_str:
-                return
-            spot_price = float(json.loads(spot_str).get("ltp", 0.0) or 0.0)
+            spot_doc = await redis_db.get_json(f"LTP:{spot_symbol}") or {}
+            spot_price = float(spot_doc.get("ltp", 0.0) or 0.0)
             if spot_price <= 0:
                 return
 
-            cursor = 0
             prefix = "NIFTY" if "NIFTY50" in spot_symbol else "BANKNIFTY"
+            greek_keys = await self._scan_opt_keys(f"GREEKS:OPT:{prefix}:*")
+            if not greek_keys:
+                return
+            symbols = [k.replace("GREEKS:", "") for k in greek_keys]
+            ltp_keys = [f"LTP:{s}" for s in symbols]
+            greek_docs, ltp_docs = await asyncio.gather(
+                redis_db.mget_json(greek_keys),
+                redis_db.mget_json(ltp_keys),
+            )
+
             total_gex = 0.0
-
-            while True:
-                cursor, keys = await redis_db.redis.scan(cursor, match=f"GREEKS:OPT:{prefix}:*", count=200)
-                for raw_key in keys:
-                    key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else raw_key
-                    greeks_str = await redis_db.redis.get(key_str)
-                    symbol = key_str.replace("GREEKS:", "")
-                    ltp_str = await redis_db.redis.get(f"LTP:{symbol}")
-
-                    if greeks_str and ltp_str:
-                        greeks = json.loads(greeks_str)
-                        ltp_data = json.loads(ltp_str)
-                        parts = symbol.split(":")
-                        if len(parts) >= 3:
-                            strike = float(parts[2][:-2])
-                            if not (spot_price * 0.94 <= strike <= spot_price * 1.06):
-                                continue
-                        gamma = float(greeks.get("gamma", 0.0) or 0.0)
-                        oi = float(ltp_data.get("oi", 0) or 0)
-                        if oi > 0 and gamma > 0:
-                            exposure = gamma * oi * (spot_price ** 2) * 0.01
-                            if symbol.endswith("CE"):
-                                total_gex += exposure
-                            else:
-                                total_gex -= exposure
-                if not cursor:
-                    break
+            for symbol, greeks, ltp_data in zip(symbols, greek_docs, ltp_docs):
+                if not greeks or not ltp_data:
+                    continue
+                parts = symbol.split(":")
+                if len(parts) >= 3:
+                    strike = float(parts[2][:-2])
+                    if not (spot_price * 0.94 <= strike <= spot_price * 1.06):
+                        continue
+                gamma = float(greeks.get("gamma", 0.0) or 0.0)
+                oi = float(ltp_data.get("oi", 0) or 0)
+                if oi > 0 and gamma > 0:
+                    exposure = gamma * oi * (spot_price ** 2) * 0.01
+                    if symbol.endswith("CE"):
+                        total_gex += exposure
+                    else:
+                        total_gex -= exposure
 
             await redis_db.set_json(f"METRIC:GEX:{prefix}", {"total_gex": round(total_gex, 2)})
         except Exception as e:
             logger.error(f"Error calculating GEX: {e}")
 
     async def calculate_pcr(self, spot_symbol: str):
-        """Calculates Put-Call Ratio (PCR) based on live Open Interest."""
+        """Calculates authoritative Put-Call Ratio (PCR) using +/-6% strikes around spot."""
         try:
-            spot_str = await redis_db.redis.get(f"LTP:{spot_symbol}")
-            spot_price = float(json.loads(spot_str).get("ltp", 0.0) or 0.0) if spot_str else 0.0
+            spot_doc = await redis_db.get_json(f"LTP:{spot_symbol}") or {}
+            spot_price = float(spot_doc.get("ltp", 0.0) or 0.0)
 
-            cursor = 0
-            total_put_oi = 0.0
-            total_call_oi = 0.0
             prefix = "NIFTY" if "NIFTY50" in spot_symbol else "BANKNIFTY"
             metric_key = "NIFTY50" if prefix == "NIFTY" else "BANKNIFTY"
+            opt_keys = await self._scan_opt_keys(f"LTP:OPT:{prefix}:*")
+            if not opt_keys:
+                return
+            docs = await redis_db.mget_json(opt_keys)
 
-            while True:
-                cursor, keys = await redis_db.redis.scan(cursor, match=f"LTP:OPT:{prefix}:*", count=200)
-                for raw_key in keys:
-                    key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else raw_key
-                    data_str = await redis_db.redis.get(key_str)
-                    if data_str:
-                        data = json.loads(data_str)
-                        symbol = data.get("symbol", "")
-                        oi = float(data.get("oi", 0) or 0)
-                        parts = symbol.split(":")
-                        if len(parts) >= 3 and spot_price > 0:
-                            strike = float(parts[2][:-2])
-                            if not (spot_price * 0.94 <= strike <= spot_price * 1.06):
-                                continue
-                        if symbol.endswith("CE"):
-                            total_call_oi += oi
-                        elif symbol.endswith("PE"):
-                            total_put_oi += oi
-                if not cursor:
-                    break
+            total_put_oi = 0.0
+            total_call_oi = 0.0
+            for data in docs:
+                if not data:
+                    continue
+                symbol = data.get("symbol", "")
+                oi = float(data.get("oi", 0) or 0)
+                parts = symbol.split(":")
+                if len(parts) >= 3 and spot_price > 0:
+                    strike = float(parts[2][:-2])
+                    if not (spot_price * 0.94 <= strike <= spot_price * 1.06):
+                        continue
+                if symbol.endswith("CE"):
+                    total_call_oi += oi
+                elif symbol.endswith("PE"):
+                    total_put_oi += oi
 
             if total_call_oi > 0:
                 pcr = round(total_put_oi / total_call_oi, 4)

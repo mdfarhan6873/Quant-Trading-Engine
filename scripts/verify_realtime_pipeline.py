@@ -20,7 +20,11 @@ from execution_engine.groww_router import GrowwRouter
 from execution_engine.paper_trader import PaperTrader
 from strategy_engine.llm_client import LLMClient
 from strategy_engine.risk_manager import RiskManager
-from strategy_engine.state_builder import StateBuilder, compute_short_term_technicals
+from strategy_engine.state_builder import (
+    StateBuilder,
+    compute_institutional_quant_intel,
+    compute_short_term_technicals,
+)
 
 
 def run_offline_unit_checks():
@@ -293,7 +297,47 @@ def run_offline_unit_checks():
         payload_parsed = json.loads(sb_local.build_tripartite_llm_payload(weighted_state))
         top_names = list(payload_parsed["part_b_current_market_state"]["heavyweights_top8"].keys())
         assert top_names[0] == "AXISBANK", f"Weighted heavyweight sorting failed: {top_names}"
-        print("  Situational session engine, short-term 5m/15m reversal detector, weighted heavyweights & 32-factor scorecard verified cleanly")
+        assert scorecard["summary_metrics"]["conflicting_count"] == 0, f"Unexpected stale conflict in scorecard: {scorecard['summary_metrics']}"
+
+        # Institutional Quant Intel & Fast Candle Resampling verification
+        qi_state = {
+            "indices": {"NIFTY50": {"ltp": 25910.0, "day_change_pct": -0.2, "short_term": {"short_term_regime": "RANGE_CHOP", "momentum_5m_pts": 2.0}}, "BANKNIFTY": {"day_change_pct": 0.4}},
+            "options_data": {
+                "NIFTY_GEX": 120e9,
+                "NIFTY_MAXPAIN": 25900.0,
+                "chain": {
+                    "NIFTY": {
+                        "25900CE": {"ltp": 55.0, "delta_oi": 450000},
+                        "25900PE": {"ltp": 45.0, "delta_oi": 420000},
+                    }
+                },
+            },
+            "expiry_context": {"dte_nifty": 0.15},
+            "heavyweights": {"HDFCBANK": {"day_change_pct": 1.0, "weight": 8.0}, "SMALL": {"day_change_pct": -1.0, "weight": 2.0}},
+            "orderflow": {"delta_nifty_cvd_1m": 100},
+        }
+        qi = compute_institutional_quant_intel(qi_state)
+        assert qi["gamma_regime"] == "LONG_GAMMA_PIN" and qi["pin_risk"] == "HIGH", f"Bad QuantIntel gamma/pin: {qi}"
+        assert qi["atm_straddle_px"] == 100.0 and qi["implied_move_pts"] == 85.0 and qi["oi_flow_bias"] == "STRADDLE_WRITING_PIN"
+        assert qi["hw_weighted_chg_pct"] == 0.6, f"Weighted HW return mismatch: {qi}"
+        assert "quant_intel" in payload_parsed["part_b_current_market_state"]
+
+        lmp = LiveMarketPoller()
+        bars_1m = [
+            {"timestamp": base_ts + i * 60, "open": 25900.0 + i, "high": 25905.0 + i, "low": 25898.0 + i, "close": 25901.0 + i, "volume": 1000}
+            for i in range(15)
+        ]
+        bars_5m = lmp.resample_ohlc_bars(bars_1m, 5)
+        assert len(bars_5m) == 3 and bars_5m[0]["open"] == 25900.0 and bars_5m[0]["close"] == 25905.0 and bars_5m[0]["volume"] == 5000
+
+        # Redis batch mget_json & LLM 429 rate-limit cooldown verification
+        await redis_db.set_json("TEST:MGET:1", {"val": 1})
+        await redis_db.set_json("TEST:MGET:2", {"val": 2})
+        batch_vals = await redis_db.mget_json(["TEST:MGET:1", "TEST:MGET:2", "TEST:MGET:MISSING"])
+        assert batch_vals == [{"val": 1}, {"val": 2}, None], f"Bad mget_json output: {batch_vals}"
+        lc._mark_rate_limited("gemini", default_secs=60.0)
+        assert lc._is_provider_cooling("gemini") is True and lc._is_provider_cooling("groq") is False
+        print("  Situational session engine, QuantIntel, 5m resampling, mget_json & LLM rate-limit cooldown verified cleanly")
 
         # OrderflowEngine CVD reconnect/source-mismatch regression check
         oe = OrderflowEngine()
@@ -411,7 +455,7 @@ def run_offline_unit_checks():
             put_eps = [r for r in rag_res.get("regimes", []) if "LIVE_TRADE_PUT" in r.get("regime_id", "")]
             assert put_eps, f"Expected LIVE_TRADE_PUT episode in regimes: {rag_res}"
             put_ep = put_eps[0]
-            assert put_ep.get("empirical_win_rate") == "0.0%", f"Expected 0.0% win rate preserved: {put_ep}"
+            assert "0% raw" in put_ep.get("empirical_win_rate", "") and put_ep.get("advisory_only") is True, f"Expected shrunk N=1 advisory stats: {put_ep}"
             assert "[Direction-Isolated]" in put_ep.get("quant_directive", ""), f"Expected Direction-Isolated tag: {put_ep}"
             assert put_ep.get("similarity_pct", 100.0) < 80.0, f"Expected dampened similarity <80%, got {put_ep}"
             assert rag.search_similar_regimes(bull_rev_state).get("matched_archetype") != "Live Execution Episode (PUT)"

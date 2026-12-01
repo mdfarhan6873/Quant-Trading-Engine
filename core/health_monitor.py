@@ -19,7 +19,9 @@ class HealthMonitor:
         
     async def monitor_heartbeat(self):
         """Listens for ticks. Updates the heartbeat timestamp."""
-        pubsub = redis_db.client.pubsub()
+        pubsub = redis_db.get_subscriber()
+        if not pubsub:
+            return
         await pubsub.subscribe("TICK_STREAM")
         
         async for message in pubsub.listen():

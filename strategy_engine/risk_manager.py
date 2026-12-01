@@ -60,6 +60,7 @@ class RiskManager:
         self.max_entry_spread_pts = 8.0
         self._live_eod_squared_off_date: Optional[str] = None
         self._cooldown_was_active: bool = False
+        self._entry_rag_contexts: Dict[str, Dict[str, Any]] = {}
 
     async def initialize(self) -> bool:
         """Arms the risk manager, hydrates open Paper positions & today's SQLite counts, and authenticates routers."""
@@ -463,6 +464,20 @@ class RiskManager:
 
         order_id = None
         trade_pnl = 0.0
+        closed_entry_ctx: Optional[Dict[str, Any]] = None
+        if action == "SELL":
+            pos_src = self.paper_trader.open_positions.get(symbol) if self.mode == "PAPER" else None
+            cached_ctx = self._entry_rag_contexts.pop(symbol, None)
+            if isinstance(pos_src, dict) and pos_src.get("entry_rag"):
+                closed_entry_ctx = pos_src.get("entry_rag")
+            elif isinstance(cached_ctx, dict):
+                closed_entry_ctx = cached_ctx
+            if closed_entry_ctx is None and isinstance(pos_src, dict):
+                closed_entry_ctx = {
+                    "entry_time": pos_src.get("entry_time"),
+                    "setup_tag": "SCALP" if pos_src.get("is_scalp") else "",
+                }
+
         if self.mode == "PAPER":
             order_id, trade_pnl = await self.paper_trader.place_order(symbol, qty, action, "MKT")
             # Remove closed zero-qty keys cleanly so stale monitor loops cannot revive them
@@ -480,11 +495,16 @@ class RiskManager:
             if action == "BUY":
                 self.daily_trades_count += 1
                 logger.info(f"Trade Execution Count: {self.daily_trades_count}/{self.max_daily_trades} for today.")
+                entry_rag_ctx = await self._capture_entry_rag_context(raw_action, decision, symbol)
+                if entry_rag_ctx:
+                    self._entry_rag_contexts[symbol] = entry_rag_ctx
             elif action == "SELL":
                 self.last_trade_closed_time = time.time()
                 self.daily_pnl = round(self.daily_pnl + trade_pnl, 2)
                 logger.info(f"Position Closed (PnL: ₹{trade_pnl:+.2f}). 20-minute observation lockout activated.")
-                await self._record_closed_episode(raw_action, trade_pnl, reason, symbol=symbol)
+                await self._record_closed_episode(
+                    raw_action, trade_pnl, reason, symbol=symbol, entry_ctx=closed_entry_ctx
+                )
 
             updated_fund = 0.0
             if self.mode == "PAPER":
@@ -513,10 +533,14 @@ class RiskManager:
                 if symbol in pos_doc:
                     pos_doc[symbol]["is_expiry_dte"] = exp_flag
                     pos_doc[symbol]["is_scalp"] = is_scalp_entry
+                    if symbol in self._entry_rag_contexts:
+                        pos_doc[symbol]["entry_rag"] = self._entry_rag_contexts[symbol]
                     await redis_db.set_json("PAPER_POSITIONS", pos_doc)
                     if symbol in self.paper_trader.open_positions:
                         self.paper_trader.open_positions[symbol]["is_expiry_dte"] = exp_flag
                         self.paper_trader.open_positions[symbol]["is_scalp"] = is_scalp_entry
+                        if symbol in self._entry_rag_contexts:
+                            self.paper_trader.open_positions[symbol]["entry_rag"] = self._entry_rag_contexts[symbol]
             except Exception as e:
                 logger.debug(f"Could not annotate expiry/scalp position metadata: {e}")
 
@@ -621,14 +645,66 @@ class RiskManager:
             return candidate, True
         return symbol, True
 
-    async def _record_closed_episode(self, action: str, pnl: float, lesson: str, symbol: str = ""):
-        """Records completed trade outcomes into Quant RAG SQLite vector memory for continuous adaptation."""
+    async def _capture_entry_rag_context(
+        self,
+        raw_action: str,
+        decision: Dict[str, Any],
+        symbol: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Snapshots the exact ENTRY-time microstructure vector so RAG never learns from post-exit hindsight states."""
         try:
             from strategy_engine.episodic_memory import QuantEpisodicMemoryRAG
 
             state_dict = await redis_db.get_json("FULL_MARKET_STATE") or {}
-            if state_dict:
-                QuantEpisodicMemoryRAG().record_episode_outcome(state_dict, action, pnl, lesson[:220], symbol=symbol)
+            vec = (
+                QuantEpisodicMemoryRAG().extract_microstructure_vector(state_dict).tolist()
+                if state_dict
+                else None
+            )
+            return {
+                "entry_vector": vec,
+                "entry_action": str(raw_action or ""),
+                "setup_tag": str(decision.get("setup") or ""),
+                "symbol": str(symbol or ""),
+                "entry_time": time.time(),
+            }
+        except Exception as e:
+            logger.debug(f"Could not capture entry RAG context: {e}")
+            return None
+
+    async def _record_closed_episode(
+        self,
+        action: str,
+        pnl: float,
+        lesson: str,
+        symbol: str = "",
+        entry_ctx: Optional[Dict[str, Any]] = None,
+    ):
+        """Records completed trade outcomes into Quant RAG SQLite vector memory using true ENTRY vector."""
+        try:
+            from strategy_engine.episodic_memory import QuantEpisodicMemoryRAG
+
+            state_dict = await redis_db.get_json("FULL_MARKET_STATE") or {}
+            ctx = entry_ctx or {}
+            entry_vec = ctx.get("entry_vector")
+            setup_tag = str(ctx.get("setup_tag") or "")
+            entry_action = str(ctx.get("entry_action") or action)
+            hold_secs = (
+                max(0.0, time.time() - float(ctx["entry_time"]))
+                if ctx.get("entry_time")
+                else 0.0
+            )
+            if state_dict or entry_vec:
+                QuantEpisodicMemoryRAG().record_episode_outcome(
+                    state_dict,
+                    entry_action,
+                    pnl,
+                    lesson[:220],
+                    symbol=symbol,
+                    entry_vector=entry_vec,
+                    setup_tag=setup_tag,
+                    hold_seconds=hold_secs,
+                )
         except Exception as e:
             logger.debug(f"Could not record closed episode: {e}")
 

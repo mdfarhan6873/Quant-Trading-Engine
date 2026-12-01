@@ -20,6 +20,8 @@ class MacroDataNode:
     def __init__(self):
         self.is_running = False
         self.polling_interval = 120  # Refresh every 2 minutes for real-time global macro accuracy
+        self._last_fii_fetch_ts = 0.0
+        self._cached_fii_dii: dict = {}
 
         self.tickers = {
             "DXY": "DX-Y.NYB",
@@ -260,7 +262,14 @@ class MacroDataNode:
             macro_data["GIFT_NIFTY_pct"] = gift.get("pct_change", 0.0)
 
         news_data = await self.fetch_news()
-        fii_dii_data = await self.fetch_fii_dii_data()
+        # FII/DII institutional figures settle once EOD; throttle NSE/NSDL scraping to every 15 minutes
+        if not self._cached_fii_dii or (time.time() - self._last_fii_fetch_ts) >= 900.0:
+            fii_dii_data = await self.fetch_fii_dii_data()
+            if fii_dii_data.get("fii_net_crores") is not None or not self._cached_fii_dii:
+                self._cached_fii_dii = fii_dii_data
+            self._last_fii_fetch_ts = time.time()
+        else:
+            fii_dii_data = self._cached_fii_dii
 
         full_macro_state = {
             "markets": macro_data,
