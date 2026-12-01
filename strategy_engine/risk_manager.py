@@ -417,6 +417,20 @@ class RiskManager:
                         "OPEN_POSITION_ACTIVE",
                         "Trade Blocked: Open position active ('One Trade At A Time' rule).",
                     )
+
+            # Hardware Anti-Late-Chase & Low-Velocity Contrarian Scalp Guard
+            is_scalp_setup = str(decision.get("setup") or "").upper().startswith("SCALP_")
+            chase_veto = await self._check_anti_late_chase(raw_action, symbol, decision, is_scalp_setup)
+            if chase_veto:
+                await self.sync_execution_state()
+                return _deny(
+                    chase_veto,
+                    f"Trade Blocked by Anti-Chase Guard ({chase_veto}): exhausted extension or missing scalp momentum.",
+                )
+
+            # 0-DTE Expiry 1-Strike ITM Protection (avoids severe ATM expiry theta burn when ITM quote is active)
+            symbol, is_expiry_dte = await self._maybe_upgrade_expiry_itm(symbol, raw_action, decision)
+
             # Option bid-ask liquidity check
             try:
                 q_tick = await self.paper_trader.get_live_quote(symbol)
@@ -470,7 +484,7 @@ class RiskManager:
                 self.last_trade_closed_time = time.time()
                 self.daily_pnl = round(self.daily_pnl + trade_pnl, 2)
                 logger.info(f"Position Closed (PnL: ₹{trade_pnl:+.2f}). 20-minute observation lockout activated.")
-                await self._record_closed_episode(raw_action, trade_pnl, reason)
+                await self._record_closed_episode(raw_action, trade_pnl, reason, symbol=symbol)
 
             updated_fund = 0.0
             if self.mode == "PAPER":
@@ -489,17 +503,132 @@ class RiskManager:
 
             log_trade(symbol, action, qty, fill_price, int(confidence), reason, trade_pnl, self.mode, updated_fund)
 
+        if action == "BUY" and order_id is not None and self.mode == "PAPER":
+            try:
+                is_scalp_entry = str(decision.get("setup") or "").upper().startswith("SCALP_")
+                exp_flag = bool(locals().get("is_expiry_dte", False))
+                if not exp_flag:
+                    exp_flag = await self._is_symbol_expiry_dte(symbol, decision.get("_dte"))
+                pos_doc = await redis_db.get_json("PAPER_POSITIONS") or {}
+                if symbol in pos_doc:
+                    pos_doc[symbol]["is_expiry_dte"] = exp_flag
+                    pos_doc[symbol]["is_scalp"] = is_scalp_entry
+                    await redis_db.set_json("PAPER_POSITIONS", pos_doc)
+                    if symbol in self.paper_trader.open_positions:
+                        self.paper_trader.open_positions[symbol]["is_expiry_dte"] = exp_flag
+                        self.paper_trader.open_positions[symbol]["is_scalp"] = is_scalp_entry
+            except Exception as e:
+                logger.debug(f"Could not annotate expiry/scalp position metadata: {e}")
+
         await self.sync_execution_state()
         return order_id is not None
 
-    async def _record_closed_episode(self, action: str, pnl: float, lesson: str):
+    async def _check_anti_late_chase(
+        self,
+        raw_action: str,
+        symbol: str,
+        decision: Dict[str, Any],
+        is_scalp_setup: bool = False,
+    ) -> Optional[str]:
+        """Prevents buying options into exhausted intraday extensions (Day Low PUT chase / Day High CALL chase)."""
+        st = decision.get("_short_term")
+        if not isinstance(st, dict):
+            state_doc = await redis_db.get_json("FULL_MARKET_STATE") or {}
+            idx_key = "BANKNIFTY" if "BANK" in (symbol + str(decision.get("instrument") or "")).upper() else "NIFTY50"
+            st = ((state_doc.get("indices") or {}).get(idx_key) or {}).get("short_term") or {}
+        if not st:
+            return None
+
+        sym_u = str(symbol or "").upper()
+        act_u = str(raw_action or "").upper()
+        is_put = act_u == "ENTER_PUT" or sym_u.endswith("PE")
+        is_call = act_u == "ENTER_CALL" or sym_u.endswith("CE")
+
+        if is_put and bool(st.get("late_put_chase")):
+            return "ANTI_LATE_CHASE:PUT_AT_EXHAUSTION"
+        if is_call and bool(st.get("late_call_chase")):
+            return "ANTI_LATE_CHASE:CALL_AT_EXHAUSTION"
+
+        if is_scalp_setup:
+            mom_5m = abs(float(st.get("momentum_5m_pts") or 0.0))
+            mom_15m = abs(float(st.get("momentum_15m_pts") or 0.0))
+            if st.get("short_term_regime") == "RANGE_CHOP" and mom_5m < 15.0 and mom_15m < 25.0:
+                return "SCALP_LOW_VELOCITY"
+        return None
+
+    async def _is_symbol_expiry_dte(self, symbol: str, explicit_dte: Any = None) -> bool:
+        """Checks if an option symbol is on its expiry day (DTE < 0.6)."""
+        try:
+            if explicit_dte is not None:
+                return float(explicit_dte) < 0.6
+            idx_key = "BANKNIFTY" if "BANKNIFTY" in str(symbol or "").upper() else "NIFTY"
+            exp_doc = await redis_db.get_json(f"SYSTEM:EXPIRY:{idx_key}") or {}
+            exp_str = str(exp_doc.get("expiry_date") or "").strip()
+            if not exp_str:
+                return False
+            from data_ingestion.greeks_engine import GreeksEngine
+
+            dte = GreeksEngine().compute_dte_from_date(exp_str)
+            return float(dte) < 0.6
+        except Exception:
+            return False
+
+    async def _maybe_upgrade_expiry_itm(
+        self,
+        symbol: str,
+        raw_action: str,
+        decision: Dict[str, Any],
+    ) -> tuple[str, bool]:
+        """On 0-DTE expiry days (DTE < 0.6), shifts ATM/OTM option entries 1 strike ITM when quoted in Redis."""
+        sym_u = str(symbol or "").upper()
+        if not sym_u.startswith("OPT:") or not (sym_u.endswith("CE") or sym_u.endswith("PE")):
+            return symbol, False
+
+        is_expiry = await self._is_symbol_expiry_dte(sym_u, decision.get("_dte"))
+        if not is_expiry:
+            return symbol, False
+
+        parts = sym_u.split(":")
+        if len(parts) != 3:
+            return symbol, True
+        idx_key = parts[1]
+        opt_side = parts[2][-2:]
+        try:
+            strike = int(parts[2][:-2])
+        except ValueError:
+            return symbol, True
+
+        step = 100 if idx_key == "BANKNIFTY" else 50
+        spot_key = "LTP:INDEX:NIFTYBANK" if idx_key == "BANKNIFTY" else "LTP:INDEX:NIFTY50"
+        spot_tick = await redis_db.get_json(spot_key) or {}
+        spot_px = float(spot_tick.get("ltp") or 0.0)
+        if spot_px <= 0:
+            return symbol, True
+
+        needs_upgrade = (
+            (opt_side == "CE" and strike >= (spot_px - step * 0.5))
+            or (opt_side == "PE" and strike <= (spot_px + step * 0.5))
+        )
+        if not needs_upgrade:
+            return symbol, True
+
+        itm_strike = strike - step if opt_side == "CE" else strike + step
+        candidate = f"OPT:{idx_key}:{itm_strike}{opt_side}"
+        itm_tick = await self.paper_trader.get_live_quote(candidate)
+        if itm_tick and float(itm_tick.get("ltp") or 0.0) > 0:
+            logger.info(f"0-DTE Expiry Protection: Upgraded {symbol} -> 1-strike ITM {candidate}")
+            decision["symbol"] = candidate
+            return candidate, True
+        return symbol, True
+
+    async def _record_closed_episode(self, action: str, pnl: float, lesson: str, symbol: str = ""):
         """Records completed trade outcomes into Quant RAG SQLite vector memory for continuous adaptation."""
         try:
             from strategy_engine.episodic_memory import QuantEpisodicMemoryRAG
 
             state_dict = await redis_db.get_json("FULL_MARKET_STATE") or {}
             if state_dict:
-                QuantEpisodicMemoryRAG().record_episode_outcome(state_dict, action, pnl, lesson[:220])
+                QuantEpisodicMemoryRAG().record_episode_outcome(state_dict, action, pnl, lesson[:220], symbol=symbol)
         except Exception as e:
             logger.debug(f"Could not record closed episode: {e}")
 
@@ -598,9 +727,17 @@ class RiskManager:
 
                             hold_time = time.time() - float(pos["entry_time"])
 
-                            # 1. Hard Stop Loss (protect capital unconditionally against adverse spikes)
+                            # 1. Hard Stop Loss & 2. Trailing Stop Loss (tighter thresholds on 0-DTE expiry / scalp setups)
                             if qty > 0:
-                                hard_sl = round(max(avg_price * 0.75, avg_price - 30.0), 2)
+                                tight_mode = bool(pos.get("is_expiry_dte") or pos.get("is_scalp"))
+                                if not tight_mode:
+                                    tight_mode = await self._is_symbol_expiry_dte(symbol)
+                                sl_pct = 0.80 if tight_mode else 0.75
+                                sl_pts = 25.0 if tight_mode else 30.0
+                                tsl_trigger_pts = 10.0 if tight_mode else 15.0
+                                tsl_trail_pts = 6.0 if tight_mode else 10.0
+
+                                hard_sl = round(max(avg_price * sl_pct, avg_price - sl_pts), 2)
                                 pos["stop_loss"] = hard_sl
                                 if hold_time >= 10.0 and ltp <= hard_sl:
                                     logger.warning(f"HARD SL HIT for {symbol} @ {ltp} (SL ₹{hard_sl})")
@@ -615,8 +752,8 @@ class RiskManager:
 
                                 # 2. Trailing Stop Loss (TSL)
                                 profit_pts = float(pos["highest_price"]) - avg_price
-                                if profit_pts >= 15.0:
-                                    trailing_sl = round(float(pos["highest_price"]) - 10.0, 2)
+                                if profit_pts >= tsl_trigger_pts:
+                                    trailing_sl = round(float(pos["highest_price"]) - tsl_trail_pts, 2)
                                     pos["trailing_sl"] = trailing_sl
                                     if ltp <= trailing_sl:
                                         logger.info(f"TRAILING SL HIT for {symbol} at {ltp}. Locking in profit!")

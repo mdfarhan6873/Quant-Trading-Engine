@@ -520,13 +520,23 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                 <div className="bg-white p-2 rounded border border-slate-200 space-y-1 shadow-2xs">
                   <div className="flex items-center justify-between text-[10px] text-slate-500">
                     <span className="font-semibold">21 & 22. TOP INDEX DRIVERS</span>
-                    <span className="text-slate-400 text-[9px]">LTP • OBI</span>
+                    <span className="text-slate-400 text-[9px]">WT% • LTP • OBI</span>
                   </div>
-                  {["HDFCBANK", "RELIANCE", "ICICIBANK", "INFY"].map((sym) => {
-                    const item = hw[sym];
-                    return (
+                  {(Object.keys(hw).length > 0
+                    ? Object.entries(hw)
+                        .sort(([, a], [, b]) => {
+                          const scoreA = ((a?.weight || 0) + 1) * Math.abs(a?.day_change_pct || 0) + (a?.weight || 0) * 0.01;
+                          const scoreB = ((b?.weight || 0) + 1) * Math.abs(b?.day_change_pct || 0) + (b?.weight || 0) * 0.01;
+                          return scoreB - scoreA;
+                        })
+                        .slice(0, 4)
+                    : (["HDFCBANK", "RELIANCE", "ICICIBANK", "INFY"].map((s) => [s, undefined]) as Array<[string, undefined]>)
+                  ).map(([sym, item]) => (
                       <div key={sym} className="flex items-center justify-between text-[10px] py-0.5 border-b border-slate-100 last:border-0">
-                        <span className="font-bold text-slate-900">{sym}</span>
+                        <span className="font-bold text-slate-900">
+                          {sym}
+                          {item?.weight ? <span className="ml-1 text-[8px] font-normal text-slate-400">{item.weight.toFixed(1)}%</span> : null}
+                        </span>
                         <span className="text-slate-700">
                           {item?.ltp ? `₹${fmt(item.ltp, 1)}` : "—"}
                           {item?.day_change_pct !== undefined && (
@@ -539,8 +549,7 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                           OBI: {item?.imbalance !== undefined ? `${item.imbalance.toFixed(2)}x` : "—"}
                         </span>
                       </div>
-                    );
-                  })}
+                  ))}
                 </div>
 
                 <div className="bg-white p-2 rounded border border-slate-200 shadow-2xs">

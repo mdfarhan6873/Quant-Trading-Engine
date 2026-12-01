@@ -20,7 +20,7 @@ from execution_engine.groww_router import GrowwRouter
 from execution_engine.paper_trader import PaperTrader
 from strategy_engine.llm_client import LLMClient
 from strategy_engine.risk_manager import RiskManager
-from strategy_engine.state_builder import StateBuilder
+from strategy_engine.state_builder import StateBuilder, compute_short_term_technicals
 
 
 def run_offline_unit_checks():
@@ -262,7 +262,38 @@ def run_offline_unit_checks():
         )
         assert embargo_blocked["action"] == "OBSERVE" and embargo_blocked["risk_controls"]["execution_authorized"] is False
         assert any("CLOSING_WINDOW" in br for br in embargo_blocked["risk_controls"]["block_reasons"])
-        print("  Situational session engine, 32-factor scorecard, and stale-signal expiry verified cleanly")
+
+        # Short-term 5m/15m momentum & weighted heavyweights verification
+        base_ts = 1764560700  # 2025-12-01 09:15 IST epoch multiple of 60
+        exhausted_bars = [
+            {"timestamp": base_ts + i * 60, "open": 26080.0 - i * 2.8, "high": 26085.0 - i * 2.7, "low": 26072.0 - i * 2.9, "close": 26075.0 - i * 2.8}
+            for i in range(60)
+        ]
+        st_late = compute_short_term_technicals(exhausted_bars, spot=25910.0, vwap=26070.0, pdh=26150.0, pdl=25730.0)
+        assert st_late["late_put_chase"] is True and st_late["late_call_chase"] is False, f"Expected late_put_chase=True: {st_late}"
+
+        reversal_bars = [
+            {"timestamp": base_ts + i * 60, "open": 25880.0, "high": 25885.0, "low": 25868.0 if i == 35 else 25874.0, "close": 25878.0}
+            for i in range(45)
+        ] + [
+            {"timestamp": base_ts + (45 + j) * 60, "open": 25880.0 + j * 5.5, "high": 25886.0 + j * 6.0, "low": 25878.0 + j * 5.2, "close": 25884.0 + j * 6.0}
+            for j in range(15)
+        ]
+        st_rev = compute_short_term_technicals(reversal_bars, spot=25972.0, vwap=26072.0, pdh=26150.0, pdl=25730.0)
+        assert st_rev["short_term_regime"] == "BULLISH_REVERSAL_SCALP", f"Expected BULLISH_REVERSAL_SCALP: {st_rev}"
+        assert st_rev["momentum_5m_pts"] >= 22.0 and st_rev["momentum_15m_pts"] >= 35.0 and st_rev["runway_to_vwap_pts"] >= 50.0
+
+        weighted_state = dict(sample_state)
+        weighted_state["heavyweights"] = {
+            f"LOWWT{i}": {"ltp": 100.0, "day_change_pct": -0.1, "weight": 0.5, "imbalance": 1.0} for i in range(8)
+        }
+        weighted_state["heavyweights"]["AXISBANK"] = {"ltp": 1150.0, "day_change_pct": 2.4, "weight": 3.5, "imbalance": 1.5}
+        weighted_state["heavyweights_meta"] = {"count": 9, "source": "nse_equity_stockIndices"}
+        sb_local = StateBuilder()
+        payload_parsed = json.loads(sb_local.build_tripartite_llm_payload(weighted_state))
+        top_names = list(payload_parsed["part_b_current_market_state"]["heavyweights_top8"].keys())
+        assert top_names[0] == "AXISBANK", f"Weighted heavyweight sorting failed: {top_names}"
+        print("  Situational session engine, short-term 5m/15m reversal detector, weighted heavyweights & 32-factor scorecard verified cleanly")
 
         # OrderflowEngine CVD reconnect/source-mismatch regression check
         oe = OrderflowEngine()
@@ -369,6 +400,67 @@ def run_offline_unit_checks():
             }
             await rm.process_decision(obs_after)
             assert not any("COOLDOWN_ACTIVE:" in b for b in obs_after["risk_controls"]["block_reasons"])
+
+            # QuantEpisodicMemoryRAG Direction-Isolation test (losing PUT episode must dampen opposite BULLISH scalp match)
+            rag = em_mod.QuantEpisodicMemoryRAG()
+            bear_ep_state = dict(sample_state)
+            rag.record_episode_outcome(bear_ep_state, "SELL", -1034.8, "Hard Protective SL Hit", symbol="OPT:NIFTY:25900PE")
+            bull_rev_state = json.loads(json.dumps(sample_state))
+            bull_rev_state["indices"]["NIFTY50"]["short_term"] = st_rev
+            rag_res = rag.search_similar_regimes(bull_rev_state, top_k=6)
+            put_eps = [r for r in rag_res.get("regimes", []) if "LIVE_TRADE_PUT" in r.get("regime_id", "")]
+            assert put_eps, f"Expected LIVE_TRADE_PUT episode in regimes: {rag_res}"
+            put_ep = put_eps[0]
+            assert put_ep.get("empirical_win_rate") == "0.0%", f"Expected 0.0% win rate preserved: {put_ep}"
+            assert "[Direction-Isolated]" in put_ep.get("quant_directive", ""), f"Expected Direction-Isolated tag: {put_ep}"
+            assert put_ep.get("similarity_pct", 100.0) < 80.0, f"Expected dampened similarity <80%, got {put_ep}"
+            assert rag.search_similar_regimes(bull_rev_state).get("matched_archetype") != "Live Execution Episode (PUT)"
+
+            # Clear open position from ok_entry, reset cooldown, verify ANTI_LATE_CHASE block & 0-DTE 1-strike ITM upgrade
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await rm.paper_trader.hydrate_from_redis()
+            rm.last_trade_closed_time = 0.0
+
+            chase_blocked = {
+                "action": "ENTER_PUT",
+                "symbol": "OPT:NIFTY:25600PE",
+                "lots": 1,
+                "confidence": 86,
+                "direction_confidence": 86,
+                "setup_confidence": 86,
+                "entry_confidence": 86,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 1.0,
+                "_short_term": {"late_put_chase": True, "late_call_chase": False},
+                "factor_audit": scorecard,
+            }
+            await rm.process_decision(chase_blocked)
+            assert chase_blocked["risk_controls"]["execution_authorized"] is False
+            assert "ANTI_LATE_CHASE:PUT_AT_EXHAUSTION" in chase_blocked["risk_controls"]["block_reasons"]
+
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25950.0})
+            await redis_db.set_json("LTP:OPT:NIFTY:25950CE", {"ltp": 65.0, "bid": 64.8, "ask": 65.2})
+            await redis_db.set_json("LTP:OPT:NIFTY:25900CE", {"ltp": 115.0, "bid": 114.6, "ask": 115.0})
+            dte_scalp_entry = {
+                "action": "ENTER_CALL",
+                "setup": "SCALP_BOUNCE_CALL",
+                "symbol": "OPT:NIFTY:25950CE",
+                "lots": 1,
+                "confidence": 86,
+                "direction_confidence": 86,
+                "setup_confidence": 86,
+                "entry_confidence": 86,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 1.0,
+                "_dte": 0.25,
+                "_short_term": st_rev,
+                "factor_audit": scorecard,
+            }
+            assert await rm.process_decision(dte_scalp_entry) is True
+            assert dte_scalp_entry["symbol"] == "OPT:NIFTY:25900CE", f"Expected 1-strike ITM upgrade, got {dte_scalp_entry['symbol']}"
+            pos_itm = (await redis_db.get_json("PAPER_POSITIONS") or {}).get("OPT:NIFTY:25900CE") or {}
+            assert pos_itm.get("is_expiry_dte") is True and pos_itm.get("is_scalp") is True
+            print("  Quant RAG direction-isolation, ANTI_LATE_CHASE veto, and 0-DTE 1-strike ITM upgrade verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db
@@ -438,7 +530,8 @@ async def run_live_e2e_pipeline():
     print(f"  NIFTY IT:  ₹{it.get('ltp')} ({it.get('day_change_pct')}%)")
     print(f"  ORDERFLOW: PCR={fl.get('NIFTY_PCR')} | AD={fl.get('AD_RATIO')} ({fl.get('AD_ADVANCES')}/{fl.get('AD_DECLINES')})")
     print(f"  OPTIONS:   Contracts={len(opt.get('chain', {}).get('NIFTY', {}))} | GEX={opt.get('NIFTY_GEX')} | MaxPain={opt.get('NIFTY_MAXPAIN')}")
-    print(f"  HEAVYWTS:  Count={len(state.get('heavyweights', {}))} | HDFCBANK=₹{state.get('heavyweights', {}).get('HDFCBANK', {}).get('ltp')}")
+    print(f"  HEAVYWTS:  Count={len(state.get('heavyweights', {}))} (Src={state.get('heavyweights_meta', {}).get('source')}) | HDFCBANK=₹{state.get('heavyweights', {}).get('HDFCBANK', {}).get('ltp')}")
+    print(f"  SHORT-TRM: NIFTY regime={n50.get('short_term', {}).get('short_term_regime')} | 5m={n50.get('short_term', {}).get('momentum_5m_pts')} | 15m={n50.get('short_term', {}).get('momentum_15m_pts')} | DTE={state.get('expiry_context', {}).get('dte_nifty')}")
     print(f"  MACRO:     GIFT={macro_d.get('GIFT_NIFTY')} | DXY={macro_d.get('DXY')} | Brent=${macro_d.get('CRUDE')} | US10Y={macro_d.get('BOND_10Y')}%")
     print(f"  INST/NEWS: FII=₹{inst.get('fii_net_crores')} Cr ({inst.get('date')}) | RSS={len(state.get('indian_news', []))}")
     print(f"  CANDLES:   NIFTY 1m bars={len(candles.get('candles', []))}")
@@ -448,6 +541,8 @@ async def run_live_e2e_pipeline():
     assert vix.get("ltp", 0) > 0, "India VIX missing!"
     assert len(opt.get("chain", {}).get("NIFTY", {})) > 10, "Option chain incomplete!"
     assert len(candles.get("candles", [])) > 10, "Real 1m candles missing!"
+    hw_src = state.get("heavyweights_meta", {}).get("source", "")
+    assert str(hw_src).startswith("nse_"), f"Expected dynamic NSE constituent discovery, got {hw_src}"
 
     # Verify long-term & multi-timeframe candle fetchers (including real 1m India VIX from Upstox V3!)
     daily_1y = await asyncio.to_thread(poller._fetch_real_candles_sync, "NIFTY50", "1d", "1Y")

@@ -239,8 +239,10 @@ class PrimaryDataNode:
     async def get_dynamic_subscription_list(self) -> List[str]:
         """
         Determines real Nifty & BankNifty ATM strikes dynamically from Upstox or Redis/NSE spot,
-        returning deduplicated instrument keys with core indices, futures, and all 27 heavyweights.
+        returning deduplicated instrument keys with core indices, futures, and active dynamic heavyweights.
         """
+        hw_meta = await redis_db.get_json("SYSTEM:HEAVYWEIGHTS") or {}
+        hw_list = hw_meta.get("symbols") or HEAVYWEIGHT_SYMBOLS
         priority_syms = [
             "INDEX:NIFTY50",
             "INDEX:NIFTYBANK",
@@ -248,7 +250,7 @@ class PrimaryDataNode:
             "INDEX:INDIAVIX",
             "FUT:NIFTY:CURR",
             "FUT:BANKNIFTY:CURR",
-        ] + [f"EQ:{s}" for s in HEAVYWEIGHT_SYMBOLS]
+        ] + [f"EQ:{s}" for s in hw_list]
         instruments = [self.token_manager.symbol_to_key.get(s) for s in priority_syms]
         instruments = [i for i in instruments if i]
 

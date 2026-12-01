@@ -319,7 +319,7 @@ class QuantEpisodicMemoryRAG:
                                 "market_phase": r["market_phase"],
                                 "vector": vec,
                                 "outcome_result": r["outcome_result"],
-                                "win_rate_pct": float(r["win_rate_pct"] or 50.0),
+                                "win_rate_pct": float(r["win_rate_pct"]) if r["win_rate_pct"] is not None else 50.0,
                                 "lesson_learned": r["lesson_learned"],
                                 "quant_directive": r["quant_directive"]
                             })
@@ -329,6 +329,10 @@ class QuantEpisodicMemoryRAG:
             # Compute Cosine Similarities
             scored_episodes = []
             seen_regimes = set()
+            st_meta = (state_dict.get("indices", {}).get("NIFTY50") or {}).get("short_term") or {}
+            st_regime = str(st_meta.get("short_term_regime") or "")
+            st_is_bull = "BULLISH" in st_regime
+            st_is_bear = "BEARISH" in st_regime
 
             for ep in episodes_to_compare:
                 regime_id = ep["regime_id"]
@@ -353,6 +357,23 @@ class QuantEpisodicMemoryRAG:
                 if regime_id in ("LUNCHTIME_SIDELINES_CHOP", "EXPIRY_DAY_GAMMA_PIN") and (is_strong_trend or now_hm >= (13 * 60 + 45)):
                     match_pct = round(max(10.0, match_pct - 25.0), 1)
 
+                # Isolate live loss contamination across opposing intraday reversal directions:
+                # a losing PUT chase at support must NOT block a genuine CALL bounce (and vice versa).
+                ep_directive = ep["quant_directive"]
+                rid_upper = str(regime_id).upper()
+                lesson_upper = str(ep.get("lesson_learned") or "").upper()
+                is_zero_wr = float(ep["win_rate_pct"]) == 0.0
+                inferred_bear_legacy = rid_upper.startswith("LIVE_TRADE_") and "LIVE_TRADE_CALL" not in rid_upper and (float(target_vec[0]) < -0.2 or float(target_vec[1]) < -0.2)
+                inferred_bull_legacy = rid_upper.startswith("LIVE_TRADE_") and "LIVE_TRADE_PUT" not in rid_upper and (float(target_vec[0]) > 0.2 or float(target_vec[1]) > 0.2)
+                ep_is_put_loss = is_zero_wr and ("LIVE_TRADE_PUT" in rid_upper or "PE" in lesson_upper or "PUT" in lesson_upper or "BEAR" in rid_upper or inferred_bear_legacy)
+                ep_is_call_loss = is_zero_wr and ("LIVE_TRADE_CALL" in rid_upper or "CE" in lesson_upper or "CALL" in lesson_upper or "BULL" in rid_upper or inferred_bull_legacy)
+                if ep_is_put_loss and st_is_bull:
+                    match_pct = round(max(10.0, match_pct - 35.0), 1)
+                    ep_directive = f"[Direction-Isolated] Prior loss was PUT chase only; does NOT block confirmed BULLISH reversal. ({ep_directive})"
+                elif ep_is_call_loss and st_is_bear:
+                    match_pct = round(max(10.0, match_pct - 35.0), 1)
+                    ep_directive = f"[Direction-Isolated] Prior loss was CALL chase only; does NOT block confirmed BEARISH rejection. ({ep_directive})"
+
                 scored_episodes.append({
                     "regime_id": regime_id,
                     "name": ep["name"],
@@ -361,7 +382,7 @@ class QuantEpisodicMemoryRAG:
                     "empirical_win_rate": f"{ep['win_rate_pct']:.1f}%",
                     "historical_outcome": ep["outcome_result"],
                     "lesson_learned": ep["lesson_learned"],
-                    "quant_directive": ep["quant_directive"]
+                    "quant_directive": ep_directive,
                 })
 
             # Sort descending by similarity
@@ -388,16 +409,19 @@ class QuantEpisodicMemoryRAG:
                 "quant_directive": "OBSERVE"
             }
 
-    def record_episode_outcome(self, state_dict: Dict[str, Any], action: str, pnl: float, lesson: str):
+    def record_episode_outcome(self, state_dict: Dict[str, Any], action: str, pnl: float, lesson: str, symbol: str = ""):
         """
         Dynamically records a finished trade episode into SQLite vector memory,
-        allowing the engine to continuously learn from its own real-market execution!
+        tagging explicit CALL vs PUT direction so opposite reversals stay isolated.
         """
         try:
             vector = self.extract_microstructure_vector(state_dict)
             now_iso = datetime.datetime.now(self.tz).isoformat()
             win_pct = 100.0 if pnl > 0 else 0.0
-            directive = f"On this setup, prior outcome was ₹{pnl:+.1f}. {lesson}"
+            sym_u = str(symbol or "").upper()
+            act_u = str(action or "").upper()
+            trade_dir = "CALL" if ("CE" in sym_u or "CALL" in act_u) else ("PUT" if ("PE" in sym_u or "PUT" in act_u) else act_u)
+            directive = f"On {trade_dir} setup, prior outcome was ₹{pnl:+.1f}. {lesson}"
 
             conn = sqlite3.connect(DB_PATH, timeout=5.0)
             conn.execute('PRAGMA busy_timeout=5000')
@@ -408,13 +432,13 @@ class QuantEpisodicMemoryRAG:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 now_iso,
-                f"LIVE_TRADE_{action}_{now_iso}",
-                f"Live Execution Episode ({action})",
+                f"LIVE_TRADE_{trade_dir}_{act_u}_{now_iso}",
+                f"Live Execution Episode ({trade_dir})",
                 "INTRADAY_COMPLETED",
                 json.dumps(vector.tolist()),
                 f"Realized P&L: ₹{pnl:+.2f}",
                 win_pct,
-                lesson,
+                f"[{trade_dir}] {lesson}",
                 directive
             ))
             conn.commit()

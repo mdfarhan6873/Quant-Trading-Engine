@@ -126,11 +126,33 @@ export interface HeavyweightData {
   close?: number;
   day_change?: number;
   day_change_pct?: number;
+  weight?: number;
   volume: number;
   delta_volume?: number;
   imbalance: number;
   delta_ltp_1m?: number;
   source?: string;
+}
+
+export interface ShortTermTechnicalsData {
+  momentum_5m_pts?: number;
+  momentum_15m_pts?: number;
+  ema9_5m?: number | null;
+  ema21_5m?: number | null;
+  ema_cross_5m?: string;
+  swing_30m_high?: number;
+  swing_30m_low?: number;
+  bounce_from_30m_low_pts?: number;
+  drop_from_30m_high_pts?: number;
+  day_high?: number;
+  day_low?: number;
+  drop_from_day_high_pts?: number;
+  bounce_from_day_low_pts?: number;
+  runway_to_vwap_pts?: number;
+  late_put_chase?: boolean;
+  late_call_chase?: boolean;
+  short_term_regime?: string;
+  bars_5m_count?: number;
 }
 
 export interface NewsItemData {
@@ -251,6 +273,18 @@ export interface MarketStateData {
     llm_status?: LLMStatusSummary;
   };
   multi_day_memory?: MultiDayMemoryData;
+  heavyweights_meta?: {
+    symbols?: string[];
+    weights?: Record<string, number>;
+    source?: string;
+    count?: number;
+  };
+  expiry_context?: {
+    dte_nifty?: number | null;
+    dte_banknifty?: number | null;
+    is_nifty_expiry_day?: boolean;
+    is_banknifty_expiry_day?: boolean;
+  };
   quant_rag_context?: QuantRAGContext;
   indices?: {
     NIFTY50?: {
@@ -269,6 +303,7 @@ export interface MarketStateData {
       delta_price_1m?: number;
       dist_to_vwap?: number;
       delta_dist_to_vwap?: number;
+      short_term?: ShortTermTechnicalsData;
       source?: string;
     };
     BANKNIFTY?: {
@@ -286,6 +321,7 @@ export interface MarketStateData {
       futures_premium?: number;
       delta_price_1m?: number;
       dist_to_vwap?: number;
+      short_term?: ShortTermTechnicalsData;
       source?: string;
     };
     NIFTYIT?: {

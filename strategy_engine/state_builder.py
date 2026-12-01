@@ -3,7 +3,7 @@ import json
 import logging
 import time
 from collections import deque
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import pytz
 
 from core.config import settings
@@ -230,6 +230,185 @@ def get_analysis_window(now: Optional[datetime.datetime] = None) -> Optional[str
     return None
 
 
+def _calc_ema(values: List[float], period: int) -> Optional[float]:
+    """Computes standard exponential moving average over chronological floats."""
+    if not values or len(values) < max(3, min(period, 5)):
+        return None
+    seed_len = min(len(values), period)
+    ema = sum(values[:seed_len]) / float(seed_len)
+    alpha = 2.0 / (period + 1.0)
+    for val in values[seed_len:]:
+        ema = (val * alpha) + (ema * (1.0 - alpha))
+    return round(ema, 2)
+
+
+def compute_short_term_technicals(
+    candles: List[Dict[str, Any]],
+    spot: float = 0.0,
+    vwap: float = 0.0,
+    pdh: float = 0.0,
+    pdl: float = 0.0,
+    tick_high: float = 0.0,
+    tick_low: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Computes 5m/15m momentum, 5m EMA(9/21), 30m swing base/peak, and late-chase flags
+    from 1m OHLC candles so short-term intraday reversals are visible independently of full-session VWAP.
+    """
+    valid_bars: List[Dict[str, Any]] = []
+    for c in candles or []:
+        if not isinstance(c, dict):
+            continue
+        close_px = float(c.get("close") or 0.0)
+        if close_px <= 0:
+            continue
+        high_px = float(c.get("high") or close_px)
+        low_px = float(c.get("low") or close_px)
+        open_px = float(c.get("open") or close_px)
+        ts_val = int(c.get("timestamp") or 0)
+        valid_bars.append({
+            "timestamp": ts_val,
+            "open": open_px,
+            "high": high_px,
+            "low": low_px,
+            "close": close_px,
+        })
+
+    if spot <= 0 and valid_bars:
+        spot = valid_bars[-1]["close"]
+
+    # Isolate the latest trading session inside multi-day 1m caches so Day High/Low & 5m/15m
+    # momentum do not measure overnight gaps as intraday moves.
+    today_bars = valid_bars
+    if valid_bars and valid_bars[-1]["timestamp"] > 0:
+        latest_day = datetime.datetime.fromtimestamp(valid_bars[-1]["timestamp"], IST).date()
+        same_day = [
+            b for b in valid_bars
+            if b["timestamp"] > 0 and datetime.datetime.fromtimestamp(b["timestamp"], IST).date() == latest_day
+        ]
+        if same_day:
+            today_bars = same_day
+
+    highs = [b["high"] for b in today_bars if b["high"] > 0]
+    if tick_high > 0:
+        highs.append(float(tick_high))
+    if spot > 0:
+        highs.append(float(spot))
+    day_high = round(max(highs), 2) if highs else 0.0
+
+    lows = [b["low"] for b in today_bars if b["low"] > 0]
+    if tick_low > 0:
+        lows.append(float(tick_low))
+    if spot > 0:
+        lows.append(float(spot))
+    day_low = round(min(lows), 2) if lows else 0.0
+
+    drop_from_day_high = round(day_high - spot, 2) if (day_high > 0 and spot > 0) else 0.0
+    bounce_from_day_low = round(spot - day_low, 2) if (day_low > 0 and spot > 0) else 0.0
+
+    mom_5m = 0.0
+    mom_15m = 0.0
+    if spot > 0 and today_bars:
+        if len(today_bars) >= 6:
+            mom_5m = round(spot - today_bars[-6]["close"], 2)
+        elif len(today_bars) >= 2:
+            mom_5m = round(spot - today_bars[0]["open"], 2)
+
+        if len(today_bars) >= 16:
+            mom_15m = round(spot - today_bars[-16]["close"], 2)
+        elif len(today_bars) >= 2:
+            mom_15m = round(spot - today_bars[0]["open"], 2)
+
+    recent_30 = today_bars[-30:] if today_bars else valid_bars[-30:]
+    swing_30_high = round(max([b["high"] for b in recent_30] + ([spot] if spot > 0 else [0.0])), 2) if recent_30 else day_high
+    swing_30_low_vals = [b["low"] for b in recent_30 if b["low"] > 0] + ([spot] if spot > 0 else [])
+    swing_30_low = round(min(swing_30_low_vals), 2) if swing_30_low_vals else day_low
+    bounce_30m_low = round(spot - swing_30_low, 2) if (spot > 0 and swing_30_low > 0) else 0.0
+    drop_30m_high = round(swing_30_high - spot, 2) if (spot > 0 and swing_30_high > 0) else 0.0
+
+    # Aggregate 1m bars into 5m buckets (keeping chronological order)
+    bars_5m: List[float] = []
+    if valid_bars and valid_bars[-1]["timestamp"] > 0:
+        buckets: Dict[int, float] = {}
+        for b in valid_bars:
+            b_idx = int(b["timestamp"] // 300) if b["timestamp"] > 0 else 0
+            buckets[b_idx] = b["close"]
+        bars_5m = [buckets[k] for k in sorted(buckets.keys())]
+    elif valid_bars:
+        for i in range(0, len(valid_bars), 5):
+            bars_5m.append(valid_bars[min(i + 4, len(valid_bars) - 1)]["close"])
+    if bars_5m and spot > 0:
+        bars_5m[-1] = spot
+
+    ema9 = _calc_ema(bars_5m, 9)
+    ema21 = _calc_ema(bars_5m, 21) if len(bars_5m) >= 10 else None
+    if ema9 is not None and ema21 is not None:
+        if ema9 > ema21 + 1.5:
+            ema_cross = "BULLISH"
+        elif ema9 < ema21 - 1.5:
+            ema_cross = "BEARISH"
+        else:
+            ema_cross = "FLAT"
+    else:
+        ema_cross = "UNAVAILABLE"
+
+    runway_to_vwap = round(vwap - spot, 2) if (vwap > 0 and spot > 0) else 0.0
+
+    # Late-chase exhaustion flags: day already stretched >=135 pts into Day Low/High without waterfall/breakout
+    late_put_chase = bool(
+        spot > 0
+        and day_high > 0
+        and day_low > 0
+        and drop_from_day_high >= 135.0
+        and bounce_from_day_low <= 35.0
+        and (pdl <= 0 or spot > pdl + 15.0)
+        and mom_5m > -35.0
+    )
+    late_call_chase = bool(
+        spot > 0
+        and day_high > 0
+        and day_low > 0
+        and bounce_from_day_low >= 135.0
+        and drop_from_day_high <= 35.0
+        and (pdh <= 0 or spot < pdh - 15.0)
+        and mom_5m < 35.0
+    )
+
+    above_ema9 = ema9 is None or spot >= ema9 - 2.0
+    below_ema9 = ema9 is None or spot <= ema9 + 2.0
+    if (mom_5m >= 22.0 or mom_15m >= 35.0) and bounce_30m_low >= 35.0 and above_ema9 and runway_to_vwap >= 35.0:
+        st_regime = "BULLISH_REVERSAL_SCALP"
+    elif (mom_5m >= 20.0 or mom_15m >= 35.0) and above_ema9:
+        st_regime = "BULLISH_IMPULSE"
+    elif (mom_5m <= -22.0 or mom_15m <= -35.0) and drop_30m_high >= 35.0 and below_ema9 and runway_to_vwap <= -35.0:
+        st_regime = "BEARISH_REJECTION_SCALP"
+    elif (mom_5m <= -20.0 or mom_15m <= -35.0) and below_ema9:
+        st_regime = "BEARISH_IMPULSE"
+    else:
+        st_regime = "RANGE_CHOP"
+
+    return {
+        "momentum_5m_pts": mom_5m,
+        "momentum_15m_pts": mom_15m,
+        "ema9_5m": ema9,
+        "ema21_5m": ema21,
+        "ema_cross_5m": ema_cross,
+        "swing_30m_high": swing_30_high,
+        "swing_30m_low": swing_30_low,
+        "bounce_from_30m_low_pts": bounce_30m_low,
+        "drop_from_30m_high_pts": drop_30m_high,
+        "day_high": day_high,
+        "day_low": day_low,
+        "drop_from_day_high_pts": drop_from_day_high,
+        "bounce_from_day_low_pts": bounce_from_day_low,
+        "runway_to_vwap_pts": runway_to_vwap,
+        "late_put_chase": late_put_chase,
+        "late_call_chase": late_call_chase,
+        "short_term_regime": st_regime,
+        "bars_5m_count": len(bars_5m),
+    }
+
+
 def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     """
     Deterministically evaluates all 32 market intelligence dimensions from live telemetry.
@@ -388,7 +567,8 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     adv_hw = sum(1 for v in hw_items if float(v.get("day_change_pct") or 0) > 0.15)
     dec_hw = sum(1 for v in hw_items if float(v.get("day_change_pct") or 0) < -0.15)
     ev_hw = "BULLISH" if adv_hw >= dec_hw + 5 else ("BEARISH" if dec_hw >= adv_hw + 5 else "NEUTRAL")
-    factors.append(_f(21, "Heavyweights Constituent Flow", "Breadth", len(hw_items) >= 5, f"{len(hw_items)}/27 ({adv_hw} Up / {dec_hw} Down)", ev_hw, True))
+    expected_hw = int((state_dict.get("heavyweights_meta") or {}).get("count") or len(hw) or 27)
+    factors.append(_f(21, "Heavyweights Constituent Flow", "Breadth", len(hw_items) >= 5, f"{len(hw_items)}/{expected_hw} ({adv_hw} Up / {dec_hw} Down)", ev_hw, True))
     avg_hw_imb = sum(float(v.get("imbalance") or 1.0) for v in hw_items[:8]) / max(1, len(hw_items[:8]))
     factors.append(_f(22, "Heavyweights Depth Imbalance", "Breadth", len(hw_items) > 0, f"Top8 Avg OBI {avg_hw_imb:.2f}x", "BULLISH" if avg_hw_imb > 1.25 else ("BEARISH" if avg_hw_imb < 0.8 else "NEUTRAL"), False))
 
@@ -438,6 +618,7 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     net_alignment_pct = round((max(bullish, bearish) / max(1, directional_votes)) * 100.0, 1) if directional_votes else 0.0
     dominant_bias = "BULLISH" if bullish > bearish + 1 else ("BEARISH" if bearish > bullish + 1 else "NEUTRAL")
 
+    st_nifty = nifty.get("short_term") or {}
     return {
         "summary_metrics": {
             "total_factors_evaluated": len(factors),
@@ -451,6 +632,11 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
             "net_alignment_pct": net_alignment_pct,
             "dominant_bias": dominant_bias,
             "session_status": session_ctx.get("market_session"),
+            "short_term_regime": st_nifty.get("short_term_regime", "UNKNOWN"),
+            "momentum_5m_pts": st_nifty.get("momentum_5m_pts", 0.0),
+            "momentum_15m_pts": st_nifty.get("momentum_15m_pts", 0.0),
+            "late_put_chase": bool(st_nifty.get("late_put_chase", False)),
+            "late_call_chase": bool(st_nifty.get("late_call_chase", False)),
         },
         "factors": factors,
     }
@@ -752,15 +938,20 @@ class StateBuilder:
             macro_state_raw = await redis_db.redis.get("MACRO_STATE")
             macro_state = json.loads(macro_state_raw) if macro_state_raw else {}
 
-            # 5. Heavyweight Equities (Top 27 drivers)
-            heavyweight_symbols = [
-                "HDFCBANK", "RELIANCE", "ICICIBANK", "INFY", "ITC",
-                "TCS", "LT", "AXISBANK", "KOTAKBANK", "SBIN",
-                "BHARTIARTL", "HINDUNILVR", "BAJFINANCE", "MARUTI", "M&M",
-                "HCLTECH", "TMPV", "SUNPHARMA", "ONGC", "NTPC",
-                "POWERGRID", "TITAN", "ULTRACEMCO", "COALINDIA",
-                "INDUSINDBK", "PNB", "BANKBARODA",
-            ]
+            # 5. Heavyweight Equities (Dynamic NSE Nifty 50 + Bank Nifty constituents & weights)
+            try:
+                from data_ingestion.live_market_poller import HEAVYWEIGHT_SYMBOLS as _DEFAULT_HW
+            except Exception:
+                _DEFAULT_HW = [
+                    "HDFCBANK", "RELIANCE", "ICICIBANK", "INFY", "ITC",
+                    "TCS", "LT", "AXISBANK", "KOTAKBANK", "SBIN",
+                    "BHARTIARTL", "HINDUNILVR", "BAJFINANCE", "MARUTI", "M&M",
+                    "HCLTECH", "SUNPHARMA", "ONGC", "NTPC", "POWERGRID",
+                    "TITAN", "ULTRACEMCO", "COALINDIA", "INDUSINDBK", "PNB", "BANKBARODA",
+                ]
+            hw_meta = await redis_db.get_json("SYSTEM:HEAVYWEIGHTS") or {}
+            heavyweight_symbols = list(hw_meta.get("symbols") or _DEFAULT_HW)
+            hw_weights = hw_meta.get("weights") or {}
             heavyweights = {}
             for sym in heavyweight_symbols:
                 tick_raw = await redis_db.redis.get(f"LTP:EQ:{sym}")
@@ -795,6 +986,7 @@ class StateBuilder:
                         "close": hw_close,
                         "day_change": round(hw_dc, 2),
                         "day_change_pct": round(hw_dcp, 2),
+                        "weight": round(float(hw_weights.get(sym) or tick.get("weight") or 0.0), 2),
                         "volume": vol,
                         "delta_volume": delta_vol,
                         "imbalance": round(imb, 2),
@@ -902,6 +1094,44 @@ class StateBuilder:
             last_poll_ts = feed_status.get("last_poll_ts")
             data_age_sec = round(max(0.0, now_ts - float(last_poll_ts)), 1) if last_poll_ts else None
 
+            n_candles_doc = await redis_db.get_json("CHART:CANDLES:NIFTY50") or {}
+            bn_candles_doc = await redis_db.get_json("CHART:CANDLES:BANKNIFTY") or {}
+            n_prev = prev_ohlc.get("NIFTY50") or {}
+            bn_prev = prev_ohlc.get("BANKNIFTY") or {}
+            n_short_term = compute_short_term_technicals(
+                n_candles_doc.get("candles") or [],
+                spot=nifty_spot,
+                vwap=nifty_vwap,
+                pdh=float(n_prev.get("pdh") or n_prev.get("high") or 0.0),
+                pdl=float(n_prev.get("pdl") or n_prev.get("low") or 0.0),
+                tick_high=float(nifty_tick.get("high", 0.0) or 0.0),
+                tick_low=float(nifty_tick.get("low", 0.0) or 0.0),
+            )
+            bn_short_term = compute_short_term_technicals(
+                bn_candles_doc.get("candles") or [],
+                spot=bank_spot,
+                vwap=bank_vwap,
+                pdh=float(bn_prev.get("pdh") or bn_prev.get("high") or 0.0),
+                pdl=float(bn_prev.get("pdl") or bn_prev.get("low") or 0.0),
+                tick_high=float(bank_tick.get("high", 0.0) or 0.0),
+                tick_low=float(bank_tick.get("low", 0.0) or 0.0),
+            )
+
+            dte_nifty = None
+            dte_banknifty = None
+            try:
+                from data_ingestion.greeks_engine import GreeksEngine
+
+                exp_n_doc = await redis_db.get_json("SYSTEM:EXPIRY:NIFTY") or {}
+                exp_bn_doc = await redis_db.get_json("SYSTEM:EXPIRY:BANKNIFTY") or {}
+                ge = GreeksEngine()
+                if exp_n_doc.get("expiry_date"):
+                    dte_nifty = round(ge.compute_dte_from_date(exp_n_doc["expiry_date"]), 3)
+                if exp_bn_doc.get("expiry_date"):
+                    dte_banknifty = round(ge.compute_dte_from_date(exp_bn_doc["expiry_date"]), 3)
+            except Exception:
+                pass
+
             state: Dict[str, Any] = {
                 "market_time": market_time,
                 "ist_datetime": session_ctx["ist_datetime"],
@@ -915,6 +1145,18 @@ class StateBuilder:
                 "analysis_window": get_analysis_window(),
                 "latest_analysis_context": latest_analysis,
                 "multi_day_memory": multi_day_memory,
+                "heavyweights_meta": {
+                    "symbols": heavyweight_symbols,
+                    "weights": hw_weights,
+                    "source": hw_meta.get("source", "fallback"),
+                    "count": len(heavyweight_symbols),
+                },
+                "expiry_context": {
+                    "dte_nifty": dte_nifty,
+                    "dte_banknifty": dte_banknifty,
+                    "is_nifty_expiry_day": bool(dte_nifty is not None and dte_nifty < 0.6),
+                    "is_banknifty_expiry_day": bool(dte_banknifty is not None and dte_banknifty < 0.6),
+                },
                 "data_sources": {
                     "redis_connected": redis_db.is_connected,
                     "upstox_ws": upstox_status,
@@ -942,6 +1184,7 @@ class StateBuilder:
                         "delta_dist_to_vwap": nifty_delta_dist_vwap,
                         "futures_ltp": round(nifty_fut, 2),
                         "futures_premium": nifty_premium,
+                        "short_term": n_short_term,
                         "source": nifty_tick.get("source", "offline"),
                     },
                     "BANKNIFTY": {
@@ -960,6 +1203,7 @@ class StateBuilder:
                         "delta_dist_to_vwap": bank_delta_dist_vwap,
                         "futures_ltp": round(bank_fut, 2),
                         "futures_premium": bank_premium,
+                        "short_term": bn_short_term,
                         "source": bank_tick.get("source", "offline"),
                     },
                     "NIFTYIT": {
@@ -1072,13 +1316,21 @@ class StateBuilder:
         execution_state: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Builds the token-optimized Tripartite Request JSON envelope (Parts A, B, C, D) matching Contract Spec §2.4-2.7."""
+        raw_hw = state_dict.get("heavyweights") or {}
+        ranked_hw = sorted(
+            raw_hw.items(),
+            key=lambda kv: (float((kv[1] or {}).get("weight") or 0.0) + 1.0) * abs(float((kv[1] or {}).get("day_change_pct") or 0.0))
+            + float((kv[1] or {}).get("weight") or 0.0) * 0.01,
+            reverse=True,
+        )[:8]
         top_heavyweights = {
             k: {
                 "ltp": v.get("ltp"),
                 "chg_pct": v.get("day_change_pct"),
+                "wt": v.get("weight", 0.0),
                 "imb": v.get("imbalance"),
             }
-            for k, v in list((state_dict.get("heavyweights") or {}).items())[:8]
+            for k, v in ranked_hw
         }
 
         def _compact_news(items: Any, limit: int) -> list:
@@ -1134,6 +1386,11 @@ class StateBuilder:
                 "chain": self._compress_option_chain_for_llm(state_dict),
             },
             "heavyweights_top8": top_heavyweights,
+            "heavyweights_meta": {
+                "count": (state_dict.get("heavyweights_meta") or {}).get("count", len(state_dict.get("heavyweights") or {})),
+                "source": (state_dict.get("heavyweights_meta") or {}).get("source", "fallback"),
+            },
+            "expiry_context": state_dict.get("expiry_context", {}),
             "macro": state_dict.get("macro", {}),
             "institutional": state_dict.get("institutional", {}),
             "prev_ohlc": state_dict.get("prev_ohlc", {}),
@@ -1166,6 +1423,15 @@ class StateBuilder:
                 ),
                 "confidence_separation_rule": (
                     "Provide separate integer scores (0-100): direction_confidence (structural directional edge), setup_confidence (option/VWAP/OI setup quality), and entry_confidence (executability right now — MUST be 0 if closed, closing embargo, or cooldown > 0)."
+                ),
+                "anti_late_chase_rule": (
+                    "NEVER trigger ENTER_PUT when short_term.late_put_chase is true (already down >=135 pts into Day Low exhaustion with PDL unbroken), and NEVER trigger ENTER_CALL when short_term.late_call_chase is true."
+                ),
+                "scalp_reversal_rule": (
+                    "If 5m/15m momentum confirms a sharp intraday bounce/rejection (short_term_regime == BULLISH_REVERSAL_SCALP or BEARISH_REJECTION_SCALP) with >=50 pts runway to VWAP and confirming 1m CVD + option flow, use setup='SCALP_BOUNCE_CALL' or 'SCALP_REJECTION_PUT' instead of staying blinded by full-day VWAP."
+                ),
+                "rag_direction_isolation_rule": (
+                    "Check Direction-Isolated tags in quant_rag_context: NEVER reject a confirmed CALL reversal solely because an earlier PUT episode lost money."
                 ),
             },
         }
@@ -1230,6 +1496,9 @@ class StateBuilder:
             "- Monthly Nifty/BankNifty Futures carry ~0.35%-0.45% (~90-125 pts) baseline cost-of-carry; treat tightening/widening basis change as the signal, NOT raw positive points as bullish.\n"
             "- Yesterday's EOD FII cash (`FII_DII_DATA`) is a lagging contextual factor (`critical: false`): NEVER veto a live -0.6%+ intraday breakdown solely because yesterday's FII figure was net positive.\n"
             "- Orderly trend breakdowns/breakouts often occur with flat/drifting VIX (`14-18`). Strong Spot vs VWAP + PDL/PDH break + broad Heavyweight alignment + negative/positive CVD + skewed A/D (<0.45 or >2.0) is sufficient for conviction >= 80%.\n"
+            "- ANTI-LATE-CHASE: NEVER output ENTER_PUT when `indices.NIFTY50.short_term.late_put_chase == true` (day already dropped >=135 pts into Day Low exhaustion with PDL unbroken and no waterfall crash), and NEVER output ENTER_CALL when `late_call_chase == true`.\n"
+            "- SHORT-TERM REVERSAL / SIDEWAYS SCALP: When `indices.NIFTY50.short_term.short_term_regime == 'BULLISH_REVERSAL_SCALP'` (+22/+35 pt 5m/15m impulse, >=35 pt off 30m low, >=50 pt runway to VWAP), you MAY trigger `ENTER_CALL` with `setup='SCALP_BOUNCE_CALL'` ONLY IF ALL 3 confirm: (1) `orderflow.delta_nifty_cvd_1m > 0`, (2) `runway_to_vwap_pts >= 50` & `spot >= ema9_5m`, and (3) ATM option flow supports calls (CE buying / PE unwinding / rising PCR). Mirror symmetrically for `SCALP_REJECTION_PUT`. NEVER scalp low-velocity sideways noise.\n"
+            "- 0-DTE EXPIRY RULE: Check `expiry_context.is_nifty_expiry_day` and contract `theta`. On expiry days (DTE < 0.6), ATM Theta burn is extreme (-200+/d); demand crisp 5m velocity and avoid chop (RiskManager auto-upgrades ATM to 1-strike ITM when quoted).\n"
             "- ONLY output 'HOLD' if part_c_current_execution_state.open_positions has an active position! When flat (0 open positions), output 'OBSERVE'.\n"
             "- When triggering ENTER_CALL or ENTER_PUT, set `symbol` to the nearest liquid ATM contract e.g. `OPT:NIFTY:<ATM_STRIKE>PE` or `OPT:NIFTY:<ATM_STRIKE>CE` and `lots` >= 1.\n"
             "RULE 1 (CONTINUITY): Compare part_b_current_market_state against part_a_previous_decision and state what changed.\n"

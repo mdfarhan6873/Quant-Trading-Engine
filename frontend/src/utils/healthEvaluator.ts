@@ -358,22 +358,32 @@ export function evaluate32DimensionsHealth(state?: MarketStateData | null): Dime
       name: "Heavyweight Stocks LTP & Vol",
       keyPath: "heavyweights",
       status: Object.keys(hw).length >= 20 ? "OK" : Object.keys(hw).length > 0 ? "WARNING" : "FAIL",
-      valueFormatted: `${Object.keys(hw).length} / 27 Stocks Active`,
+      valueFormatted: `${Object.keys(hw).length} / ${state.heavyweights_meta?.count || Math.max(Object.keys(hw).length, 26)} Stocks Active`,
       latencyMs: pollAgeMs,
-      source: "Groww / NSE Equities",
-      message: hw.HDFCBANK ? `HDFC ₹${hw.HDFCBANK.ltp} | RELIANCE ₹${hw.RELIANCE?.ltp || 0}` : "Heavyweight feed unavailable",
+      source: state.heavyweights_meta?.source?.startsWith("nse_") ? "NSE Constituents (Dynamic) + Groww" : "Groww / NSE Equities",
+      message: (() => {
+        const topPairs = Object.entries(hw)
+          .sort(([, a], [, b]) => (b?.weight || 0) - (a?.weight || 0))
+          .slice(0, 2);
+        return topPairs.length > 0
+          ? topPairs.map(([s, d]) => `${s} ₹${d?.ltp || 0}`).join(" | ")
+          : "Heavyweight feed unavailable";
+      })(),
     },
     {
       id: 22,
       category: "D",
       categoryName: "Breadth & Heavyweights",
       name: "Heavyweight Order Imbalances",
-      keyPath: "heavyweights.HDFCBANK.imbalance",
-      status: hw.HDFCBANK?.imbalance !== undefined ? "OK" : "FAIL",
-      valueFormatted: hw.HDFCBANK?.imbalance !== undefined ? `HDFC ${hw.HDFCBANK.imbalance.toFixed(2)}x` : "Unavailable",
+      keyPath: "heavyweights.imbalance",
+      status: Object.values(hw).some((d) => d?.imbalance !== undefined) ? "OK" : "FAIL",
+      valueFormatted: (() => {
+        const topLead = Object.entries(hw).sort(([, a], [, b]) => (b?.weight || 0) - (a?.weight || 0))[0];
+        return topLead && topLead[1]?.imbalance !== undefined ? `${topLead[0]} ${topLead[1].imbalance.toFixed(2)}x` : "Unavailable";
+      })(),
       latencyMs: pollAgeMs,
       source: "Equities Queue Depth",
-      message: hw.HDFCBANK ? "Real TotalBuyQty / TotalSellQty computed on top Nifty drivers" : "Missing heavyweight depth",
+      message: Object.keys(hw).length > 0 ? "Real TotalBuyQty / TotalSellQty computed on dynamic Nifty drivers" : "Missing heavyweight depth",
     },
     {
       id: 23,

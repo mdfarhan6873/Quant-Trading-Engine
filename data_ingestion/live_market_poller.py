@@ -49,6 +49,10 @@ class LiveMarketPoller:
         self._prev_opt_state: Dict[str, Dict[str, float]] = {}
         self._last_candles_ts = 0.0
         self._cycle_count = 0
+        self.active_heavyweights: List[str] = list(HEAVYWEIGHT_SYMBOLS)
+        self.heavyweight_weights: Dict[str, float] = {}
+        self.heavyweight_isins: Dict[str, str] = {}
+        self._last_constituents_ts: float = 0.0
 
     def _get_nse_session(self):
         from curl_cffi import requests as creq
@@ -314,12 +318,229 @@ class LiveMarketPoller:
             logger.warning(f"NSE derivatives fetch error ({index_name}): {e}")
         return result
 
+    def _fetch_nse_constituents_sync(self) -> Dict[str, Any]:
+        """
+        Dynamically discovers live Nifty 50 + Bank Nifty constituents & activity/cap weights:
+        Priority 1: NSE JSON equity-stockIndices (free-float mcap weighted).
+        Priority 2: Official NSE/NiftyIndices constituent CSVs + Upstox batch turnover ranking.
+        """
+        out: Dict[str, Any] = {"symbols": [], "weights": {}, "isins": {}, "quotes": {}, "source": "fallback"}
+        try:
+            import csv
+            import io
+            import httpx
+            from core.config import settings
+
+            s = self._get_nse_session()
+            by_sym: Dict[str, Dict[str, Any]] = {}
+            total_ffmc = 0.0
+            for idx_q in ("NIFTY%2050", "NIFTY%20BANK"):
+                r = s.get(
+                    f"https://www.nseindia.com/api/equity-stockIndices?index={idx_q}",
+                    headers={"Referer": "https://www.nseindia.com/market-data/live-equity-market"},
+                    timeout=6,
+                )
+                if r.status_code != 200 or not r.text.lstrip().startswith("{"):
+                    continue
+                for row in r.json().get("data", []):
+                    sym = str(row.get("symbol") or "").strip().upper()
+                    if not sym or sym in ("NIFTY 50", "NIFTY BANK"):
+                        continue
+                    ffmc = float(row.get("ffmc") or 0.0)
+                    ltp = float(row.get("lastPrice") or 0.0)
+                    prev_close = float(row.get("previousClose") or ltp)
+                    if sym not in by_sym:
+                        by_sym[sym] = {
+                            "symbol": f"EQ:{sym}",
+                            "ltp": round(ltp, 2),
+                            "close": round(prev_close, 2),
+                            "open": round(float(row.get("open") or ltp), 2),
+                            "high": round(float(row.get("dayHigh") or ltp), 2),
+                            "low": round(float(row.get("dayLow") or ltp), 2),
+                            "volume": int(float(row.get("totalTradedVolume") or 0)),
+                            "day_change": round(float(row.get("change") or (ltp - prev_close)), 2),
+                            "day_change_pct": round(float(row.get("pChange") or 0.0), 2),
+                            "ffmc": ffmc,
+                            "source": "nse_official",
+                            "timestamp": time.time(),
+                        }
+                        if idx_q == "NIFTY%2050":
+                            total_ffmc += ffmc
+            if by_sym:
+                ranked = sorted(by_sym.items(), key=lambda kv: kv[1].get("ffmc", 0.0), reverse=True)
+                top_items = ranked[:27]
+                weights = {
+                    k: round((v["ffmc"] / total_ffmc) * 100.0, 2) if total_ffmc > 0 else 0.0
+                    for k, v in top_items
+                }
+                out["symbols"] = [k for k, _ in top_items]
+                out["weights"] = weights
+                out["quotes"] = {k: v for k, v in top_items if v.get("ltp", 0) > 0}
+                out["source"] = "nse_dynamic"
+                return out
+
+            # Priority 2: Official NSE / NiftyIndices Constituent CSVs + Upstox batch live turnover weighting
+            csv_urls = (
+                ("NIFTY50", ("https://archives.nseindia.com/content/indices/ind_nifty50list.csv", "https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv")),
+                ("BANKNIFTY", ("https://archives.nseindia.com/content/indices/ind_niftybanklist.csv", "https://www.niftyindices.com/IndexConstituent/ind_niftybanklist.csv")),
+            )
+            csv_meta: Dict[str, Dict[str, Any]] = {}
+            for idx_tag, urls in csv_urls:
+                for u in urls:
+                    try:
+                        rc = s.get(u, timeout=6)
+                        if rc.status_code == 200 and "Symbol" in rc.text[:160]:
+                            for row in csv.DictReader(io.StringIO(rc.text)):
+                                sym = str(row.get("Symbol") or "").strip().upper()
+                                isin = str(row.get("ISIN Code") or "").strip().upper()
+                                if sym and sym not in csv_meta:
+                                    csv_meta[sym] = {"isin": isin, "is_bank": idx_tag == "BANKNIFTY"}
+                                elif sym and idx_tag == "BANKNIFTY":
+                                    csv_meta[sym]["is_bank"] = True
+                            break
+                    except Exception:
+                        continue
+
+            if not csv_meta:
+                return out
+
+            turnover_by_sym: Dict[str, float] = {}
+            upstox_quotes_raw: Dict[str, Dict[str, Any]] = {}
+            isin_to_sym = {m["isin"]: sym for sym, m in csv_meta.items() if m.get("isin")}
+            if isin_to_sym and getattr(settings, "UPSTOX_DATA_TOKEN", ""):
+                try:
+                    inst_param = ",".join(f"NSE_EQ|{isin}" for isin in list(isin_to_sym.keys())[:100])
+                    ru = httpx.get(
+                        "https://api.upstox.com/v2/market-quote/quotes",
+                        params={"symbol": inst_param},
+                        headers={"Accept": "application/json", "Authorization": f"Bearer {settings.UPSTOX_DATA_TOKEN}"},
+                        timeout=8.0,
+                    )
+                    if ru.status_code == 200:
+                        for raw_k, qv in (ru.json().get("data") or {}).items():
+                            sym = str(qv.get("symbol") or raw_k.split(":")[-1] or "").strip().upper()
+                            inst_tok = str(qv.get("instrument_token") or "")
+                            if "|" in inst_tok:
+                                mapped = isin_to_sym.get(inst_tok.split("|")[-1].strip().upper())
+                                if mapped:
+                                    sym = mapped
+                            if sym in csv_meta:
+                                ltp_v = float(qv.get("last_price") or 0.0)
+                                vol_v = float(qv.get("volume") or 0.0)
+                                turnover_by_sym[sym] = ltp_v * vol_v
+                                upstox_quotes_raw[sym] = qv
+                except Exception as ue:
+                    logger.debug(f"Upstox batch turnover ranking skipped: {ue}")
+
+            if turnover_by_sym:
+                total_turn = sum(turnover_by_sym.values()) or 1.0
+                ranked_syms = sorted(
+                    csv_meta.keys(),
+                    key=lambda sm: (turnover_by_sym.get(sm, 0.0), 1 if csv_meta[sm]["is_bank"] else 0),
+                    reverse=True,
+                )[:27]
+                out["symbols"] = ranked_syms
+                out["weights"] = {
+                    sm: round((turnover_by_sym.get(sm, 0.0) / total_turn) * 100.0, 2)
+                    for sm in ranked_syms
+                }
+            else:
+                ranked_syms = sorted(
+                    csv_meta.keys(),
+                    key=lambda sm: (1 if csv_meta[sm]["is_bank"] else 0, sm),
+                    reverse=True,
+                )[:27]
+                eq_wt = round(100.0 / max(1, len(ranked_syms)), 2)
+                out["symbols"] = ranked_syms
+                out["weights"] = {sm: eq_wt for sm in ranked_syms}
+            out["isins"] = {sm: csv_meta[sm]["isin"] for sm in out["symbols"] if csv_meta.get(sm, {}).get("isin")}
+            for sm in out["symbols"]:
+                if sm in upstox_quotes_raw:
+                    tick = self._build_upstox_eq_tick(sm, upstox_quotes_raw[sm], out["weights"].get(sm, 0.0))
+                    if tick:
+                        out["quotes"][sm] = tick
+            out["source"] = "nse_constituents_csv"
+        except Exception as e:
+            logger.debug(f"Dynamic NSE constituent discovery fallback triggered: {e}")
+        return out
+
+    def _build_upstox_eq_tick(self, sym: str, qv: Dict[str, Any], weight: float = 0.0) -> Optional[Dict[str, Any]]:
+        """Normalizes a single Upstox V2 market-quote equity payload into our standard LTP:EQ schema."""
+        ltp = float(qv.get("last_price") or 0.0)
+        if ltp <= 0:
+            return None
+        net_chg = float(qv.get("net_change") or 0.0)
+        ohlc = qv.get("ohlc") or {}
+        prev_close = round(ltp - net_chg, 2) if net_chg != 0.0 else float(ohlc.get("close") or ltp)
+        pct_chg = round((net_chg / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
+        tbq = float(qv.get("total_buy_quantity") or 0.0)
+        tsq = float(qv.get("total_sell_quantity") or 0.0)
+        if tbq > 0 and tsq > 0:
+            imb = round(tbq / tsq, 2)
+        elif tbq > 0:
+            imb = 2.0
+        elif tsq > 0:
+            imb = 0.5
+        else:
+            imb = 1.0
+        return {
+            "symbol": f"EQ:{sym}",
+            "ltp": round(ltp, 2),
+            "close": round(prev_close, 2),
+            "open": round(float(ohlc.get("open") or ltp), 2),
+            "high": round(float(ohlc.get("high") or ltp), 2),
+            "low": round(float(ohlc.get("low") or ltp), 2),
+            "volume": int(float(qv.get("volume") or 0)),
+            "day_change": round(net_chg, 2),
+            "day_change_pct": pct_chg,
+            "tbq": int(tbq),
+            "tsq": int(tsq),
+            "imbalance": imb,
+            "weight": float(weight),
+            "source": "upstox_quote",
+            "timestamp": time.time(),
+        }
+
     def _fetch_groww_heavyweights_sync(self) -> Dict[str, Any]:
-        """Fetches real LTP, volume, change, and bid/ask imbalance for 27 NSE heavyweights via Groww."""
+        """Fetches real LTP, volume, change, and bid/ask imbalance via Upstox batch quotes + Groww fallback."""
+        hw_data: Dict[str, Any] = {}
+        symbols = self.active_heavyweights or HEAVYWEIGHT_SYMBOLS
+
+        # Priority 1: Single batch Upstox quote call using live discovered ISINs (~0.25s for all 27)
+        try:
+            from core.config import settings
+            import httpx
+
+            if self.heavyweight_isins and getattr(settings, "UPSTOX_DATA_TOKEN", ""):
+                isin_map = {self.heavyweight_isins[s]: s for s in symbols if s in self.heavyweight_isins}
+                if isin_map:
+                    inst_param = ",".join(f"NSE_EQ|{isin}" for isin in list(isin_map.keys())[:100])
+                    ru = httpx.get(
+                        "https://api.upstox.com/v2/market-quote/quotes",
+                        params={"symbol": inst_param},
+                        headers={"Accept": "application/json", "Authorization": f"Bearer {settings.UPSTOX_DATA_TOKEN}"},
+                        timeout=6.0,
+                    )
+                    if ru.status_code == 200:
+                        for raw_k, qv in (ru.json().get("data") or {}).items():
+                            sym = str(qv.get("symbol") or raw_k.split(":")[-1] or "").strip().upper()
+                            inst_tok = str(qv.get("instrument_token") or "")
+                            if "|" in inst_tok:
+                                sym = isin_map.get(inst_tok.split("|")[-1].strip().upper(), sym)
+                            if sym in symbols:
+                                tick = self._build_upstox_eq_tick(sym, qv, self.heavyweight_weights.get(sym, 0.0))
+                                if tick:
+                                    hw_data[sym] = tick
+        except Exception as e:
+            logger.debug(f"Upstox batch HW quote fallback to Groww: {e}")
+
+        missing_syms = [sm for sm in symbols if sm not in hw_data]
+        if not missing_syms:
+            return hw_data
+
         from curl_cffi import requests as creq
         s = creq.Session(impersonate="chrome")
-        hw_data: Dict[str, Any] = {}
-        for sym in HEAVYWEIGHT_SYMBOLS:
+        for sym in missing_syms:
             try:
                 r = s.get(
                     f"https://groww.in/v1/api/stocks_data/v1/tr_live_prices/exchange/NSE/segment/CASH/{sym}/latest",
@@ -354,6 +575,7 @@ class LiveMarketPoller:
                         "tbq": int(tbq),
                         "tsq": int(tsq),
                         "imbalance": imb,
+                        "weight": self.heavyweight_weights.get(sym, 0.0),
                         "source": "groww_live",
                         "timestamp": time.time(),
                     }
@@ -721,14 +943,45 @@ class LiveMarketPoller:
                 await self.greeks.calculate_max_pain(f"INDEX:{metric_key}")
                 await self.greeks.calculate_gex(f"INDEX:{metric_key}")
 
-        # 3. Heavyweights (Skip 27 sequential Groww calls when Upstox WS is already streaming heavyweights live)
-        if self._cycle_count == 1 or self._cycle_count % 2 == 0:
-            ws_hw_live = all(
-                await asyncio.gather(
-                    self._is_upstox_ws_fresh("LTP:EQ:HDFCBANK", max_age_sec=15.0),
-                    self._is_upstox_ws_fresh("LTP:EQ:RELIANCE", max_age_sec=15.0),
-                    self._is_upstox_ws_fresh("LTP:EQ:INFY", max_age_sec=15.0),
+        # 3. Dynamic Heavyweights Discovery (refresh constituents & weights every 6 hours from NSE)
+        seeded_quotes = False
+        if (time.time() - self._last_constituents_ts) >= 21600.0:
+            const_data = await asyncio.to_thread(self._fetch_nse_constituents_sync)
+            if const_data.get("symbols"):
+                self.active_heavyweights = const_data["symbols"]
+                self.heavyweight_weights = const_data["weights"]
+                self.heavyweight_isins = const_data.get("isins", {})
+                self._last_constituents_ts = time.time()
+                await redis_db.set_json(
+                    "SYSTEM:HEAVYWEIGHTS",
+                    {
+                        "symbols": self.active_heavyweights,
+                        "weights": self.heavyweight_weights,
+                        "source": const_data.get("source", "nse_dynamic"),
+                        "updated_at": time.time(),
+                    },
                 )
+                quotes_map = const_data.get("quotes") or {}
+                for q_sym, q_tick in quotes_map.items():
+                    eq_key = f"LTP:EQ:{q_sym}"
+                    if not await self._is_upstox_ws_fresh(eq_key, max_age_sec=15.0):
+                        await redis_db.set_json(eq_key, q_tick)
+                        await redis_db.set_json(f"METRIC:IMBALANCE:EQ:{q_sym}", {"ratio": q_tick.get("imbalance", 1.0)})
+                seeded_quotes = len(quotes_map) >= 20
+            elif self._last_constituents_ts == 0.0:
+                self._last_constituents_ts = time.time() - 21000.0  # Retry in ~10m if NSE briefly offline
+                existing_hw = await redis_db.get_json("SYSTEM:HEAVYWEIGHTS")
+                if not existing_hw:
+                    await redis_db.set_json(
+                        "SYSTEM:HEAVYWEIGHTS",
+                        {"symbols": list(HEAVYWEIGHT_SYMBOLS), "weights": {}, "source": "fallback", "updated_at": time.time()},
+                    )
+
+        # Skip redundant equity HTTP polling when just seeded cleanly or Upstox WS is active
+        if (not seeded_quotes) and (self._cycle_count == 1 or self._cycle_count % 2 == 0):
+            probe_syms = (self.active_heavyweights or HEAVYWEIGHT_SYMBOLS)[:3]
+            ws_hw_live = all(
+                await asyncio.gather(*(self._is_upstox_ws_fresh(f"LTP:EQ:{ps}", max_age_sec=15.0) for ps in probe_syms))
             )
             if not ws_hw_live:
                 hw_map = await asyncio.to_thread(self._fetch_groww_heavyweights_sync)
