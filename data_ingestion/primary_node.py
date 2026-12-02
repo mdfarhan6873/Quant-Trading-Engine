@@ -189,8 +189,9 @@ class TokenManager:
         search_target = index_name.strip().upper()
         today_str = datetime.datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%Y-%m-%d")
 
-        if not hasattr(self, "_opt_index_cache") or self._opt_index_cache is None:
+        if not hasattr(self, "_opt_index_cache") or self._opt_index_cache is None or getattr(self, "_opt_index_cache_date", "") != today_str:
             self._opt_index_cache = {}
+            self._opt_index_cache_date = today_str
             reader = csv.DictReader(io.StringIO(self.csv_data))
             for row in reader:
                 if row.get("exchange") == "NSE_FO" and row.get("instrument_type") == "OPTIDX":
@@ -207,7 +208,7 @@ class TokenManager:
                     ot = row.get("option_type", "").strip().upper()
                     self._opt_index_cache.setdefault((nm, st, ot), []).append((exp_iso, row.get("instrument_key", "")))
 
-        candidates = self._opt_index_cache.get((search_target, float(strike), opt_type.upper()), [])
+        candidates = [c for c in self._opt_index_cache.get((search_target, float(strike), opt_type.upper()), []) if c[0] >= today_str]
         if candidates:
             candidates.sort(key=lambda x: x[0])
             exp_iso, front_key = candidates[0]

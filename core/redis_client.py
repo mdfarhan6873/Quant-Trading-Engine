@@ -100,6 +100,7 @@ class RedisManager:
     def __init__(self):
         self.redis_pool = None
         self._live_redis = None
+        self._pubsub_redis = None
         self._mem_store: dict = {}
         self._mem_pubsub_bus: dict = {}
         self.redis = _RedisShim(self)
@@ -109,7 +110,7 @@ class RedisManager:
         return self._live_redis is not None
 
     async def connect(self):
-        """Initializes the connection pool to Docker Redis."""
+        """Initializes the connection pool to Docker Redis plus dedicated non-timeout Pub/Sub client."""
         try:
             self.redis_pool = redis.ConnectionPool(
                 host=settings.REDIS_HOST,
@@ -122,9 +123,24 @@ class RedisManager:
             r = redis.Redis(connection_pool=self.redis_pool)
             await r.ping()
             self._live_redis = r
+            self._pubsub_redis = redis.Redis(
+                host=settings.REDIS_HOST,
+                port=settings.REDIS_PORT,
+                db=settings.REDIS_DB,
+                decode_responses=True,
+                socket_connect_timeout=2.0,
+                socket_timeout=None,
+                health_check_interval=30,
+            )
             logger.info("Successfully connected to Docker Redis.")
         except Exception as e:
             self._live_redis = None
+            if self._pubsub_redis:
+                try:
+                    await self._pubsub_redis.aclose()
+                except Exception:
+                    pass
+                self._pubsub_redis = None
             if self.redis_pool:
                 try:
                     await self.redis_pool.disconnect()
@@ -135,8 +151,14 @@ class RedisManager:
             raise
 
     async def close(self):
-        """Closes the Redis connection pool."""
+        """Closes the Redis connection pool and Pub/Sub client."""
         self._live_redis = None
+        if self._pubsub_redis:
+            try:
+                await self._pubsub_redis.aclose()
+            except Exception:
+                pass
+            self._pubsub_redis = None
         if self.redis_pool:
             await self.redis_pool.disconnect()
             self.redis_pool = None
@@ -205,7 +227,9 @@ class RedisManager:
                 pass
 
     def get_subscriber(self):
-        """Returns a Pub/Sub object for listening to channels."""
+        """Returns a dedicated socket_timeout=None Pub/Sub object for long-lived channel listening."""
+        if self._pubsub_redis is not None:
+            return self._pubsub_redis.pubsub()
         if self._live_redis is not None:
             return self._live_redis.pubsub()
         return _InMemoryPubSub(self._mem_pubsub_bus)

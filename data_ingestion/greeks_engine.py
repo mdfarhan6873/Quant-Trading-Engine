@@ -30,10 +30,12 @@ class GreeksEngine:
         expiry_dt = None
 
         if expiry_str:
+            today_ist = now.date()
             for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y"):
                 try:
                     d = datetime.datetime.strptime(expiry_str.strip()[:11], fmt).date()
-                    expiry_dt = self.tz.localize(datetime.datetime.combine(d, datetime.time(15, 40)))
+                    if d >= today_ist:
+                        expiry_dt = self.tz.localize(datetime.datetime.combine(d, datetime.time(15, 40)))
                     break
                 except Exception:
                     continue
@@ -264,42 +266,62 @@ class GreeksEngine:
             await asyncio.sleep(5)
 
     async def run(self):
-        """Listens to TICK_STREAM and solves Black-Scholes Greeks in real time."""
+        """Listens to TICK_STREAM with automatic Pub/Sub reconnect recovery and solves Black-Scholes Greeks."""
         self.is_running = True
         logger.info("Greeks Engine (Fast Loop) Started.")
 
-        pubsub = redis_db.get_subscriber()
-        if not pubsub:
-            return
+        agg_task = asyncio.create_task(self.periodic_aggregations())
+        try:
+            while self.is_running:
+                pubsub = redis_db.get_subscriber()
+                if not pubsub:
+                    await asyncio.sleep(2.0)
+                    continue
 
-        await pubsub.subscribe("TICK_STREAM")
-        asyncio.create_task(self.periodic_aggregations())
-
-        async for message in pubsub.listen():
-            if not self.is_running:
-                break
-            if message["type"] == "message":
                 try:
-                    tick_data = json.loads(message["data"])
-                    symbol = tick_data.get("symbol", "")
-                    if symbol.startswith("OPT:NIFTY:") or symbol.startswith("OPT:BANKNIFTY:"):
-                        prefix = "NIFTY" if symbol.startswith("OPT:NIFTY:") else "BANKNIFTY"
-                        index_sym = "INDEX:NIFTY50" if prefix == "NIFTY" else "INDEX:NIFTYBANK"
-                        spot_str = await redis_db.redis.get(f"LTP:{index_sym}")
-                        if spot_str:
-                            spot_price = float(json.loads(spot_str).get("ltp", 0.0) or 0.0)
-                            if spot_price > 0:
-                                exp_str = tick_data.get("expiry_date") or ""
-                                if not exp_str:
-                                    exp_obj = await redis_db.get_json(f"SYSTEM:EXPIRY:{prefix}")
-                                    exp_str = exp_obj.get("expiry_date", "") if exp_obj else ""
-                                dte = self.compute_dte_from_date(exp_str)
-                                await self.calculate_greeks(
-                                    symbol,
-                                    float(tick_data.get("ltp", 0.0) or 0.0),
-                                    spot_price,
-                                    dte,
-                                    float(tick_data.get("iv", 0.0) or 0.0),
-                                )
-                except Exception:
-                    pass
+                    await pubsub.subscribe("TICK_STREAM")
+                    async for message in pubsub.listen():
+                        if not self.is_running:
+                            break
+                        if message.get("type") == "message":
+                            try:
+                                tick_data = json.loads(message["data"])
+                                symbol = tick_data.get("symbol", "")
+                                if symbol.startswith("OPT:NIFTY:") or symbol.startswith("OPT:BANKNIFTY:"):
+                                    prefix = "NIFTY" if symbol.startswith("OPT:NIFTY:") else "BANKNIFTY"
+                                    index_sym = "INDEX:NIFTY50" if prefix == "NIFTY" else "INDEX:NIFTYBANK"
+                                    spot_str = await redis_db.redis.get(f"LTP:{index_sym}")
+                                    if spot_str:
+                                        spot_price = float(json.loads(spot_str).get("ltp", 0.0) or 0.0)
+                                        if spot_price > 0:
+                                            exp_str = tick_data.get("expiry_date") or ""
+                                            if not exp_str:
+                                                exp_obj = await redis_db.get_json(f"SYSTEM:EXPIRY:{prefix}")
+                                                exp_str = exp_obj.get("expiry_date", "") if exp_obj else ""
+                                            dte = self.compute_dte_from_date(exp_str)
+                                            await self.calculate_greeks(
+                                                symbol,
+                                                float(tick_data.get("ltp", 0.0) or 0.0),
+                                                spot_price,
+                                                dte,
+                                                float(tick_data.get("iv", 0.0) or 0.0),
+                                            )
+                            except Exception:
+                                pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    if self.is_running:
+                        logger.warning(f"Greeks TICK_STREAM listener interrupted ({e}); reconnecting in 1s...")
+                        await asyncio.sleep(1.0)
+                finally:
+                    close_fn = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
+                    if close_fn:
+                        try:
+                            res = close_fn()
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception:
+                            pass
+        finally:
+            agg_task.cancel()

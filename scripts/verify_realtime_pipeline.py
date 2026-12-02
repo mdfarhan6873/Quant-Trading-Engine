@@ -287,6 +287,17 @@ def run_offline_unit_checks():
         assert st_rev["short_term_regime"] == "BULLISH_REVERSAL_SCALP", f"Expected BULLISH_REVERSAL_SCALP: {st_rev}"
         assert st_rev["momentum_5m_pts"] >= 22.0 and st_rev["momentum_15m_pts"] >= 35.0 and st_rev["runway_to_vwap_pts"] >= 50.0
 
+        # Steady staircase uptrend (+85pt off low, EMA9 > EMA21, 5m +6, 15m +22) must classify as BULLISH_TREND_GRIND (not RANGE_CHOP)
+        grind_bars = [
+            {"timestamp": base_ts + i * 60, "open": 25620.0 - i * 1.2, "high": 25625.0 - i * 1.2, "low": 25615.0 - i * 1.2, "close": 25618.0 - i * 1.2}
+            for i in range(60)
+        ] + [
+            {"timestamp": base_ts + (60 + j) * 60, "open": 25548.0 + j * 1.4, "high": 25552.0 + j * 1.4, "low": 25546.0 + j * 1.4, "close": 25550.0 + j * 1.4}
+            for j in range(65)
+        ]
+        st_grind = compute_short_term_technicals(grind_bars, spot=25640.0, vwap=25750.0, pdh=25810.0, pdl=25500.0)
+        assert st_grind["short_term_regime"] == "BULLISH_TREND_GRIND", f"Expected BULLISH_TREND_GRIND: {st_grind}"
+
         weighted_state = dict(sample_state)
         weighted_state["heavyweights"] = {
             f"LOWWT{i}": {"ltp": 100.0, "day_change_pct": -0.1, "weight": 0.5, "imbalance": 1.0} for i in range(8)
@@ -337,7 +348,37 @@ def run_offline_unit_checks():
         assert batch_vals == [{"val": 1}, {"val": 2}, None], f"Bad mget_json output: {batch_vals}"
         lc._mark_rate_limited("gemini", default_secs=60.0)
         assert lc._is_provider_cooling("gemini") is True and lc._is_provider_cooling("groq") is False
-        print("  Situational session engine, QuantIntel, 5m resampling, mget_json & LLM rate-limit cooldown verified cleanly")
+
+        # TokenRouter automatic backup key failover on HTTP 429 limit reached
+        lc_failover = LLMClient()
+        lc_failover.tokenrouter_keys = ["test-tr-key-1", "test-tr-key-2"]
+        lc_failover.tokenrouter_key = "test-tr-key-1"
+        lc_failover.groq_key = ""
+        lc_failover.gemini_key = ""
+        lc_failover.openrouter_key = ""
+        lc_failover.cerebras_key = ""
+        lc_failover.anthropic_key = ""
+        lc_failover.ollama_base_url = ""
+        seen_keys = []
+
+        async def _fake_tr_call(provider_name, url, api_key, model, system_prompt, user_content, extra_headers=None, defer_error_status=False):
+            seen_keys.append(api_key)
+            if api_key == "test-tr-key-1":
+                lc_failover._last_http_meta[provider_name] = {"status_code": 429, "wait_sec": 90.0, "err_txt": "429", "latency_ms": 100.0}
+                return None
+            lc_failover.provider_status[provider_name].update({"status": "OK", "last_error": None, "latency_ms": 110.0})
+            return {"action": "OBSERVE", "direction": "NEUTRAL", "setup": "TEST_FAILOVER", "symbol": "", "lots": 0, "confidence": 65, "reason": "Backup key OK"}
+
+        lc_failover._call_openai_compatible = _fake_tr_call
+        tr_res = await lc_failover._call_tokenrouter("sys", "usr")
+        assert tr_res is not None and seen_keys == ["test-tr-key-1", "test-tr-key-2"], f"Expected instant failover to key#2: {seen_keys}, {tr_res}"
+        assert lc_failover._tokenrouter_active_slot == 1 and lc_failover.provider_status["tokenrouter"]["active_key_slot"] == "2/2"
+        assert not lc_failover._is_provider_cooling("tokenrouter"), "Provider must stay ready while backup key succeeds"
+
+        # Stale past expiry guard: yesterday's date must NEVER yield 0-DTE 0.005 when current date is later
+        g_guard = GreeksEngine()
+        assert g_guard.compute_dte_from_date("2020-01-01") > 0.05, "Stale past expiry should fall back instead of 0.005 false 0-DTE"
+        print("  Situational session engine, QuantIntel, 5m resampling, mget_json, TokenRouter failover & expiry guard verified cleanly")
 
         # OrderflowEngine CVD reconnect/source-mismatch regression check
         oe = OrderflowEngine()

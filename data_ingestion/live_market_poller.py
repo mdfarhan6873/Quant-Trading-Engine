@@ -200,6 +200,7 @@ class LiveMarketPoller:
             s = self._get_nse_session()
 
             # 1. Fetch Futures & contract overview via NextApi
+            today_ist = datetime.datetime.now(self.tz).date()
             r_deriv = s.get(
                 f"https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolDerivativesData&symbol={index_name}",
                 headers={"Referer": "https://www.nseindia.com/option-chain"},
@@ -207,7 +208,11 @@ class LiveMarketPoller:
             )
             if r_deriv.status_code == 200:
                 items = r_deriv.json().get("data", [])
-                futs = [x for x in items if x.get("instrumentType") == "FUTIDX"]
+                futs = [
+                    x for x in items
+                    if x.get("instrumentType") == "FUTIDX"
+                    and self._parse_nse_expiry(x.get("expiryDate", "")) >= today_ist
+                ]
                 if futs:
                     futs.sort(key=lambda x: self._parse_nse_expiry(x.get("expiryDate", "")))
                     front = futs[0]
@@ -240,7 +245,11 @@ class LiveMarketPoller:
                         "timestamp": time.time(),
                     }
 
-            # 2. Fetch Nearest Expiry from contract-info & Option Chain V3 (has Bid/Ask + IV + OI + ΔOI!)
+            # 2. Fetch Nearest Active Expiry from contract-info & Option Chain V3 (never cache expired dates!)
+            cached_exp = self._expiry_cache.get(index_name, "")
+            if cached_exp and self._parse_nse_expiry(cached_exp) < today_ist:
+                self._expiry_cache.pop(index_name, None)
+
             if index_name not in self._expiry_cache:
                 r_info = s.get(
                     f"https://www.nseindia.com/api/option-chain-contract-info?symbol={index_name}",
@@ -249,11 +258,15 @@ class LiveMarketPoller:
                 )
                 if r_info.status_code == 200:
                     expiries = r_info.json().get("expiryDates", [])
-                    if expiries:
-                        self._expiry_cache[index_name] = expiries[0]
+                    active_exps = sorted(
+                        [e for e in expiries if self._parse_nse_expiry(e) >= today_ist],
+                        key=self._parse_nse_expiry,
+                    )
+                    if active_exps:
+                        self._expiry_cache[index_name] = active_exps[0]
 
             nearest_expiry = self._expiry_cache.get(index_name, "")
-            if nearest_expiry:
+            if nearest_expiry and self._parse_nse_expiry(nearest_expiry) >= today_ist:
                 result["expiry"] = nearest_expiry
                 r_oc = s.get(
                     f"https://www.nseindia.com/api/option-chain-v3?type=Indices&symbol={index_name}&expiry={nearest_expiry}",
@@ -989,11 +1002,12 @@ class LiveMarketPoller:
         vix_spot_val = float((indices.get("INDEX:INDIAVIX") or vix_cached or {}).get("ltp") or 0.0)
 
         # 2. Futures + Option Chain + Vollib Greeks (throttled when Upstox WS is streaming cleanly)
+        today_ist = datetime.datetime.now(self.tz).date()
         if nse_ready and (now_ts - self._last_nse_oc_ts) >= oc_interval:
             self._last_nse_oc_ts = now_ts
             for idx_name, spot_val in (("NIFTY", nifty_spot), ("BANKNIFTY", bank_spot)):
                 deriv = await asyncio.to_thread(self._fetch_nse_derivatives_sync, idx_name, spot_val)
-                if deriv.get("expiry"):
+                if deriv.get("expiry") and self._parse_nse_expiry(deriv["expiry"]) >= today_ist:
                     await redis_db.set_json(f"SYSTEM:EXPIRY:{idx_name}", {"expiry_date": deriv["expiry"]})
                 await redis_db.redis.set(f"SYSTEM:LOT:{idx_name}", str(deriv.get("lot_size", 65)))
 
@@ -1001,13 +1015,13 @@ class LiveMarketPoller:
 
                 fut = deriv.get("futures")
                 if fut:
-                    if fut.get("expiry_date"):
+                    if fut.get("expiry_date") and self._parse_nse_expiry(fut["expiry_date"]) >= today_ist:
                         await redis_db.set_json(f"SYSTEM:FUT_EXPIRY:{idx_name}", {"expiry_date": fut["expiry_date"]})
                     fut_key = f"LTP:{fut['symbol']}"
                     if not await self._is_upstox_ws_fresh(fut_key):
                         await redis_db.set_json(fut_key, fut)
                         if fut.get("vwap", 0) > 0:
-                            await redis_db.set_json(f"METRIC:VWAP:{metric_key}", {"vwap": fut["vwap"]})
+                            await redis_db.set_json(f"METRIC:VWAP:{metric_key}", {"vwap": fut["vwap"], "updated_at": now_ts})
 
                         prev_f = self._prev_fut_state.get(metric_key)
                         if prev_f:
@@ -1017,7 +1031,7 @@ class LiveMarketPoller:
                                 cur_cvd = int(existing_cvd.get("cvd", self._cvd_state[metric_key])) if existing_cvd else self._cvd_state[metric_key]
                                 direction = 1 if fut["ltp"] > prev_f["ltp"] else (-1 if fut["ltp"] < prev_f["ltp"] else 0)
                                 self._cvd_state[metric_key] = cur_cvd + (direction * dv)
-                                await redis_db.set_json(f"METRIC:CVD:{metric_key}", {"cvd": self._cvd_state[metric_key]})
+                                await redis_db.set_json(f"METRIC:CVD:{metric_key}", {"cvd": self._cvd_state[metric_key], "updated_at": now_ts})
                         self._prev_fut_state[metric_key] = {"ltp": fut["ltp"], "volume": fut["volume"]}
 
                 opts = deriv.get("options", [])
@@ -1043,6 +1057,36 @@ class LiveMarketPoller:
                     await self.greeks.calculate_pcr(f"INDEX:{metric_key}")
                     await self.greeks.calculate_max_pain(f"INDEX:{metric_key}")
                     await self.greeks.calculate_gex(f"INDEX:{metric_key}")
+
+        # 2.5 Zero-network Redis Watchdog: if OrderflowEngine lags while Upstox WS futures stream is live,
+        # keep METRIC:VWAP & METRIC:CVD advancing monotonically from live LTP:FUT:*:CURR ticks.
+        for idx_name, metric_key in (("NIFTY", "NIFTY50"), ("BANKNIFTY", "BANKNIFTY")):
+            fut_live = await redis_db.get_json(f"LTP:FUT:{idx_name}:CURR")
+            if not fut_live or not fut_live.get("ltp"):
+                continue
+            fut_ts = float(fut_live.get("timestamp") or 0.0)
+            vwap_val = float(fut_live.get("vwap") or 0.0)
+            if vwap_val > 0:
+                vwap_doc = await redis_db.get_json(f"METRIC:VWAP:{metric_key}") or {}
+                vwap_ts = float(vwap_doc.get("updated_at") or 0.0)
+                if fut_ts > vwap_ts + 10.0 or not vwap_doc.get("vwap"):
+                    await redis_db.set_json(f"METRIC:VWAP:{metric_key}", {"vwap": round(vwap_val, 2), "updated_at": fut_ts or now_ts})
+
+            cvd_doc = await redis_db.get_json(f"METRIC:CVD:{metric_key}") or {}
+            cvd_age = now_ts - float(cvd_doc.get("updated_at") or 0.0)
+            fut_vol = int(fut_live.get("volume") or 0)
+            fut_ltp = float(fut_live.get("ltp") or 0.0)
+            if cvd_age > 12.0 and fut_vol > 0:
+                prev_f = self._prev_fut_state.get(metric_key)
+                if prev_f:
+                    dv = fut_vol - int(prev_f.get("volume", fut_vol))
+                    if 0 < dv <= 500000:
+                        base_cvd = int(cvd_doc.get("cvd", self._cvd_state[metric_key]))
+                        direction = 1 if fut_ltp > float(prev_f["ltp"]) else (-1 if fut_ltp < float(prev_f["ltp"]) else 0)
+                        if direction != 0:
+                            self._cvd_state[metric_key] = base_cvd + (direction * dv)
+                            await redis_db.set_json(f"METRIC:CVD:{metric_key}", {"cvd": int(self._cvd_state[metric_key]), "updated_at": now_ts})
+                self._prev_fut_state[metric_key] = {"ltp": fut_ltp, "volume": fut_vol}
 
         # 3. Dynamic Heavyweights Discovery (refresh constituents & weights every 6 hours from NSE)
         seeded_quotes = False

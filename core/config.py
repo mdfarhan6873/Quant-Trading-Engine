@@ -39,6 +39,8 @@ class Config:
 
     # LLM Providers (Paid & Free Tiers + Local Ollama)
     TOKENROUTER_API_KEY = os.getenv("TOKENROUTER_API_KEY", "")
+    TOKENROUTER_API_KEY_2 = os.getenv("TOKENROUTER_API_KEY_2", "")
+    TOKENROUTER_API_KEYS = os.getenv("TOKENROUTER_API_KEYS", "")
     TOKENROUTER_BASE_URL = os.getenv("TOKENROUTER_BASE_URL", "https://api.tokenrouter.com/v1")
     TOKENROUTER_MODEL = os.getenv("TOKENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017-free")
     TOKENROUTER_FALLBACK_MODEL = os.getenv("TOKENROUTER_FALLBACK_MODEL", "")

@@ -27,7 +27,11 @@ class LLMClient:
     """
 
     def __init__(self):
-        self.tokenrouter_key = (getattr(settings, "TOKENROUTER_API_KEY", "") or "").strip()
+        self.tokenrouter_keys: List[str] = self._collect_tokenrouter_keys()
+        self.tokenrouter_key = self.tokenrouter_keys[0] if self.tokenrouter_keys else ""
+        self._tokenrouter_key_cooldowns: Dict[int, float] = {}
+        self._tokenrouter_active_slot: int = 0
+        self._last_http_meta: Dict[str, Dict[str, Any]] = {}
         self.tokenrouter_base_url = (
             getattr(settings, "TOKENROUTER_BASE_URL", "https://api.tokenrouter.com/v1") or "https://api.tokenrouter.com/v1"
         ).strip().rstrip("/")
@@ -51,6 +55,26 @@ class LLMClient:
         self._rate_limit_until: Dict[str, float] = {}
         self.provider_status: Dict[str, Dict[str, Any]] = self._init_provider_status()
 
+    @staticmethod
+    def _collect_tokenrouter_keys() -> List[str]:
+        """Collects ordered, deduplicated TokenRouter API keys from primary, secondary, and CSV env settings."""
+        raw_candidates: List[str] = []
+        for attr in ("TOKENROUTER_API_KEY", "TOKENROUTER_API_KEY_2"):
+            val = (getattr(settings, attr, "") or "").strip()
+            if val:
+                raw_candidates.append(val)
+        csv_keys = (getattr(settings, "TOKENROUTER_API_KEYS", "") or "").strip()
+        if csv_keys:
+            for item in csv_keys.split(","):
+                item_s = item.strip()
+                if item_s:
+                    raw_candidates.append(item_s)
+        deduped: List[str] = []
+        for k in raw_candidates:
+            if k not in deduped:
+                deduped.append(k)
+        return deduped
+
     def _is_provider_cooling(self, provider: str) -> bool:
         return time.time() < float(self._rate_limit_until.get(provider, 0.0) or 0.0)
 
@@ -73,10 +97,12 @@ class LLMClient:
 
         return {
             "tokenrouter": {
-                "configured": bool(self.tokenrouter_key),
+                "configured": bool(self.tokenrouter_keys or self.tokenrouter_key),
+                "key_slots": len(self.tokenrouter_keys) if self.tokenrouter_keys else (1 if self.tokenrouter_key else 0),
+                "active_key_slot": f"1/{max(1, len(self.tokenrouter_keys))}" if (self.tokenrouter_keys or self.tokenrouter_key) else None,
                 "free_tier": True,
                 "model": self.tokenrouter_model,
-                "status": "READY" if self.tokenrouter_key else "NOT_CONFIGURED",
+                "status": "READY" if (self.tokenrouter_keys or self.tokenrouter_key) else "NOT_CONFIGURED",
                 "last_error": None,
                 "latency_ms": None,
             },
@@ -137,7 +163,7 @@ class LLMClient:
         return self._client
 
     def has_any_cloud_key(self) -> bool:
-        return any(bool(k) for k in (self.tokenrouter_key, self.groq_key, self.gemini_key, self.openrouter_key, self.cerebras_key, self.anthropic_key))
+        return any(bool(k) for k in (self.tokenrouter_keys or self.tokenrouter_key, self.groq_key, self.gemini_key, self.openrouter_key, self.cerebras_key, self.anthropic_key))
 
     async def publish_status(self):
         """Persists LLM provider health & actionable setup guidance to SYSTEM:LLM_STATUS in Redis."""
@@ -209,7 +235,7 @@ class LLMClient:
             user_content = market_state_json
 
         tasks: List[tuple[str, Any]] = []
-        if self.tokenrouter_key and not self._is_provider_cooling("tokenrouter"):
+        if (self.tokenrouter_keys or self.tokenrouter_key) and not self._is_provider_cooling("tokenrouter"):
             tasks.append(("tokenrouter", self._call_tokenrouter(system_prompt, user_content)))
         if self.groq_key and not self._is_provider_cooling("groq"):
             tasks.append((
@@ -539,26 +565,89 @@ class LLMClient:
         return decision
 
     async def _call_tokenrouter(self, system_prompt: str, user_content: str) -> Optional[Dict[str, Any]]:
-        """Calls TokenRouter OpenAI-compatible free models with automatic fallback to secondary allowed model."""
+        """
+        Calls TokenRouter OpenAI-compatible free models with automatic failover across:
+        1) Configured API keys (primary -> secondary on HTTP 429 limit / 401 / 403), and
+        2) Optional secondary allowed model.
+        """
+        keys = list(self.tokenrouter_keys)
+        if self.tokenrouter_key and self.tokenrouter_key not in keys:
+            keys.insert(0, self.tokenrouter_key)
+        if not keys:
+            return None
+
         url = f"{self.tokenrouter_base_url}/chat/completions"
         models = [self.tokenrouter_model]
         if self.tokenrouter_fallback_model and self.tokenrouter_fallback_model not in models:
             models.append(self.tokenrouter_fallback_model)
 
-        for model_name in models:
-            self.provider_status["tokenrouter"]["model"] = model_name
-            res = await self._call_openai_compatible(
-                "tokenrouter",
-                url,
-                self.tokenrouter_key,
-                model_name,
-                system_prompt,
-                user_content,
-            )
-            if isinstance(res, dict):
-                return res
-            if self.provider_status["tokenrouter"].get("status") == "AUTH_ERROR":
-                return None
+        now_ts = time.time()
+        n_keys = len(keys)
+        slot_order = [(self._tokenrouter_active_slot + offset) % n_keys for offset in range(n_keys)]
+        active_slots = [idx for idx in slot_order if now_ts >= float(self._tokenrouter_key_cooldowns.get(idx, 0.0) or 0.0)]
+        if not active_slots:
+            active_slots = slot_order
+
+        all_rate_limited = True
+        earliest_resume = float("inf")
+
+        for slot_idx in active_slots:
+            api_key = keys[slot_idx]
+            for model_name in models:
+                self.provider_status["tokenrouter"]["model"] = model_name
+                self.provider_status["tokenrouter"]["active_key_slot"] = f"{slot_idx + 1}/{n_keys}"
+                res = await self._call_openai_compatible(
+                    "tokenrouter",
+                    url,
+                    api_key,
+                    model_name,
+                    system_prompt,
+                    user_content,
+                    defer_error_status=(n_keys > 1),
+                )
+                if isinstance(res, dict):
+                    self._tokenrouter_active_slot = slot_idx
+                    return res
+
+                meta = self._last_http_meta.get("tokenrouter") or {}
+                code = int(meta.get("status_code") or 0)
+                if code == 429:
+                    wait_sec = float(meta.get("wait_sec") or 90.0)
+                    cd_until = time.time() + wait_sec
+                    self._tokenrouter_key_cooldowns[slot_idx] = cd_until
+                    earliest_resume = min(earliest_resume, cd_until)
+                    if n_keys > 1 and slot_idx != active_slots[-1]:
+                        logger.warning(
+                            f"TOKENROUTER key#{slot_idx + 1}/{n_keys} rate/limit reached (429): automatically shifting to next backup key..."
+                        )
+                    break  # Move immediately to next backup key for this cycle
+                elif code in (401, 403):
+                    all_rate_limited = False
+                    self._tokenrouter_key_cooldowns[slot_idx] = time.time() + 300.0
+                    logger.warning(
+                        f"TOKENROUTER key#{slot_idx + 1}/{n_keys} auth rejected ({code}): shifting to next backup key..."
+                    )
+                    break
+                else:
+                    all_rate_limited = False
+
+        # All available keys exhausted or failed this cycle -> apply final status/cooldown cleanly
+        if all_rate_limited and n_keys > 0:
+            cd_target = earliest_resume if earliest_resume < float("inf") else (time.time() + 90.0)
+            wait_secs = max(15.0, cd_target - time.time())
+            self._rate_limit_until["tokenrouter"] = time.time() + wait_secs
+            self.provider_status["tokenrouter"].update({
+                "status": "RATE_LIMITED",
+                "last_error": f"HTTP 429 rate/token limit reached across all {n_keys} TokenRouter keys (cooling down {int(wait_secs)}s)",
+            })
+            logger.warning(f"TOKENROUTER: all {n_keys} keys rate-limited (429); cooling down for {int(wait_secs)}s.")
+        elif n_keys > 1 and self._last_http_meta.get("tokenrouter"):
+            meta = self._last_http_meta["tokenrouter"]
+            self.provider_status["tokenrouter"].update({
+                "status": "AUTH_ERROR" if int(meta.get("status_code") or 0) in (401, 403) else "ERROR",
+                "last_error": meta.get("err_txt") or "All TokenRouter keys failed this cycle",
+                "latency_ms": meta.get("latency_ms"),
+            })
         return None
 
     async def _call_openai_compatible(
@@ -570,6 +659,7 @@ class LLMClient:
         system_prompt: str,
         user_content: str,
         extra_headers: Optional[Dict[str, str]] = None,
+        defer_error_status: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Shared caller for OpenAI-compatible free/paid endpoints (TokenRouter, Groq, OpenRouter, Cerebras)."""
         headers = {
@@ -618,6 +708,7 @@ class LLMClient:
                 message = data["choices"][0]["message"]
                 text_response = message.get("content") or message.get("reasoning_content") or ""
                 parsed = self._parse_json(text_response)
+                self._last_http_meta[provider_name] = {"status_code": 200, "latency_ms": latency_ms}
                 self.provider_status[provider_name].update({
                     "model": model,
                     "status": "OK" if parsed else "PARSE_ERROR",
@@ -627,36 +718,51 @@ class LLMClient:
                 return parsed
             elif response.status_code in (401, 403):
                 err_txt = response.text[:260]
-                self.provider_status[provider_name].update({
-                    "status": "AUTH_ERROR",
-                    "last_error": f"HTTP {response.status_code}: {err_txt}",
-                    "latency_ms": latency_ms,
-                })
+                self._last_http_meta[provider_name] = {"status_code": response.status_code, "err_txt": f"HTTP {response.status_code}: {err_txt}", "latency_ms": latency_ms}
+                if not defer_error_status:
+                    self.provider_status[provider_name].update({
+                        "status": "AUTH_ERROR",
+                        "last_error": f"HTTP {response.status_code}: {err_txt}",
+                        "latency_ms": latency_ms,
+                    })
                 logger.error(f"{provider_name.upper()} Auth Error ({response.status_code}): {err_txt}")
                 return None
             elif response.status_code == 429:
-                self._mark_rate_limited(provider_name, response)
-                self.provider_status[provider_name].update({
-                    "status": "RATE_LIMITED",
-                    "last_error": "HTTP 429 rate/token limit reached (cooling down)",
-                    "latency_ms": latency_ms,
-                })
+                raw_ra = response.headers.get("retry-after") or response.headers.get("Retry-After")
+                wait_sec = 90.0
+                if raw_ra:
+                    try:
+                        wait_sec = max(15.0, min(300.0, float(raw_ra)))
+                    except Exception:
+                        wait_sec = 90.0
+                self._last_http_meta[provider_name] = {"status_code": 429, "wait_sec": wait_sec, "err_txt": "HTTP 429 rate/token limit reached", "latency_ms": latency_ms}
+                if not defer_error_status:
+                    self._mark_rate_limited(provider_name, response)
+                    self.provider_status[provider_name].update({
+                        "status": "RATE_LIMITED",
+                        "last_error": "HTTP 429 rate/token limit reached (cooling down)",
+                        "latency_ms": latency_ms,
+                    })
                 return None
             else:
                 err_txt = response.text[:260]
-                self.provider_status[provider_name].update({
-                    "status": "ERROR",
-                    "last_error": f"HTTP {response.status_code}: {err_txt}",
-                    "latency_ms": latency_ms,
-                })
+                self._last_http_meta[provider_name] = {"status_code": response.status_code, "err_txt": f"HTTP {response.status_code}: {err_txt}", "latency_ms": latency_ms}
+                if not defer_error_status:
+                    self.provider_status[provider_name].update({
+                        "status": "ERROR",
+                        "last_error": f"HTTP {response.status_code}: {err_txt}",
+                        "latency_ms": latency_ms,
+                    })
                 logger.error(f"{provider_name.upper()} Error ({response.status_code}): {err_txt}")
                 return None
         except Exception as e:
             err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            self.provider_status[provider_name].update({
-                "status": "UNAVAILABLE",
-                "last_error": err_msg[:260],
-            })
+            self._last_http_meta[provider_name] = {"status_code": 0, "err_txt": err_msg[:260]}
+            if not defer_error_status:
+                self.provider_status[provider_name].update({
+                    "status": "UNAVAILABLE",
+                    "last_error": err_msg[:260],
+                })
             logger.error(f"{provider_name.upper()} Request Failed: {err_msg}")
             return None
 

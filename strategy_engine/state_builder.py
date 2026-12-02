@@ -380,10 +380,14 @@ def compute_short_term_technicals(
         st_regime = "BULLISH_REVERSAL_SCALP"
     elif (mom_5m >= 20.0 or mom_15m >= 35.0) and above_ema9:
         st_regime = "BULLISH_IMPULSE"
+    elif ema_cross == "BULLISH" and above_ema9 and mom_15m >= 12.0 and mom_5m >= 2.0 and (bounce_from_day_low >= 65.0 or bounce_30m_low >= 35.0):
+        st_regime = "BULLISH_TREND_GRIND"
     elif (mom_5m <= -22.0 or mom_15m <= -35.0) and drop_30m_high >= 35.0 and below_ema9 and runway_to_vwap <= -35.0:
         st_regime = "BEARISH_REJECTION_SCALP"
     elif (mom_5m <= -20.0 or mom_15m <= -35.0) and below_ema9:
         st_regime = "BEARISH_IMPULSE"
+    elif ema_cross == "BEARISH" and below_ema9 and mom_15m <= -12.0 and mom_5m <= -2.0 and (drop_from_day_high >= 65.0 or drop_30m_high >= 35.0):
+        st_regime = "BEARISH_TREND_GRIND"
     else:
         st_regime = "RANGE_CHOP"
 
@@ -517,6 +521,8 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
         playbook = "SHORT_GAMMA_TREND_CASCADE"
     elif st_regime in ("BULLISH_REVERSAL_SCALP", "BEARISH_REJECTION_SCALP") and pin_risk != "HIGH":
         playbook = "SCALP_REVERSAL_WITH_FLOW"
+    elif st_regime in ("BULLISH_TREND_GRIND", "BEARISH_TREND_GRIND") and abs(dcvd) > 0 and pin_risk != "HIGH":
+        playbook = "TREND_GRIND_CONTINUATION"
     elif gamma_regime == "LONG_GAMMA_PIN" and oi_flow_bias == "STRADDLE_WRITING_PIN":
         playbook = "MEAN_REVERT_RANGE_FADE"
     elif abs(dcvd) >= 1000 and abs(float(st.get("momentum_5m_pts") or 0.0)) >= 20.0:
@@ -1047,11 +1053,25 @@ class StateBuilder:
             nifty_premium = round(nifty_fut - nifty_spot, 2) if (nifty_spot > 0 and nifty_fut > 0) else 0.0
             bank_premium = round(bank_fut - bank_spot, 2) if (bank_spot > 0 and bank_fut > 0) else 0.0
 
-            nifty_vwap = float(json.loads(nifty_vwap_raw).get("vwap", 0.0)) if nifty_vwap_raw else float(nifty_fut_tick.get("vwap", 0.0) or 0.0)
+            vwap_n_doc = json.loads(nifty_vwap_raw) if nifty_vwap_raw else {}
+            fut_n_vwap = float(nifty_fut_tick.get("vwap", 0.0) or 0.0)
+            fut_n_ts = float(nifty_fut_tick.get("timestamp", 0.0) or 0.0)
+            vwap_n_ts = float(vwap_n_doc.get("updated_at", 0.0) or 0.0)
+            if fut_n_vwap > 0 and (not vwap_n_doc.get("vwap") or fut_n_ts > vwap_n_ts + 10.0):
+                nifty_vwap = fut_n_vwap
+            else:
+                nifty_vwap = float(vwap_n_doc.get("vwap", 0.0) or fut_n_vwap)
             if nifty_vwap <= 0:
                 nifty_vwap = nifty_fut or nifty_spot
 
-            bank_vwap = float(json.loads(bank_vwap_raw).get("vwap", 0.0)) if bank_vwap_raw else float(bank_fut_tick.get("vwap", 0.0) or 0.0)
+            vwap_b_doc = json.loads(bank_vwap_raw) if bank_vwap_raw else {}
+            fut_b_vwap = float(bank_fut_tick.get("vwap", 0.0) or 0.0)
+            fut_b_ts = float(bank_fut_tick.get("timestamp", 0.0) or 0.0)
+            vwap_b_ts = float(vwap_b_doc.get("updated_at", 0.0) or 0.0)
+            if fut_b_vwap > 0 and (not vwap_b_doc.get("vwap") or fut_b_ts > vwap_b_ts + 10.0):
+                bank_vwap = fut_b_vwap
+            else:
+                bank_vwap = float(vwap_b_doc.get("vwap", 0.0) or fut_b_vwap)
             if bank_vwap <= 0:
                 bank_vwap = bank_fut or bank_spot
 
@@ -1607,7 +1627,7 @@ class StateBuilder:
                     "NEVER trigger ENTER_PUT when short_term.late_put_chase is true (already down >=135 pts into Day Low exhaustion with PDL unbroken), and NEVER trigger ENTER_CALL when short_term.late_call_chase is true."
                 ),
                 "scalp_reversal_rule": (
-                    "If 5m/15m momentum confirms a sharp intraday bounce/rejection (short_term_regime == BULLISH_REVERSAL_SCALP or BEARISH_REJECTION_SCALP) with >=50 pts runway to VWAP and confirming 1m CVD + option flow, use setup='SCALP_BOUNCE_CALL' or 'SCALP_REJECTION_PUT' instead of staying blinded by full-day VWAP."
+                    "If 5m/15m momentum or staircase EMA grind confirms a sustained intraday move (short_term_regime in {'BULLISH_REVERSAL_SCALP','BULLISH_TREND_GRIND'} or {'BEARISH_REJECTION_SCALP','BEARISH_TREND_GRIND'}) with >=35-50 pts runway to VWAP and confirming 1m CVD + option flow, use setup='SCALP_BOUNCE_CALL' or 'SCALP_REJECTION_PUT' instead of staying blinded by full-day VWAP."
                 ),
                 "rag_direction_isolation_rule": (
                     "Check Direction-Isolated, sample_count, and advisory_only tags in quant_rag_context: NEVER reject a confirmed CALL reversal because an earlier PUT lost money, and NEVER let advisory_only=true (weak sim or N=1 anecdote) override live quant_intel/orderflow."
@@ -1680,7 +1700,7 @@ class StateBuilder:
             "- Yesterday's EOD FII cash (`FII_DII_DATA`) is a lagging contextual factor (`critical: false`): NEVER veto a live -0.6%+ intraday breakdown solely because yesterday's FII figure was net positive.\n"
             "- Orderly trend breakdowns/breakouts often occur with flat/drifting VIX (`14-18`). Strong Spot vs VWAP + PDL/PDH break + broad Heavyweight alignment + negative/positive CVD + skewed A/D (<0.45 or >2.0) is sufficient for conviction >= 80%.\n"
             "- ANTI-LATE-CHASE: NEVER output ENTER_PUT when `indices.NIFTY50.short_term.late_put_chase == true` (day already dropped >=135 pts into Day Low exhaustion with PDL unbroken and no waterfall crash), and NEVER output ENTER_CALL when `late_call_chase == true`.\n"
-            "- SHORT-TERM REVERSAL / SIDEWAYS SCALP: When `indices.NIFTY50.short_term.short_term_regime == 'BULLISH_REVERSAL_SCALP'` (+22/+35 pt 5m/15m impulse, >=35 pt off 30m low, >=50 pt runway to VWAP), you MAY trigger `ENTER_CALL` with `setup='SCALP_BOUNCE_CALL'` ONLY IF ALL 3 confirm: (1) `orderflow.delta_nifty_cvd_1m > 0`, (2) `runway_to_vwap_pts >= 50` & `spot >= ema9_5m`, and (3) ATM option flow supports calls (CE buying / PE unwinding / rising PCR). Mirror symmetrically for `SCALP_REJECTION_PUT`. NEVER scalp low-velocity sideways noise.\n"
+            "- SHORT-TERM REVERSAL / STAIRCASE TREND SCALP: When `indices.NIFTY50.short_term.short_term_regime` is `'BULLISH_REVERSAL_SCALP'` (+22/+35 pt 5m/15m impulse) OR `'BULLISH_TREND_GRIND'` (sustained `ema9_5m > ema21_5m` staircase climb >=65 pt off low with positive 15m/5m flow), you MAY trigger `ENTER_CALL` with `setup='SCALP_BOUNCE_CALL'` ONLY IF ALL 3 confirm: (1) `orderflow.delta_nifty_cvd_1m > 0`, (2) `runway_to_vwap_pts >= 35` & `spot >= ema9_5m`, and (3) ATM option flow supports calls (CE buying / PE unwinding / rising PCR). Mirror symmetrically for `SCALP_REJECTION_PUT`. NEVER scalp low-velocity sideways noise.\n"
             "- 0-DTE EXPIRY RULE: Check `expiry_context.is_nifty_expiry_day` and contract `theta`. On expiry days (DTE < 0.6), ATM Theta burn is extreme (-200+/d); demand crisp 5m velocity and avoid chop (RiskManager auto-upgrades ATM to 1-strike ITM when quoted).\n"
             "- INSTITUTIONAL DESK QUANT INTEL & RAG GUARD: Reason explicitly with `quant_intel` (`gamma_regime`, `pin_risk`, `atm_straddle_px` / `implied_move_pts`, `oi_flow_bias`, `hw_weighted_chg_pct`, `quant_playbook`). In `LONG_GAMMA_PIN` + `HIGH` pin_risk or `STRADDLE_WRITING_PIN`, fade false chop breakouts and demand exceptional flow before risking capital; in `SHORT_GAMMA_ACCELERATOR` + `CALL_SHORT_COVERING` / `PUT_UNWINDING_CAPITULATION`, ride momentum aligned with CVD. Treat `quant_rag_context` with `advisory_only=true` (weak similarity or N=1 anecdote) strictly as non-binding context — never let it override live telemetry.\n"
             "- ONLY output 'HOLD' if part_c_current_execution_state.open_positions has an active position! When flat (0 open positions), output 'OBSERVE'.\n"

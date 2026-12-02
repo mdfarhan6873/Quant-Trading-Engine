@@ -52,23 +52,24 @@ class OrderflowEngine:
             tick_volume = 0
 
         # 1. Exchange-computed VWAP if present, otherwise accumulate from tick volume
+        now_ts = time.time()
         tick_vwap = float(tick.get("vwap", 0.0) or 0.0)
         if symbol == "FUT:NIFTY:CURR":
             if tick_vwap > 0:
-                await redis_db.set_json("METRIC:VWAP:NIFTY50", {"vwap": round(tick_vwap, 2)})
+                await redis_db.set_json("METRIC:VWAP:NIFTY50", {"vwap": round(tick_vwap, 2), "updated_at": now_ts})
             elif tick_volume > 0:
                 self.vwap_state["NIFTY50"]["cumulative_pv"] += ltp * tick_volume
                 self.vwap_state["NIFTY50"]["cumulative_vol"] += tick_volume
                 vwap = self.vwap_state["NIFTY50"]["cumulative_pv"] / self.vwap_state["NIFTY50"]["cumulative_vol"]
-                await redis_db.set_json("METRIC:VWAP:NIFTY50", {"vwap": round(vwap, 2)})
+                await redis_db.set_json("METRIC:VWAP:NIFTY50", {"vwap": round(vwap, 2), "updated_at": now_ts})
         elif symbol == "FUT:BANKNIFTY:CURR":
             if tick_vwap > 0:
-                await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(tick_vwap, 2)})
+                await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(tick_vwap, 2), "updated_at": now_ts})
             elif tick_volume > 0:
                 self.vwap_state["BANKNIFTY"]["cumulative_pv"] += ltp * tick_volume
                 self.vwap_state["BANKNIFTY"]["cumulative_vol"] += tick_volume
                 vwap = self.vwap_state["BANKNIFTY"]["cumulative_pv"] / self.vwap_state["BANKNIFTY"]["cumulative_vol"]
-                await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(vwap, 2)})
+                await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(vwap, 2), "updated_at": now_ts})
 
         # 2. Cumulative Volume Delta (CVD) - preserve & stay synchronized with Redis across poller/WS switches
         if prev_tick_str and tick_volume > 0:
@@ -78,12 +79,12 @@ class OrderflowEngine:
                     existing = await redis_db.get_json("METRIC:CVD:NIFTY50")
                     base_cvd = int(existing["cvd"]) if (existing and isinstance(existing.get("cvd"), (int, float))) else self.cumulative_volume_delta["NIFTY50"]
                     self.cumulative_volume_delta["NIFTY50"] = base_cvd + (direction * tick_volume)
-                    await redis_db.set_json("METRIC:CVD:NIFTY50", {"cvd": int(self.cumulative_volume_delta["NIFTY50"])})
+                    await redis_db.set_json("METRIC:CVD:NIFTY50", {"cvd": int(self.cumulative_volume_delta["NIFTY50"]), "updated_at": now_ts})
                 elif symbol == "FUT:BANKNIFTY:CURR":
                     existing = await redis_db.get_json("METRIC:CVD:BANKNIFTY")
                     base_cvd = int(existing["cvd"]) if (existing and isinstance(existing.get("cvd"), (int, float))) else self.cumulative_volume_delta["BANKNIFTY"]
                     self.cumulative_volume_delta["BANKNIFTY"] = base_cvd + (direction * tick_volume)
-                    await redis_db.set_json("METRIC:CVD:BANKNIFTY", {"cvd": int(self.cumulative_volume_delta["BANKNIFTY"])})
+                    await redis_db.set_json("METRIC:CVD:BANKNIFTY", {"cvd": int(self.cumulative_volume_delta["BANKNIFTY"]), "updated_at": now_ts})
 
         await redis_db.set_json(f"PREV_TICK:{symbol}", tick)
 
@@ -194,24 +195,44 @@ class OrderflowEngine:
             await asyncio.sleep(5)
 
     async def run(self):
-        """Listens to TICK_STREAM and continuously computes orderflow."""
+        """Listens to TICK_STREAM with automatic Pub/Sub reconnect recovery so CVD/VWAP never freeze."""
         self.is_running = True
         logger.info("Orderflow Engine (Fast Loop) Started.")
 
-        pubsub = redis_db.get_subscriber()
-        if not pubsub:
-            logger.error("Failed to attach to Pub/Sub")
-            return
+        agg_task = asyncio.create_task(self.periodic_aggregations())
+        try:
+            while self.is_running:
+                pubsub = redis_db.get_subscriber()
+                if not pubsub:
+                    logger.warning("Orderflow Engine: Pub/Sub unavailable; retrying in 2s...")
+                    await asyncio.sleep(2.0)
+                    continue
 
-        await pubsub.subscribe("TICK_STREAM")
-        asyncio.create_task(self.periodic_aggregations())
-
-        async for message in pubsub.listen():
-            if not self.is_running:
-                break
-            if message["type"] == "message":
                 try:
-                    tick_data = json.loads(message["data"])
-                    await self.process_tick(tick_data)
+                    await pubsub.subscribe("TICK_STREAM")
+                    async for message in pubsub.listen():
+                        if not self.is_running:
+                            break
+                        if message.get("type") == "message":
+                            try:
+                                tick_data = json.loads(message["data"])
+                                await self.process_tick(tick_data)
+                            except Exception as e:
+                                logger.error(f"Orderflow tick processing error: {e}")
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
-                    logger.error(f"Orderflow tick processing error: {e}")
+                    if self.is_running:
+                        logger.warning(f"Orderflow TICK_STREAM listener interrupted ({e}); reconnecting in 1s...")
+                        await asyncio.sleep(1.0)
+                finally:
+                    close_fn = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
+                    if close_fn:
+                        try:
+                            res = close_fn()
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception:
+                            pass
+        finally:
+            agg_task.cancel()
