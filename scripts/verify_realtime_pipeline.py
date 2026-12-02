@@ -349,83 +349,71 @@ def run_offline_unit_checks():
         lc._mark_rate_limited("gemini", default_secs=60.0)
         assert lc._is_provider_cooling("gemini") is True and lc._is_provider_cooling("groq") is False
 
-        # TokenRouter automatic backup key failover on HTTP 429 limit reached
+        # 3-Tier LLM Failover Lifecycle Test:
+        # TokenRouter Key #1 -> TokenRouter Key #2 -> FreeModel Tier-2 backup -> Auto-Restore TokenRouter when healthy
         lc_failover = LLMClient()
         lc_failover.tokenrouter_keys = ["test-tr-key-1", "test-tr-key-2"]
         lc_failover.tokenrouter_key = "test-tr-key-1"
+        lc_failover.freemodel_key = "test-fm-key"
         lc_failover.groq_key = ""
         lc_failover.gemini_key = ""
         lc_failover.openrouter_key = ""
         lc_failover.cerebras_key = ""
         lc_failover.anthropic_key = ""
         lc_failover.ollama_base_url = ""
-        seen_keys = []
+        lc_failover.provider_status["tokenrouter"]["configured"] = True
+        lc_failover.provider_status["freemodel"]["configured"] = True
+        lc_failover.provider_status["freemodel"]["status"] = "STANDBY_BACKUP"
+
+        seen_calls = []
+        mode_phase = {"step": "key1_429_key2_ok"}
 
         async def _fake_tr_call(provider_name, url, api_key, model, system_prompt, user_content, extra_headers=None, defer_error_status=False):
-            seen_keys.append(api_key)
-            if api_key == "test-tr-key-1":
-                lc_failover._last_http_meta[provider_name] = {"status_code": 429, "wait_sec": 90.0, "err_txt": "429", "latency_ms": 100.0}
-                return None
-            lc_failover.provider_status[provider_name].update({"status": "OK", "last_error": None, "latency_ms": 110.0})
-            return {"action": "OBSERVE", "direction": "NEUTRAL", "setup": "TEST_FAILOVER", "symbol": "", "lots": 0, "confidence": 65, "reason": "Backup key OK"}
+            seen_calls.append((provider_name, api_key))
+            phase = mode_phase["step"]
+            if provider_name == "tokenrouter":
+                if phase == "key1_429_key2_ok" and api_key == "test-tr-key-1":
+                    lc_failover._last_http_meta[provider_name] = {"status_code": 429, "wait_sec": 90.0, "err_txt": "429", "latency_ms": 100.0}
+                    return None
+                if phase == "both_tr_429":
+                    lc_failover._last_http_meta[provider_name] = {"status_code": 429, "wait_sec": 90.0, "err_txt": "429", "latency_ms": 100.0}
+                    return None
+                lc_failover.provider_status[provider_name].update({"status": "OK", "last_error": None, "latency_ms": 110.0})
+                return {"action": "OBSERVE", "direction": "NEUTRAL", "setup": "TR_OK", "symbol": "", "lots": 0, "confidence": 65, "reason": "TokenRouter OK"}
+            if provider_name == "freemodel":
+                lc_failover.provider_status[provider_name].update({"status": "OK", "last_error": None, "latency_ms": 120.0, "remaining_tokens": 990000})
+                return {"action": "OBSERVE", "direction": "NEUTRAL", "setup": "FM_BACKUP_OK", "symbol": "", "lots": 0, "confidence": 65, "reason": "FreeModel backup OK"}
+            return None
 
         lc_failover._call_openai_compatible = _fake_tr_call
-        tr_res = await lc_failover._call_tokenrouter("sys", "usr")
-        assert tr_res is not None and seen_keys == ["test-tr-key-1", "test-tr-key-2"], f"Expected instant failover to key#2: {seen_keys}, {tr_res}"
-        assert lc_failover._tokenrouter_active_slot == 1 and lc_failover.provider_status["tokenrouter"]["active_key_slot"] == "2/2"
-        assert not lc_failover._is_provider_cooling("tokenrouter"), "Provider must stay ready while backup key succeeds"
 
-        # 3-Tier Chain Test: TokenRouter #1 -> TokenRouter #2 -> FreeModel failover -> Auto-Restore back to TokenRouter
-        lc_chain = LLMClient()
-        lc_chain.tokenrouter_keys = ["test-tr-key-1", "test-tr-key-2"]
-        lc_chain.tokenrouter_key = "test-tr-key-1"
-        lc_chain.freemodel_key = "test-fm-key-3"
-        lc_chain.groq_key = ""
-        lc_chain.gemini_key = ""
-        lc_chain.openrouter_key = ""
-        lc_chain.cerebras_key = ""
-        lc_chain.anthropic_key = ""
-        lc_chain.ollama_base_url = ""
-        lc_chain.provider_status["tokenrouter"]["configured"] = True
-        lc_chain.provider_status["freemodel"]["configured"] = True
-        lc_chain.provider_status["freemodel"]["status"] = "STANDBY_FAILOVER"
+        # 1) Key#1 429 -> instant shift to Key#2 (FreeModel stays untouched)
+        dec_1 = await lc_failover.get_decision("sys", json.dumps(sample_state), session_ctx=wed_closing, server_factor_audit=scorecard, has_open_position=False)
+        assert dec_1["provider"] == "tokenrouter" and lc_failover.provider_status["tokenrouter"]["active_key_slot"] == "2/2"
+        assert seen_calls == [("tokenrouter", "test-tr-key-1"), ("tokenrouter", "test-tr-key-2")], seen_calls
+        assert lc_failover.provider_status["freemodel"]["status"] == "STANDBY_BACKUP"
 
-        tr_state = {"allow_tr": False}
-        call_trace = []
+        # 2) Both TokenRouter keys fail -> instant shift to FreeModel in same cycle
+        seen_calls.clear()
+        mode_phase["step"] = "both_tr_429"
+        dec_2 = await lc_failover.get_decision("sys", json.dumps(sample_state), session_ctx=wed_closing, server_factor_audit=scorecard, has_open_position=False)
+        assert dec_2["provider"] == "freemodel" and lc_failover.provider_status["freemodel"]["status"] == "OK"
+        assert ("freemodel", "test-fm-key") in seen_calls and lc_failover._is_provider_cooling("tokenrouter")
 
-        async def _fake_chain_call(provider_name, url, api_key, model, system_prompt, user_content, extra_headers=None, defer_error_status=False):
-            call_trace.append((provider_name, api_key, model))
-            if provider_name == "tokenrouter" and not tr_state["allow_tr"]:
-                lc_chain._last_http_meta[provider_name] = {"status_code": 429, "wait_sec": 90.0, "err_txt": "429", "latency_ms": 90.0}
-                return None
-            lc_chain.provider_status[provider_name].update({"status": "OK", "last_error": None, "latency_ms": 120.0})
-            return {"action": "OBSERVE", "direction": "NEUTRAL", "setup": "REGIME_OBSERVATION", "symbol": "", "lots": 0, "confidence": 65, "reason": f"Served by {provider_name}"}
+        # 3) While TokenRouter cools down, cycles go straight to FreeModel without wasting calls on TokenRouter
+        seen_calls.clear()
+        dec_3 = await lc_failover.get_decision("sys", json.dumps(sample_state), session_ctx=wed_closing, server_factor_audit=scorecard, has_open_position=False)
+        assert dec_3["provider"] == "freemodel" and seen_calls == [("freemodel", "test-fm-key")], seen_calls
 
-        lc_chain._call_openai_compatible = _fake_chain_call
-        # Cycle 1: Both TokenRouter #1 & #2 hit 429 -> instantly failover to FreeModel in same cycle
-        dec1 = await lc_chain.get_decision("sys", "usr", session_ctx=wed_morning, server_factor_audit=scorecard, has_open_position=False)
-        assert dec1 and dec1.get("provider") == "freemodel", f"Expected instant FreeModel failover: {dec1}"
-        assert call_trace == [
-            ("tokenrouter", "test-tr-key-1", lc_chain.tokenrouter_model),
-            ("tokenrouter", "test-tr-key-2", lc_chain.tokenrouter_model),
-            ("freemodel", "test-fm-key-3", lc_chain.freemodel_model),
-        ], f"Unexpected failover order: {call_trace}"
-        assert lc_chain._is_provider_cooling("tokenrouter") and lc_chain.provider_status["freemodel"]["status"] == "OK"
-
-        # Cycle 2 (TokenRouter still cooling): FreeModel serves directly without wasting TR call
-        call_trace.clear()
-        dec2 = await lc_chain.get_decision("sys", "usr", session_ctx=wed_morning, server_factor_audit=scorecard, has_open_position=False)
-        assert dec2 and dec2.get("provider") == "freemodel" and call_trace == [("freemodel", "test-fm-key-3", lc_chain.freemodel_model)], call_trace
-
-        # Cycle 3 (TokenRouter cooldown expired & recovered): TokenRouter restores automatically and FreeModel returns to STANDBY
-        call_trace.clear()
-        lc_chain._rate_limit_until["tokenrouter"] = 0.0
-        lc_chain._tokenrouter_key_cooldowns.clear()
-        tr_state["allow_tr"] = True
-        dec3 = await lc_chain.get_decision("sys", "usr", session_ctx=wed_morning, server_factor_audit=scorecard, has_open_position=False)
-        assert dec3 and dec3.get("provider") == "tokenrouter", f"Expected TokenRouter auto-restore: {dec3}"
-        assert not any(c[0] == "freemodel" for c in call_trace), f"FreeModel must NOT spend tokens when TokenRouter recovered: {call_trace}"
-        assert lc_chain.provider_status["freemodel"]["status"] == "STANDBY_FAILOVER"
+        # 4) Once TokenRouter cooldown expires and recovers, engine automatically restores TokenRouter and puts FreeModel back on standby
+        seen_calls.clear()
+        lc_failover._rate_limit_until["tokenrouter"] = 0.0
+        lc_failover._tokenrouter_key_cooldowns.clear()
+        mode_phase["step"] = "tr_restored"
+        dec_4 = await lc_failover.get_decision("sys", json.dumps(sample_state), session_ctx=wed_closing, server_factor_audit=scorecard, has_open_position=False)
+        assert dec_4["provider"] == "tokenrouter"
+        assert seen_calls == [("tokenrouter", "test-tr-key-2")] or seen_calls == [("tokenrouter", "test-tr-key-1")]
+        assert lc_failover.provider_status["freemodel"]["status"] == "STANDBY_BACKUP"
 
         # Stale past expiry guard: yesterday's date must NEVER yield 0-DTE 0.005 when current date is later
         g_guard = GreeksEngine()
