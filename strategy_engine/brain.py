@@ -175,7 +175,13 @@ class StrategyBrain:
                     else:
                         logger.debug("Market is closed. Updating state and skipping off-hours LLM query.")
                 else:
-                    eval_interval = 15.0 if has_open_positions else 60.0
+                    if has_open_positions:
+                        eval_interval = 15.0
+                    elif not bool(session_ctx.get("new_entries_allowed", True)):
+                        # Closing/square-off embargo when flat: no new entries permitted, conserve API tokens
+                        eval_interval = 180.0
+                    else:
+                        eval_interval = 60.0
                     if decision_stale or time_since_last_call >= eval_interval:
                         should_call_llm = True
                         self.last_state_hash = state_hash

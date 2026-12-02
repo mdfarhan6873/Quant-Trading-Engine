@@ -42,6 +42,14 @@ class LLMClient:
         self.tokenrouter_fallback_model = (
             getattr(settings, "TOKENROUTER_FALLBACK_MODEL", "") or ""
         ).strip()
+        self.freemodel_key = (getattr(settings, "FREEMODEL_API_KEY", "") or "").strip()
+        self.freemodel_base_url = (
+            getattr(settings, "FREEMODEL_BASE_URL", "https://freemodel.in/v1") or "https://freemodel.in/v1"
+        ).strip().rstrip("/")
+        self.freemodel_model = (
+            getattr(settings, "FREEMODEL_MODEL", "deepseek-v4.1-flash-1017")
+            or "deepseek-v4.1-flash-1017"
+        ).strip()
         self.gemini_key = (settings.GEMINI_API_KEY or "").strip()
         self.anthropic_key = (settings.ANTHROPIC_API_KEY or "").strip()
         self.groq_key = (getattr(settings, "GROQ_API_KEY", "") or "").strip()
@@ -100,9 +108,19 @@ class LLMClient:
                 "configured": bool(self.tokenrouter_keys or self.tokenrouter_key),
                 "key_slots": len(self.tokenrouter_keys) if self.tokenrouter_keys else (1 if self.tokenrouter_key else 0),
                 "active_key_slot": f"1/{max(1, len(self.tokenrouter_keys))}" if (self.tokenrouter_keys or self.tokenrouter_key) else None,
+                "role": "primary",
                 "free_tier": True,
                 "model": self.tokenrouter_model,
                 "status": "READY" if (self.tokenrouter_keys or self.tokenrouter_key) else "NOT_CONFIGURED",
+                "last_error": None,
+                "latency_ms": None,
+            },
+            "freemodel": {
+                "configured": bool(self.freemodel_key),
+                "role": "backup_failover",
+                "free_tier": True,
+                "model": self.freemodel_model,
+                "status": "STANDBY_FAILOVER" if self.freemodel_key else "NOT_CONFIGURED",
                 "last_error": None,
                 "latency_ms": None,
             },
@@ -163,7 +181,7 @@ class LLMClient:
         return self._client
 
     def has_any_cloud_key(self) -> bool:
-        return any(bool(k) for k in (self.tokenrouter_keys or self.tokenrouter_key, self.groq_key, self.gemini_key, self.openrouter_key, self.cerebras_key, self.anthropic_key))
+        return any(bool(k) for k in (self.tokenrouter_keys or self.tokenrouter_key, self.freemodel_key, self.groq_key, self.gemini_key, self.openrouter_key, self.cerebras_key, self.anthropic_key))
 
     async def publish_status(self):
         """Persists LLM provider health & actionable setup guidance to SYSTEM:LLM_STATUS in Redis."""
@@ -287,7 +305,25 @@ class LLMClient:
                     res["provider"] = name
                     valid_decisions.append(res)
 
-        # Fallback to local Ollama ONLY if no cloud provider returned a valid decision
+        if valid_decisions and any(d.get("provider") == "tokenrouter" for d in valid_decisions):
+            if self.freemodel_key and self.provider_status["freemodel"].get("status") == "OK":
+                logger.info("TOKENROUTER restored as primary; returning FreeModel to standby.")
+            if self.freemodel_key and self.provider_status["freemodel"].get("status") not in ("QUOTA_EXHAUSTED", "AUTH_ERROR", "RATE_LIMITED"):
+                self.provider_status["freemodel"]["status"] = "STANDBY_FAILOVER"
+                self.provider_status["freemodel"]["last_error"] = None
+
+        # Instant Tier-3 Failover: invoke FreeModel ONLY when primary providers (e.g. TokenRouter #1 & #2) failed or are cooling
+        if not valid_decisions and self.freemodel_key and not self._is_provider_cooling("freemodel"):
+            if self.provider_status["freemodel"].get("status") != "OK":
+                logger.warning(
+                    f"Primary TokenRouter keys unavailable/cooling; shifting instantly to 3rd failover FreeModel ({self.freemodel_model})."
+                )
+            fm_res = await self._call_freemodel(system_prompt, user_content)
+            if isinstance(fm_res, dict):
+                fm_res["provider"] = "freemodel"
+                valid_decisions.append(fm_res)
+
+        # Fallback to local Ollama ONLY if no cloud provider (primary or FreeModel failover) returned a valid decision
         if not valid_decisions and self.ollama_base_url:
             ollama_res = await self._call_ollama(system_prompt, user_content)
             if isinstance(ollama_res, dict):
@@ -650,6 +686,20 @@ class LLMClient:
             })
         return None
 
+    async def _call_freemodel(self, system_prompt: str, user_content: str) -> Optional[Dict[str, Any]]:
+        """Calls FreeModel OpenAI-compatible failover endpoint using deepseek-v4.1-flash-1017."""
+        if not self.freemodel_key:
+            return None
+        url = f"{self.freemodel_base_url}/chat/completions"
+        return await self._call_openai_compatible(
+            "freemodel",
+            url,
+            self.freemodel_key,
+            self.freemodel_model,
+            system_prompt,
+            user_content,
+        )
+
     async def _call_openai_compatible(
         self,
         provider_name: str,
@@ -661,7 +711,7 @@ class LLMClient:
         extra_headers: Optional[Dict[str, str]] = None,
         defer_error_status: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Shared caller for OpenAI-compatible free/paid endpoints (TokenRouter, Groq, OpenRouter, Cerebras)."""
+        """Shared caller for OpenAI-compatible free/paid endpoints (TokenRouter, FreeModel, Groq, OpenRouter, Cerebras)."""
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -682,8 +732,8 @@ class LLMClient:
             **base_payload,
             "response_format": {"type": "json_object"},
         }
-        if provider_name == "tokenrouter":
-            # Disable extended <think> chains on TokenRouter DeepSeek for 5-8s real-time latency instead of 80s+ timeouts
+        if provider_name in ("tokenrouter", "freemodel"):
+            # Disable extended <think> chains on DeepSeek V4.1 Flash for fast latency and minimal token spend
             payload["thinking"] = {"type": "disabled"}
 
         t0 = time.time()
@@ -743,6 +793,28 @@ class LLMClient:
                         "last_error": "HTTP 429 rate/token limit reached (cooling down)",
                         "latency_ms": latency_ms,
                     })
+                return None
+            elif response.status_code == 402:
+                err_code = ""
+                err_msg = response.text[:260]
+                try:
+                    err_obj = (response.json() or {}).get("error") or {}
+                    err_code = str(err_obj.get("code") or "")
+                    if err_obj.get("message"):
+                        err_msg = str(err_obj["message"])[:220]
+                except Exception:
+                    pass
+                cooldown_s = 60.0 if err_code == "prompt_exceeds_quota" else 900.0
+                self._rate_limit_until[provider_name] = time.time() + cooldown_s
+                label = f"HTTP 402 ({err_code or 'quota_exhausted'}): {err_msg}"
+                self._last_http_meta[provider_name] = {"status_code": 402, "wait_sec": cooldown_s, "err_txt": label, "latency_ms": latency_ms}
+                if not defer_error_status:
+                    self.provider_status[provider_name].update({
+                        "status": "QUOTA_EXHAUSTED",
+                        "last_error": label,
+                        "latency_ms": latency_ms,
+                    })
+                logger.error(f"{provider_name.upper()} Quota Exhausted ({err_code or '402'}): {err_msg} (cooling {int(cooldown_s)}s)")
                 return None
             else:
                 err_txt = response.text[:260]
