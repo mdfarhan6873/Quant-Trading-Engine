@@ -5,7 +5,7 @@ import logging
 import os
 import sqlite3
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytz
 from core.database import DB_PATH
@@ -28,16 +28,19 @@ class MultiDayMemoryEngine:
         self.redis_key_reflection = "MEMORY:SESSION_REFLECTIONS"
         self._last_seed_attempt_ts = 0.0
 
-    async def get_multi_day_context(self) -> Dict[str, Any]:
+    async def get_multi_day_context(self, mode: Optional[str] = None) -> Dict[str, Any]:
         """Retrieves rolling multi-day intelligence from Redis/SQLite/Yahoo Finance."""
         try:
             raw_sessions = await redis_db.redis.get(self.redis_key_sessions)
             sessions = json.loads(raw_sessions) if raw_sessions else []
 
-            # Invalidate stale/old cached sessions if live spot diverges > 10% or sessions missing
-            needs_refresh = not sessions
+            # Invalidate stale/old cached sessions, or backfill missing BankNifty highs/lows
+            nifty_tick = await redis_db.get_json("LTP:INDEX:NIFTY50") or {}
+            bank_tick = await redis_db.get_json("LTP:INDEX:NIFTYBANK") or {}
+            needs_refresh = not sessions or any(
+                s.get("banknifty_high") is None or s.get("banknifty_low") is None for s in sessions[-3:]
+            )
             if sessions:
-                nifty_tick = await redis_db.get_json("LTP:INDEX:NIFTY50") or {}
                 live_spot = float(nifty_tick.get("ltp", 0) or 0)
                 cached_close = float(sessions[-1].get("nifty_close", 0) or 0)
                 if live_spot > 0 and cached_close > 0 and abs(live_spot - cached_close) / live_spot > 0.10:
@@ -49,13 +52,27 @@ class MultiDayMemoryEngine:
                 raw_sessions = await redis_db.redis.get(self.redis_key_sessions)
                 sessions = json.loads(raw_sessions) if raw_sessions else []
 
-            # Compute live Call Wall & Put Wall dynamically from current Option Chain OI in Redis
+            # Compute live Call Wall & Put Wall dynamically from active-expiry Option Chain OI in Redis
             oi_walls = await self._compute_live_oi_walls()
             fii_dii = await redis_db.get_json("FII_DII_DATA") or {}
             anchors = self._calculate_real_anchors(sessions, oi_walls, fii_dii)
 
+            # Blend today's live intraday spot extremes so 3D High/Low updates dynamically on breakouts
+            if nifty_tick.get("high") and float(nifty_tick["high"]) > 0:
+                base_nh = float(anchors.get("nifty_3d_high") or 0.0)
+                anchors["nifty_3d_high"] = round(max(base_nh, float(nifty_tick["high"]), float(nifty_tick.get("ltp") or 0.0)), 2)
+            if nifty_tick.get("low") and float(nifty_tick["low"]) > 0:
+                base_nl = float(anchors.get("nifty_3d_low") or float(nifty_tick["low"]))
+                anchors["nifty_3d_low"] = round(min(base_nl, float(nifty_tick["low"])), 2)
+            if bank_tick.get("high") and float(bank_tick["high"]) > 0:
+                base_bh = float(anchors.get("banknifty_3d_high") or 0.0)
+                anchors["banknifty_3d_high"] = round(max(base_bh, float(bank_tick["high"]), float(bank_tick.get("ltp") or 0.0)), 2)
+            if bank_tick.get("low") and float(bank_tick["low"]) > 0:
+                base_bl = float(anchors.get("banknifty_3d_low") or float(bank_tick["low"]))
+                anchors["banknifty_3d_low"] = round(min(base_bl, float(bank_tick["low"])), 2)
+
             await redis_db.set_json(self.redis_key_anchors, anchors)
-            engine_experience = self._get_recent_engine_experience(days=3)
+            engine_experience = self._get_recent_engine_experience(days=3, mode=mode)
             structural_bias = self._synthesize_structural_bias(sessions, anchors)
 
             return {
@@ -76,28 +93,27 @@ class MultiDayMemoryEngine:
             }
 
     async def _compute_live_oi_walls(self) -> Dict[str, int]:
-        """Finds the exact strikes with highest CE OI (Call Wall) and PE OI (Put Wall)."""
+        """Finds the exact strikes with highest active-expiry CE OI (Call Wall) and PE OI (Put Wall)."""
+        from data_ingestion.greeks_engine import GreeksEngine
+
         walls = {
             "NIFTY_CALL_WALL": 0,
             "NIFTY_PUT_WALL": 0,
             "BANKNIFTY_CALL_WALL": 0,
             "BANKNIFTY_PUT_WALL": 0,
         }
+        spot_map = {
+            "NIFTY": "LTP:INDEX:NIFTY50",
+            "BANKNIFTY": "LTP:INDEX:NIFTYBANK",
+        }
         for prefix in ("NIFTY", "BANKNIFTY"):
             max_ce_oi, max_ce_strike = -1.0, 0
             max_pe_oi, max_pe_strike = -1.0, 0
-            cursor = 0
             try:
-                opt_keys = []
-                while True:
-                    cursor, keys = await redis_db.redis.scan(cursor, match=f"LTP:OPT:{prefix}:*", count=200)
-                    for rk in keys:
-                        opt_keys.append(rk.decode("utf-8") if isinstance(rk, bytes) else rk)
-                    if not cursor:
-                        break
-                for d in (await redis_db.mget_json(opt_keys) if opt_keys else []):
-                    if not d:
-                        continue
+                spot_doc = await redis_db.get_json(spot_map[prefix]) or {}
+                spot_px = float(spot_doc.get("ltp") or 0.0)
+                docs = await GreeksEngine.scan_valid_option_docs(prefix, spot_price=spot_px)
+                for d in docs:
                     sym = d.get("symbol", "")
                     oi = float(d.get("oi", 0) or 0)
                     parts = sym.split(":")
@@ -189,14 +205,19 @@ class MultiDayMemoryEngine:
             return "INSTITUTIONAL_ACCUMULATION (FII Net Buyers — Buy Pullbacks to VWAP)"
         return "BALANCED_AUCTION_CONTINUITY (Respect 3-Day High/Low Boundaries)"
 
-    def _get_recent_engine_experience(self, days: int = 3) -> Dict[str, Any]:
-        """Pulls real trade logs from SQLite to extract actual execution metrics."""
+    def _get_recent_engine_experience(self, days: int = 3, mode: Optional[str] = None) -> Dict[str, Any]:
+        """Pulls real trade logs from SQLite strictly for the active mode (PAPER vs LIVE)."""
+        from core.config import settings
+
+        active_mode = str(mode or getattr(settings, "TRADING_MODE", "PAPER") or "PAPER").upper()
+        min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
         if not os.path.exists(DB_PATH):
             return {
+                "mode": active_mode,
                 "recent_trades_count": 0,
                 "win_rate": "N/A",
                 "realized_pnl": 0.0,
-                "key_lesson": "Engine initialized. Awaiting high-conviction setup (>90% confluence).",
+                "key_lesson": f"Zero recorded {active_mode} trades yet. Strict {min_conf}%+ confluence & Patience Protocol active.",
             }
 
         try:
@@ -207,19 +228,32 @@ class MultiDayMemoryEngine:
                 """
                 SELECT action, pnl, confidence, reason, timestamp
                 FROM trade_logs
+                WHERE action = 'SELL' AND UPPER(COALESCE(mode, 'PAPER')) = ?
                 ORDER BY id DESC LIMIT 20
-                """
+                """,
+                (active_mode,),
             )
             rows = cursor.fetchall()
+            if not rows:
+                cursor.execute(
+                    """
+                    SELECT action, pnl, confidence, reason, timestamp
+                    FROM trade_logs
+                    WHERE UPPER(COALESCE(mode, 'PAPER')) = ?
+                    ORDER BY id DESC LIMIT 20
+                    """,
+                    (active_mode,),
+                )
+                rows = cursor.fetchall()
             conn.close()
 
             if not rows:
-                min_conf = getattr(__import__("core.config", fromlist=["settings"]).settings, "LLM_MIN_CONFIDENCE", 78)
                 return {
+                    "mode": active_mode,
                     "recent_trades_count": 0,
                     "win_rate": "N/A",
                     "realized_pnl": 0.0,
-                    "key_lesson": f"Zero recorded trades yet. Strict {min_conf}%+ confluence & Patience Protocol active.",
+                    "key_lesson": f"Zero recorded {active_mode} trades yet. Strict {min_conf}%+ confluence & Patience Protocol active.",
                 }
 
             total_trades = len(rows)
@@ -229,12 +263,13 @@ class MultiDayMemoryEngine:
             win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
 
             return {
+                "mode": active_mode,
                 "recent_trades_count": total_trades,
                 "wins": wins,
                 "losses": losses,
                 "win_rate": f"{win_rate:.1f}%",
                 "realized_pnl_inr": round(net_pnl, 2),
-                "key_lesson": f"{total_trades} closed/logged executions audited (Win Rate {win_rate:.1f}%, Net ₹{net_pnl:+.0f}).",
+                "key_lesson": f"[{active_mode}] {total_trades} closed/logged executions audited (Win Rate {win_rate:.1f}%, Net ₹{net_pnl:+.0f}).",
             }
         except Exception as e:
             logger.error(f"Failed to query trade history: {e}")
@@ -292,7 +327,19 @@ class MultiDayMemoryEngine:
                         "session_lesson": f"Range: {l:.1f} - {h:.1f}, Close: {c:.1f}",
                     })
                 if yf_sessions:
-                    return yf_sessions
+                    existing_by_date = {str(s.get("date")): s for s in sessions if s.get("date")}
+                    merged_sessions = []
+                    for yfs in yf_sessions:
+                        prev = existing_by_date.get(str(yfs["date"]))
+                        if prev:
+                            merged = dict(prev)
+                            for k in ("banknifty_high", "banknifty_low", "banknifty_close", "nifty_open", "nifty_high", "nifty_low", "nifty_close"):
+                                if merged.get(k) is None and yfs.get(k) is not None:
+                                    merged[k] = yfs[k]
+                            merged_sessions.append(merged)
+                        else:
+                            merged_sessions.append(yfs)
+                    return merged_sessions
         except Exception as e:
             logger.warning(f"Yahoo real multi-day session fetch failed: {e}")
 

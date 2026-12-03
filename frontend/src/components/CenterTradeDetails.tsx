@@ -44,6 +44,7 @@ export function CenterTradeDetails({
   lastDecision,
   lastSignal,
   marketState,
+  tradingMode = "PAPER",
   onSquareOffPosition,
 }: CenterTradeDetailsProps) {
   const [activeTab, setActiveTab] = useState<"positions" | "plan" | "orders">("positions");
@@ -56,11 +57,22 @@ export function CenterTradeDetails({
   ).length;
   const decisionKey = lastDecision?.decision_id || "";
 
+  const prevModeRef = React.useRef<string>(tradingMode);
+
   useEffect(() => {
+    let cancelled = false;
+    if (prevModeRef.current !== tradingMode) {
+      prevModeRef.current = tradingMode;
+      setTradeLogs([]);
+      setRoundTrips([]);
+    }
     const fetchTrades = async () => {
       try {
-        const res = await fetch(`${API_CONFIG.BASE_URL}/api/trades`);
-        if (res.ok) {
+        const modeParam = encodeURIComponent(String(tradingMode || "PAPER").toUpperCase());
+        const res = await fetch(`${API_CONFIG.BASE_URL}/api/trades?mode=${modeParam}`, {
+          headers: { ...API_CONFIG.authHeaders() },
+        });
+        if (res.ok && !cancelled) {
           const d = await res.json();
           setTradeLogs(d.trades || []);
           setRoundTrips(d.round_trips || []);
@@ -72,8 +84,11 @@ export function CenterTradeDetails({
     fetchTrades();
     const pollMs = activeTab === "orders" || posCount > 0 ? 10000 : 30000;
     const id = setInterval(fetchTrades, pollMs);
-    return () => clearInterval(id);
-  }, [posCount, decisionKey, activeTab]);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [posCount, decisionKey, activeTab, tradingMode]);
 
   const action = lastDecision?.action || lastSignal?.action || "OBSERVE";
   const confidence = lastDecision?.confidence || lastSignal?.confidence || 0;
@@ -86,7 +101,7 @@ export function CenterTradeDetails({
   const reason =
     lastDecision?.reason ||
     lastSignal?.reason ||
-    "System evaluating live 32 market dimensions. Entry requires >=78% Paper / >=90% Live multi-factor alignment.";
+    "System evaluating live 32 market dimensions. Entry requires >=90% Sniper multi-factor alignment.";
   const setup = lastDecision?.setup || "PATIENCE_PROTOCOL";
   const direction = lastDecision?.direction || "NEUTRAL";
 
@@ -140,6 +155,15 @@ export function CenterTradeDetails({
           >
             <FileText size={12} />
             <span>ORDER HISTORY ({tradeLogs.length})</span>
+            <span
+              className={`px-1 py-0.2 rounded text-[9px] font-bold border ${
+                tradingMode === "LIVE"
+                  ? "bg-rose-50 text-rose-700 border-rose-200"
+                  : "bg-sky-50 text-sky-700 border-sky-200"
+              }`}
+            >
+              {tradingMode}
+            </span>
           </button>
         </div>
 
@@ -157,11 +181,11 @@ export function CenterTradeDetails({
               <div className="bg-white border border-slate-200 rounded p-5 flex flex-col items-center justify-center text-center gap-2 shadow-2xs">
                 <PauseCircle size={22} className="text-sky-600" />
                 <div className="text-slate-900 font-bold text-xs tracking-wider">
-                  NO ACTIVE OPEN POSITIONS (CAPITAL AT RISK: ₹0.00)
+                  NO ACTIVE OPEN {tradingMode} POSITIONS (CAPITAL AT RISK: ₹0.00)
                 </div>
                 <div className="text-[11px] text-slate-600 max-w-md leading-relaxed">
                   Patience Protocol engaged — AI state is <span className="text-sky-700 font-bold">{action}</span>.
-                  Positions appear here only when a live or paper order fills in the execution router.
+                  Positions appear here only when a {tradingMode === "LIVE" ? "real Groww live" : "simulated paper"} order fills in the execution router.
                 </div>
               </div>
             ) : (
@@ -206,7 +230,7 @@ export function CenterTradeDetails({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2.5 text-[11px]">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2.5 text-[11px]">
                       <div className="bg-slate-50 p-2 rounded border border-slate-200">
                         <span className="text-[9px] text-slate-500 block mb-0.5">AVG ENTRY PRICE</span>
                         <span className="font-bold text-slate-900">₹{entry.toFixed(2)}</span>
@@ -216,20 +240,34 @@ export function CenterTradeDetails({
                         <span className="font-bold text-sky-700">₹{ltp.toFixed(2)}</span>
                       </div>
                       <div className="bg-slate-50 p-2 rounded border border-slate-200">
-                        <span className="text-[9px] text-slate-500 block mb-0.5">STOP LOSS</span>
+                        <span className="text-[9px] text-slate-500 block mb-0.5">STOP LOSS (AUTO)</span>
                         <span className="font-bold text-rose-600">
-                          {activePosition.stop_loss ? `₹${activePosition.stop_loss.toFixed(2)}` : "TSL Dynamic"}
+                          {activePosition.stop_loss ? `₹${activePosition.stop_loss.toFixed(2)}` : "ATR Dynamic"}
+                        </span>
+                        {tradingMode === "LIVE" && activePosition.broker_sl_trigger ? (
+                          <span className="block text-[8px] text-emerald-700 font-semibold mt-0.5">
+                            GROWW SL @ ₹{activePosition.broker_sl_trigger.toFixed(2)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="bg-slate-50 p-2 rounded border border-slate-200">
+                        <span className="text-[9px] text-emerald-700 font-bold block mb-0.5">TARGET (TP)</span>
+                        <span className="font-bold text-slate-900">
+                          {activePosition.take_profit ? `₹${activePosition.take_profit.toFixed(2)}` : "Dynamic TSL"}
                         </span>
                       </div>
                       <div className="bg-slate-50 p-2 rounded border border-slate-200">
                         <span className="text-[9px] text-sky-700 font-bold block mb-0.5">TRAILING SL</span>
                         <span className="font-bold text-slate-900">
-                          {activePosition.trailing_sl ? `₹${activePosition.trailing_sl.toFixed(2)}` : "Armed (+15pt trigger)"}
+                          {activePosition.trailing_sl ? `₹${activePosition.trailing_sl.toFixed(2)}` : "Auto Armed"}
                         </span>
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-end pt-2.5 mt-2 border-t border-slate-200 text-[10px]">
+                    <div className="flex items-center justify-between pt-2.5 mt-2 border-t border-slate-200 text-[10px]">
+                      <span className="text-slate-500 font-semibold">
+                        AUTONOMOUS RISK GUARD: ATR SL + DYNAMIC TSL ACTIVE
+                      </span>
                       <button
                         onClick={() => onSquareOffPosition && onSquareOffPosition(activePosition.symbol || symKey)}
                         className="px-3 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 font-bold tracking-wider flex items-center gap-1 transition-colors"
@@ -411,7 +449,9 @@ export function CenterTradeDetails({
                 </button>
               </div>
               <span className="text-slate-500">
-                Net PnL includes Paper brokerage (₹60/order) &amp; Live Option LTP
+                {tradingMode === "LIVE"
+                  ? "Showing LIVE Groww fills · Net PnL & Live Option LTP"
+                  : "Showing PAPER fills · Net PnL includes Paper brokerage (₹60/order) & Live Option LTP"}
               </span>
             </div>
 
@@ -419,7 +459,7 @@ export function CenterTradeDetails({
               <div className="space-y-2">
                 {roundTrips.length === 0 ? (
                   <div className="bg-white border border-slate-200 rounded py-6 text-center text-slate-500 italic text-[10px]">
-                    No executed round-trip trades in SQLite audit ledger yet.
+                    No executed {tradingMode} round-trip trades in SQLite audit ledger yet.
                   </div>
                 ) : (
                   roundTrips.map((rt) => {
@@ -488,19 +528,35 @@ export function CenterTradeDetails({
                           </div>
 
                           <div className="bg-slate-50 px-2 py-1.5 rounded border border-slate-200">
-                            <div className="text-[9px] text-sky-700 font-bold">LIVE OPTION LTP</div>
-                            <div className="font-bold text-sky-700">
-                              {typeof rt.current_ltp === "number" && rt.current_ltp > 0 ? `₹${rt.current_ltp.toFixed(2)}` : "—"}
-                            </div>
-                            <div className="text-[9px] text-slate-500">
-                              {typeof ifHeldDiff === "number" ? (
-                                <span className={ifHeldDiff >= 0 ? "text-emerald-700 font-semibold" : "text-rose-600 font-semibold"}>
-                                  If Held: {ifHeldDiff >= 0 ? "+" : ""}₹{ifHeldDiff.toFixed(2)}
-                                </span>
-                              ) : (
-                                "Live quote pending"
-                              )}
-                            </div>
+                            {rt.quote_status === "EXPIRED" || rt.quote_status === "PRIOR_SESSION" ? (
+                              <>
+                                <div className="text-[9px] text-slate-500 font-bold">
+                                  {rt.quote_status === "EXPIRED" ? "CONTRACT EXPIRED" : "PRIOR SESSION"}
+                                </div>
+                                <div className="font-bold text-slate-400">—</div>
+                                <div className="text-[9px] text-slate-500">
+                                  {rt.quote_status === "EXPIRED"
+                                    ? "Settled expiry • N/A"
+                                    : "Closed prior day • N/A"}
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="text-[9px] text-sky-700 font-bold">LIVE OPTION LTP</div>
+                                <div className="font-bold text-sky-700">
+                                  {typeof rt.current_ltp === "number" && rt.current_ltp > 0 ? `₹${rt.current_ltp.toFixed(2)}` : "—"}
+                                </div>
+                                <div className="text-[9px] text-slate-500">
+                                  {typeof ifHeldDiff === "number" ? (
+                                    <span className={ifHeldDiff >= 0 ? "text-emerald-700 font-semibold" : "text-rose-600 font-semibold"}>
+                                      If Held: {ifHeldDiff >= 0 ? "+" : ""}₹{ifHeldDiff.toFixed(2)}
+                                    </span>
+                                  ) : (
+                                    "Live quote pending"
+                                  )}
+                                </div>
+                              </>
+                            )}
                           </div>
 
                           <div className="bg-slate-50 px-2 py-1.5 rounded border border-slate-200">
@@ -536,7 +592,7 @@ export function CenterTradeDetails({
                     {tradeLogs.length === 0 ? (
                       <tr>
                         <td colSpan={9} className="py-6 text-center text-slate-500 italic">
-                          No recorded trades in SQLite audit ledger yet.
+                          No recorded {tradingMode} trades in SQLite audit ledger yet.
                         </td>
                       </tr>
                     ) : (
@@ -553,7 +609,11 @@ export function CenterTradeDetails({
                           <td className="py-1.5 px-2">{t.qty}</td>
                           <td className="py-1.5 px-2 font-semibold text-slate-900">₹{t.price?.toFixed(2)}</td>
                           <td className="py-1.5 px-2 text-sky-700 font-semibold">
-                            {typeof t.current_ltp === "number" && t.current_ltp > 0 ? `₹${t.current_ltp.toFixed(2)}` : "—"}
+                            {t.quote_status === "EXPIRED" || t.quote_status === "PRIOR_SESSION"
+                              ? <span className="text-slate-400">—</span>
+                              : typeof t.current_ltp === "number" && t.current_ltp > 0
+                                ? `₹${t.current_ltp.toFixed(2)}`
+                                : "—"}
                           </td>
                           <td className={`py-1.5 px-2 font-bold ${(t.pnl || 0) >= 0 ? "text-emerald-700" : "text-rose-600"}`}>
                             {t.action === "SELL" ? `${t.pnl >= 0 ? "+" : ""}₹${t.pnl.toFixed(2)}` : "—"}

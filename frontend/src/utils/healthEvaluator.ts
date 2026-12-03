@@ -65,7 +65,8 @@ export function evaluate32DimensionsHealth(state?: MarketStateData | null): Dime
   const spot = nifty?.ltp || 0;
   const niftyChain = opt.chain?.NIFTY || {};
   const { ceKey: atmCEKey, ce: atmCE, pe: atmPE } = findNearestATMOptions(niftyChain, spot);
-  const sampleOpt = atmCE || atmPE;
+  const isBearDom = (fl.NIFTY_CVD ?? 0) < 0 && spot > 0;
+  const sampleOpt = isBearDom ? (atmPE || atmCE) : (atmCE || atmPE);
 
   const hasFutures = Boolean(nifty?.futures_ltp && nifty.futures_ltp > 0);
   const hasOptionChain = Object.keys(niftyChain).length > 0;
@@ -73,10 +74,17 @@ export function evaluate32DimensionsHealth(state?: MarketStateData | null): Dime
   const spreadVal = sampleOpt?.bid_ask_spread;
   const spreadValid = spreadVal !== undefined && ((sampleOpt?.bid || 0) > 0 || (sampleOpt?.ask || 0) > 0);
 
-  const tbqTotal = (atmCE?.tbq || 0) + (atmPE?.tbq || 0);
-  const tsqTotal = (atmCE?.tsq || 0) + (atmPE?.tsq || 0);
+  const ceObi = (atmCE?.tsq || 0) > 0 ? (atmCE!.tbq || 0) / atmCE!.tsq! : null;
+  const peObi = (atmPE?.tsq || 0) > 0 ? (atmPE!.tbq || 0) / atmPE!.tsq! : null;
   const firstHwObi = Object.values(hw).find((d) => d?.imbalance !== undefined)?.imbalance;
-  const atmObi = tsqTotal > 0 ? tbqTotal / tsqTotal : firstHwObi;
+  const atmObi =
+    ceObi !== null && peObi !== null
+      ? ceObi / Math.max(peObi, 0.05)
+      : ceObi !== null
+      ? ceObi
+      : peObi !== null
+      ? 1.0 / Math.max(peObi, 0.05)
+      : firstHwObi;
 
   const indexSource = state.data_sources?.nifty_source || nifty?.source || "NSE Official";
   const vixSource = state.data_sources?.vix_source || vix?.source || "NSE India VIX";
@@ -279,7 +287,7 @@ export function evaluate32DimensionsHealth(state?: MarketStateData | null): Dime
       name: "Gamma Exposure (GEX)",
       keyPath: "options_data.NIFTY_GEX",
       status: opt.NIFTY_GEX !== undefined && opt.NIFTY_GEX !== 0 ? "OK" : "WARNING",
-      valueFormatted: opt.NIFTY_GEX ? `${opt.NIFTY_GEX > 0 ? "+" : ""}${(opt.NIFTY_GEX / 10000000).toFixed(2)} Cr` : "0.00",
+      valueFormatted: opt.NIFTY_GEX ? `${opt.NIFTY_GEX > 0 ? "+" : ""}${(opt.NIFTY_GEX / 1e9).toFixed(2)} B` : "0.00",
       latencyMs: 35,
       source: "Dealer GEX Engine",
       message: opt.NIFTY_GEX && opt.NIFTY_GEX > 0 ? "Positive Net Gamma (mean reversion dampening)" : "Negative/Neutral Net Gamma",

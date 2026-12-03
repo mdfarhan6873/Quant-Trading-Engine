@@ -1,6 +1,8 @@
 import asyncio
 import logging
 from core.config import settings
+from core.database import resolve_trading_mode
+from core.logger import configure_root_logging
 from core.redis_client import redis_db
 from data_ingestion.daily_node import DailyDataNode
 from data_ingestion.greeks_engine import GreeksEngine
@@ -10,10 +12,7 @@ from data_ingestion.orderflow_engine import OrderflowEngine
 from data_ingestion.primary_node import PrimaryDataNode
 from strategy_engine.brain import StrategyBrain
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
+configure_root_logging(logging.INFO)
 logger = logging.getLogger("SystemBoot")
 
 
@@ -23,7 +22,7 @@ async def main():
     logger.info("=" * 60)
 
     try:
-        await asyncio.wait_for(redis_db.connect(), timeout=2.0)
+        await asyncio.wait_for(redis_db.connect(), timeout=5.0)
     except Exception as e:
         logger.warning(f"Docker Redis unavailable ({e}), running with In-Memory Store Failover.")
 
@@ -33,6 +32,7 @@ async def main():
     live_poller = LiveMarketPoller(greeks_engine=greeks_engine)
     primary_node = PrimaryDataNode()
     macro_node = MacroDataNode()
+    settings.TRADING_MODE = resolve_trading_mode(settings.TRADING_MODE)
     ai_brain = StrategyBrain(mode=settings.TRADING_MODE)
 
     logger.info("Starting Data Nodes & Real-Time Engines...")

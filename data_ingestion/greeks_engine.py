@@ -121,6 +121,113 @@ class GreeksEngine:
                 break
         return keys_out
 
+    @staticmethod
+    def normalize_expiry_iso(exp_str: str) -> str:
+        """Normalizes YYYY-MM-DD / DD-Mon-YYYY / DD-MM-YYYY to ISO YYYY-MM-DD."""
+        raw = str(exp_str or "").strip()[:11]
+        if not raw:
+            return ""
+        for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y"):
+            try:
+                return datetime.datetime.strptime(raw, fmt).date().isoformat()
+            except Exception:
+                continue
+        return ""
+
+    @classmethod
+    async def scan_valid_option_docs(
+        cls,
+        prefix: str,
+        spot_price: float = 0.0,
+        purge_invalid: bool = False,
+    ) -> list[Dict[str, Any]]:
+        """
+        Loads live option docs for `prefix` (NIFTY/BANKNIFTY) filtered strictly by active expiry,
+        freshness against sibling ticks, and +/-6% spot band — preventing stale/wrong-expiry
+        zombie keys from distorting PCR, Max Pain, GEX, or OI Walls.
+        """
+        cursor = 0
+        opt_keys: list[str] = []
+        while True:
+            cursor, keys = await redis_db.redis.scan(cursor, match=f"LTP:OPT:{prefix}:*", count=200)
+            for rk in keys:
+                opt_keys.append(rk.decode("utf-8") if isinstance(rk, bytes) else rk)
+            if not cursor:
+                break
+        if not opt_keys:
+            return []
+
+        docs, exp_doc = await asyncio.gather(
+            redis_db.mget_json(opt_keys),
+            redis_db.get_json(f"SYSTEM:EXPIRY:{prefix}"),
+        )
+        active_exp = cls.normalize_expiry_iso((exp_doc or {}).get("expiry_date", ""))
+
+        newest_ts = 0.0
+        for d in docs:
+            if not isinstance(d, dict):
+                continue
+            ts = float(d.get("timestamp") or 0.0)
+            if ts > newest_ts:
+                newest_ts = ts
+
+        valid: list[Dict[str, Any]] = []
+        stale_keys: list[str] = []
+        lot_fallback = 65 if prefix == "NIFTY" else 30
+        for k, d in zip(opt_keys, docs):
+            if not isinstance(d, dict):
+                continue
+            sym = str(d.get("symbol") or k.replace("LTP:", ""))
+            parts = sym.split(":")
+            if len(parts) < 3:
+                continue
+            try:
+                strike = float(parts[2][:-2])
+            except Exception:
+                continue
+            if spot_price > 0 and not (spot_price * 0.94 <= strike <= spot_price * 1.06):
+                continue
+
+            doc_exp = cls.normalize_expiry_iso(d.get("expiry_date", ""))
+            if active_exp and doc_exp and doc_exp != active_exp:
+                stale_keys.append(k)
+                continue
+
+            ts = float(d.get("timestamp") or 0.0)
+            if newest_ts > 0 and ts > 0 and (newest_ts - ts) > 600.0:
+                stale_keys.append(k)
+                continue
+
+            if d.get("source") == "nse_official" and d.get("oi_unit") != "shares":
+                d = dict(d)
+                d["oi"] = int(float(d.get("oi") or 0) * lot_fallback)
+                d["delta_oi"] = int(float(d.get("delta_oi") or 0) * lot_fallback)
+                d["volume"] = int(float(d.get("volume") or 0) * lot_fallback)
+                d["oi_unit"] = "shares"
+
+            valid.append(d)
+
+        if purge_invalid and stale_keys and hasattr(redis_db.redis, "delete"):
+            try:
+                await redis_db.redis.delete(*stale_keys)
+                logger.info(f"Purged {len(stale_keys)} stale/mismatched {prefix} option keys from Redis.")
+            except Exception:
+                pass
+
+        return valid
+
+    async def purge_stale_option_keys(self) -> int:
+        """Removes stale or mismatched-expiry LTP:OPT:* keys across NIFTY & BANKNIFTY."""
+        removed = 0
+        for idx_name, spot_sym in (("NIFTY", "INDEX:NIFTY50"), ("BANKNIFTY", "INDEX:NIFTYBANK")):
+            spot_doc = await redis_db.get_json(f"LTP:{spot_sym}") or {}
+            spot_px = float(spot_doc.get("ltp") or 0.0)
+            before = len(await self._scan_opt_keys(f"LTP:OPT:{idx_name}:*"))
+            await self.scan_valid_option_docs(idx_name, spot_price=spot_px, purge_invalid=True)
+            after = len(await self._scan_opt_keys(f"LTP:OPT:{idx_name}:*"))
+            removed += max(0, before - after)
+        return removed
+
     async def calculate_max_pain(self, spot_symbol: str):
         """Calculates Max Pain strike for the given index based on live OI near current spot."""
         try:
@@ -128,23 +235,18 @@ class GreeksEngine:
             spot_price = float(spot_doc.get("ltp", 0.0) or 0.0)
 
             prefix = "NIFTY" if "NIFTY50" in spot_symbol else "BANKNIFTY"
-            opt_keys = await self._scan_opt_keys(f"LTP:OPT:{prefix}:*")
-            if not opt_keys:
+            docs = await self.scan_valid_option_docs(prefix, spot_price=spot_price, purge_invalid=True)
+            if not docs:
                 return
-            docs = await redis_db.mget_json(opt_keys)
 
             options = []
             for data in docs:
-                if not data:
-                    continue
                 symbol = data.get("symbol", "")
                 oi = float(data.get("oi", 0) or 0)
                 parts = symbol.split(":")
                 if len(parts) >= 3 and oi > 0:
                     strike_type = parts[2]
                     strike = float(strike_type[:-2])
-                    if spot_price > 0 and not (spot_price * 0.94 <= strike <= spot_price * 1.06):
-                        continue
                     flag = "c" if strike_type.endswith("CE") else "p"
                     options.append({"strike": strike, "type": flag, "oi": oi})
 
@@ -182,25 +284,17 @@ class GreeksEngine:
                 return
 
             prefix = "NIFTY" if "NIFTY50" in spot_symbol else "BANKNIFTY"
-            greek_keys = await self._scan_opt_keys(f"GREEKS:OPT:{prefix}:*")
-            if not greek_keys:
+            valid_ltp_docs = await self.scan_valid_option_docs(prefix, spot_price=spot_price)
+            if not valid_ltp_docs:
                 return
-            symbols = [k.replace("GREEKS:", "") for k in greek_keys]
-            ltp_keys = [f"LTP:{s}" for s in symbols]
-            greek_docs, ltp_docs = await asyncio.gather(
-                redis_db.mget_json(greek_keys),
-                redis_db.mget_json(ltp_keys),
-            )
+            symbols = [str(d.get("symbol") or "") for d in valid_ltp_docs if d.get("symbol")]
+            greek_keys = [f"GREEKS:{s}" for s in symbols]
+            greek_docs = await redis_db.mget_json(greek_keys)
 
             total_gex = 0.0
-            for symbol, greeks, ltp_data in zip(symbols, greek_docs, ltp_docs):
+            for symbol, greeks, ltp_data in zip(symbols, greek_docs, valid_ltp_docs):
                 if not greeks or not ltp_data:
                     continue
-                parts = symbol.split(":")
-                if len(parts) >= 3:
-                    strike = float(parts[2][:-2])
-                    if not (spot_price * 0.94 <= strike <= spot_price * 1.06):
-                        continue
                 gamma = float(greeks.get("gamma", 0.0) or 0.0)
                 oi = float(ltp_data.get("oi", 0) or 0)
                 if oi > 0 and gamma > 0:
@@ -215,30 +309,22 @@ class GreeksEngine:
             logger.error(f"Error calculating GEX: {e}")
 
     async def calculate_pcr(self, spot_symbol: str):
-        """Calculates authoritative Put-Call Ratio (PCR) using +/-6% strikes around spot."""
+        """Calculates authoritative Put-Call Ratio (PCR) using +/-6% active strikes around spot."""
         try:
             spot_doc = await redis_db.get_json(f"LTP:{spot_symbol}") or {}
             spot_price = float(spot_doc.get("ltp", 0.0) or 0.0)
 
             prefix = "NIFTY" if "NIFTY50" in spot_symbol else "BANKNIFTY"
             metric_key = "NIFTY50" if prefix == "NIFTY" else "BANKNIFTY"
-            opt_keys = await self._scan_opt_keys(f"LTP:OPT:{prefix}:*")
-            if not opt_keys:
+            docs = await self.scan_valid_option_docs(prefix, spot_price=spot_price)
+            if not docs:
                 return
-            docs = await redis_db.mget_json(opt_keys)
 
             total_put_oi = 0.0
             total_call_oi = 0.0
             for data in docs:
-                if not data:
-                    continue
                 symbol = data.get("symbol", "")
                 oi = float(data.get("oi", 0) or 0)
-                parts = symbol.split(":")
-                if len(parts) >= 3 and spot_price > 0:
-                    strike = float(parts[2][:-2])
-                    if not (spot_price * 0.94 <= strike <= spot_price * 1.06):
-                        continue
                 if symbol.endswith("CE"):
                     total_call_oi += oi
                 elif symbol.endswith("PE"):
@@ -254,7 +340,9 @@ class GreeksEngine:
             logger.error(f"Error calculating PCR: {e}")
 
     async def periodic_aggregations(self):
-        """Runs aggregate option metrics (Max Pain, GEX, PCR) every 5 seconds."""
+        """Runs aggregate option metrics (Max Pain, GEX, PCR) every 5s active / 30s off-hours."""
+        from strategy_engine.state_builder import get_active_market_window_status
+
         while self.is_running:
             await self.calculate_max_pain("INDEX:NIFTY50")
             await self.calculate_gex("INDEX:NIFTY50")
@@ -263,7 +351,9 @@ class GreeksEngine:
             await self.calculate_max_pain("INDEX:NIFTYBANK")
             await self.calculate_gex("INDEX:NIFTYBANK")
             await self.calculate_pcr("INDEX:NIFTYBANK")
-            await asyncio.sleep(5)
+            is_active_win, secs_to_active = get_active_market_window_status()
+            sleep_s = 5.0 if is_active_win else min(30.0, max(5.0, secs_to_active))
+            await asyncio.sleep(sleep_s)
 
     async def run(self):
         """Listens to TICK_STREAM with automatic Pub/Sub reconnect recovery and solves Black-Scholes Greeks."""

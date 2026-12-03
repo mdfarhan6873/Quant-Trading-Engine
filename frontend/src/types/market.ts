@@ -8,8 +8,15 @@ export interface Position {
   symbol?: string;
   current_ltp?: number;
   stop_loss?: number;
-  take_profit?: number;
+  custom_stop_loss?: number | null;
+  take_profit?: number | null;
   trailing_sl?: number;
+  broker_sl_trigger?: number | null;
+  broker_sl_slices?: Array<{ order_id?: string; qty?: number; segment?: string }>;
+  partial_tp_taken?: boolean;
+  manual_override?: boolean;
+  highest_price?: number;
+  entry_time?: number;
   lots?: number;
 }
 
@@ -73,6 +80,7 @@ export interface LLMDecisionContract {
   instrument?: string;
   timeframe?: string;
   action?: string;
+  blocked_action?: string;
   direction?: string;
   setup?: string;
   symbol?: string | null;
@@ -436,6 +444,8 @@ export interface TradeLogRow {
   pnl: number;
   fund_balance?: number;
   current_ltp?: number | null;
+  quote_status?: "LIVE" | "PRIOR_SESSION" | "EXPIRED" | string | null;
+  expiry_date?: string | null;
   mode: string;
   reason?: string;
 }
@@ -453,6 +463,8 @@ export interface RoundTripTrade {
   exit_price?: number | null;
   hold_seconds?: number | null;
   current_ltp?: number | null;
+  quote_status?: "LIVE" | "PRIOR_SESSION" | "EXPIRED" | string | null;
+  expiry_date?: string | null;
   gross_pnl: number;
   brokerage: number;
   net_pnl: number;

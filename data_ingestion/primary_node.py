@@ -40,6 +40,8 @@ class TokenManager:
         self.key_to_symbol: Dict[str, str] = {v: k for k, v in self.symbol_to_key.items()}
         self.csv_data: str = ""
         self.fut_expiries: Dict[str, str] = {}
+        self.nearest_expiries: Dict[str, str] = {}
+        self.option_expiries: Dict[str, str] = {}
 
     def fetch_master(self):
         logger.info("Downloading Daily Broker Scrip Master (Tokens) from Upstox...")
@@ -217,6 +219,7 @@ class TokenManager:
                 self.symbol_to_key[internal_sym] = front_key
                 self.key_to_symbol[front_key] = internal_sym
                 self.nearest_expiries[search_target] = exp_iso
+                self.option_expiries[internal_sym] = exp_iso
                 return front_key
         return ""
 
@@ -228,6 +231,7 @@ class PrimaryDataNode:
     """
 
     def __init__(self):
+        self.is_running = False
         self.is_connected = False
         self.token_valid = False
         self.token_manager = TokenManager()
@@ -457,6 +461,8 @@ class PrimaryDataNode:
                         "ask": best_ask,
                         "bid_ask_spread": spread,
                         "bid_ask": {"depth": norm_depth},
+                        "expiry_date": self.token_manager.option_expiries.get(internal_symbol, "") if internal_symbol.startswith("OPT:") else "",
+                        "oi_unit": "shares",
                         "source": "upstox_ws",
                         "timestamp": now_ts,
                     }
@@ -494,7 +500,8 @@ class PrimaryDataNode:
                         "timestamp": now_ts,
                     }
 
-                await redis_db.set_json(f"LTP:{internal_symbol}", standardized_tick)
+                opt_ttl = 300 if internal_symbol.startswith("OPT:") else None
+                await redis_db.set_json(f"LTP:{internal_symbol}", standardized_tick, expire=opt_ttl)
                 await redis_db.publish_message("TICK_STREAM", standardized_tick)
         except Exception as e:
             logger.error(f"Tick processing error: {e}")
@@ -514,7 +521,11 @@ class PrimaryDataNode:
 
         async def reconnect_task():
             try:
-                await asyncio.sleep(10)
+                from strategy_engine.state_builder import get_active_market_window_status
+
+                is_active_win, secs_to_active = get_active_market_window_status()
+                delay_s = 10.0 if is_active_win else min(300.0, max(10.0, secs_to_active))
+                await asyncio.sleep(delay_s)
                 if not self.is_connected and self.token_valid:
                     keys = await self.get_dynamic_subscription_list()
                     if keys:
@@ -537,20 +548,41 @@ class PrimaryDataNode:
             logger.error(f"Upstox WebSocket ERROR: {error}")
 
     async def listen_for_subscriptions(self):
-        """Listens on Redis for dynamic subscription updates."""
-        pubsub = redis_db.get_subscriber()
-        if pubsub:
-            await pubsub.subscribe("SUBSCRIPTION_UPDATES")
-            logger.info("Primary Node listening for dynamic subscription updates.")
-            async for message in pubsub.listen():
-                if message["type"] == "message":
+        """Listens on Redis for dynamic subscription updates with automatic Pub/Sub reconnect."""
+        logger.info("Primary Node listening for dynamic subscription updates.")
+        while self.is_running:
+            pubsub = redis_db.get_subscriber()
+            if not pubsub:
+                await asyncio.sleep(2.0)
+                continue
+            try:
+                await pubsub.subscribe("SUBSCRIPTION_UPDATES")
+                async for message in pubsub.listen():
+                    if not self.is_running:
+                        break
+                    if message.get("type") == "message":
+                        try:
+                            data = json.loads(message["data"])
+                            new_tokens = data.get("tokens", [])
+                            if new_tokens and self.streamer and self.is_connected:
+                                self.streamer.subscribe(new_tokens, mode="full")
+                        except Exception as e:
+                            logger.error(f"Error parsing subscription update: {e}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if self.is_running:
+                    logger.debug(f"Subscription listener reconnecting ({e})...")
+                    await asyncio.sleep(2.0)
+            finally:
+                close_fn = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
+                if close_fn:
                     try:
-                        data = json.loads(message["data"])
-                        new_tokens = data.get("tokens", [])
-                        if new_tokens and self.streamer and self.is_connected:
-                            self.streamer.subscribe(new_tokens, mode="full")
-                    except Exception as e:
-                        logger.error(f"Error parsing subscription update: {e}")
+                        res = close_fn()
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except Exception:
+                        pass
 
     def start_streamer_thread(self, instrument_keys: List[str]):
         """Runs the Upstox websocket in a daemon thread."""
@@ -627,8 +659,18 @@ class PrimaryDataNode:
                 cached_spot = await redis_db.get_json(f"LTP:INDEX:{metric_key}")
                 spot_px = float((cached_spot or {}).get("ltp", 0.0) or 0.0)
             atm = int(round((spot_px or 25850) / step)) * step
-            min_s, max_s = atm - (20 * step), atm + (20 * step)
+            min_s = (spot_px * 0.94) if spot_px > 0 else (atm - (20 * step))
+            max_s = (spot_px * 1.06) if spot_px > 0 else (atm + (20 * step))
             now_ts = time.time()
+
+            existing_keys: list[str] = []
+            for row in rows:
+                strike = float(row.get("strike_price", 0) or 0)
+                if min_s <= strike <= max_s:
+                    existing_keys.append(f"LTP:OPT:{idx_name}:{int(strike)}CE")
+                    existing_keys.append(f"LTP:OPT:{idx_name}:{int(strike)}PE")
+            existing_docs = await redis_db.mget_json(existing_keys) if existing_keys else []
+            existing_map = {k: d for k, d in zip(existing_keys, existing_docs) if isinstance(d, dict)}
 
             for row in rows:
                 strike = float(row.get("strike_price", 0) or 0)
@@ -641,6 +683,8 @@ class PrimaryDataNode:
                     md = leg.get("market_data") or {}
                     gk = leg.get("option_greeks") or {}
                     internal_sym = f"OPT:{idx_name}:{int(strike)}{opt_type}"
+                    redis_k = f"LTP:{internal_sym}"
+                    prev_cached = existing_map.get(redis_k) or {}
                     oi = int(self._num(md.get("oi"), 0))
                     prev_oi = int(self._num(md.get("prev_oi"), 0))
                     self._opt_prev_oi[internal_sym] = prev_oi
@@ -651,9 +695,11 @@ class PrimaryDataNode:
                     ask_q = int(self._num(md.get("ask_qty"), 0))
                     ltp = self._num(md.get("ltp"), 0.0)
                     spread = round(max(0.0, ask_p - bid_p), 2) if (bid_p > 0 and ask_p > 0) else 0.0
+                    tbq_val = int(prev_cached.get("tbq") or 0) or bid_q
+                    tsq_val = int(prev_cached.get("tsq") or 0) or ask_q
 
                     await redis_db.set_json(
-                        f"LTP:{internal_sym}",
+                        redis_k,
                         {
                             "symbol": internal_sym,
                             "strike_key": f"{int(strike)}{opt_type}",
@@ -667,6 +713,8 @@ class PrimaryDataNode:
                             "ask": ask_p,
                             "bid_qty": bid_q,
                             "ask_qty": ask_q,
+                            "tbq": tbq_val,
+                            "tsq": tsq_val,
                             "bid_ask_spread": spread,
                             "bid_ask": {"depth": [{"bidP": bid_p, "bidQ": bid_q, "askP": ask_p, "askQ": ask_q}]},
                             "iv": round(self._num(gk.get("iv"), 0.0), 2),
@@ -675,10 +723,11 @@ class PrimaryDataNode:
                             "theta": round(self._num(gk.get("theta"), 0.0), 2),
                             "vega": round(self._num(gk.get("vega"), 0.0), 2),
                             "expiry_date": oc.get("expiry", ""),
+                            "oi_unit": "shares",
                             "source": "upstox_rest",
                             "timestamp": now_ts,
                         },
-                        expire=300,
+                        expire=7200,
                     )
                     if gk:
                         await redis_db.set_json(
@@ -691,16 +740,18 @@ class PrimaryDataNode:
                                 "vega": round(self._num(gk.get("vega"), 0.0), 2),
                                 "source": "upstox_chain",
                             },
-                            expire=300,
+                            expire=7200,
                         )
 
             await self.greeks.calculate_pcr(f"INDEX:{metric_key}")
             await self.greeks.calculate_max_pain(f"INDEX:{metric_key}")
             await self.greeks.calculate_gex(f"INDEX:{metric_key}")
+        await self.greeks.purge_stale_option_keys()
         self._last_chain_hydrate_ts = time.time()
 
     async def run(self):
         """Main entry point for Upstox Primary Data Node (powered by 1-year Analytics Token)."""
+        self.is_running = True
         self.loop = asyncio.get_running_loop()
         try:
             data_token = settings.UPSTOX_DATA_TOKEN
@@ -789,9 +840,16 @@ class PrimaryDataNode:
             streamer_thread = threading.Thread(target=self.start_streamer_thread, args=(instrument_keys,), daemon=True)
             streamer_thread.start()
 
-            while True:
-                await asyncio.sleep(5)
-                if (time.time() - self._last_chain_hydrate_ts) >= 300.0:
+            from strategy_engine.state_builder import get_active_market_window_status
+
+            while self.is_running:
+                is_active_win, secs_to_active = get_active_market_window_status()
+                sleep_s = 5.0 if is_active_win else min(30.0, max(5.0, secs_to_active))
+                await asyncio.sleep(sleep_s)
+                if not self.is_running:
+                    break
+                chain_interval = 300.0 if is_active_win else 1800.0
+                if (time.time() - self._last_chain_hydrate_ts) >= chain_interval:
                     try:
                         await self._hydrate_upstox_option_chain()
                     except Exception as he:
@@ -815,6 +873,7 @@ class PrimaryDataNode:
         await redis_db.publish_message("SYSTEM_ALERT", {"type": "UPSTOX_OFFLINE", "source": "Primary"})
 
     async def stop(self):
+        self.is_running = False
         self.is_connected = False
         if self.streamer:
             try:

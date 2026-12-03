@@ -1,6 +1,8 @@
+import asyncio
 import datetime
 import json
 import logging
+import math
 import time
 from collections import deque
 from typing import Any, Dict, List, Optional
@@ -13,17 +15,17 @@ from strategy_engine.multi_day_memory import MultiDayMemoryEngine
 
 logger = logging.getLogger(__name__)
 
-_upstox_holidays_cache: Optional[Dict[datetime.date, str]] = None
+_upstox_holidays_cache: Dict[datetime.date, str] = {}
+_upstox_holidays_last_attempt: float = 0.0
+_upstox_holidays_loaded_ok: bool = False
 
 IST = pytz.timezone("Asia/Kolkata")
 
 
-def _load_upstox_nse_holidays() -> Dict[datetime.date, str]:
-    """Fetches and caches NSE exchange holidays from Upstox API (date -> description)."""
-    global _upstox_holidays_cache
-    if _upstox_holidays_cache is not None:
-        return _upstox_holidays_cache
-
+def _refresh_upstox_nse_holidays_sync() -> Dict[datetime.date, str]:
+    """Synchronously fetches NSE holidays in a worker thread (never blocks asyncio event loop)."""
+    global _upstox_holidays_cache, _upstox_holidays_last_attempt, _upstox_holidays_loaded_ok
+    _upstox_holidays_last_attempt = time.time()
     holidays: Dict[datetime.date, str] = {}
     try:
         import upstox_client
@@ -45,10 +47,23 @@ def _load_upstox_nse_holidays() -> Dict[datetime.date, str]:
                             holidays[datetime.date.fromisoformat(raw_dt[:10])] = desc
                         except Exception:
                             pass
+            _upstox_holidays_cache = holidays
+            _upstox_holidays_loaded_ok = True
     except Exception as e:
         logger.debug(f"Upstox holidays check skipped: {e}")
 
-    _upstox_holidays_cache = holidays
+    return _upstox_holidays_cache
+
+
+async def ensure_nse_holidays_loaded() -> Dict[datetime.date, str]:
+    """Asynchronously hydrates NSE exchange holidays once per session (retrying every 15m on transient offline failure)."""
+    if _upstox_holidays_loaded_ok or (time.time() - _upstox_holidays_last_attempt) < 900.0:
+        return _upstox_holidays_cache
+    return await asyncio.to_thread(_refresh_upstox_nse_holidays_sync)
+
+
+def _load_upstox_nse_holidays() -> Dict[datetime.date, str]:
+    """Non-blocking cache read for sync session helpers; background refresh handled by ensure_nse_holidays_loaded()."""
     return _upstox_holidays_cache
 
 
@@ -214,6 +229,32 @@ def is_market_open(now: Optional[datetime.datetime] = None) -> bool:
     return bool(get_market_session_context(now)["is_market_open"])
 
 
+def get_active_market_window_status(now: Optional[datetime.datetime] = None) -> tuple[bool, float]:
+    """
+    Returns (is_active_window, seconds_until_next_0830) in IST:
+    - True during NSE trading days 08:30:00 - 15:45:00 IST (pre-market warm-up through post-close settlement).
+    - False off-hours (15:45:01 - 08:29:59, weekends, and NSE holidays) along with exact seconds until 08:30:00 IST
+      on the next trading day so all pollers wake up promptly at 08:30 AM without missing a beat.
+    """
+    now_ist = datetime.datetime.now(IST) if now is None else (IST.localize(now) if now.tzinfo is None else now.astimezone(IST))
+    holidays = _load_upstox_nse_holidays()
+    today_date = now_ist.date()
+    is_trading_day = today_date.weekday() < 5 and today_date not in holidays
+    secs_of_day = (now_ist.hour * 3600) + (now_ist.minute * 60) + now_ist.second
+
+    if is_trading_day and (8 * 3600 + 30 * 60) <= secs_of_day <= (15 * 3600 + 45 * 60):
+        return True, 0.0
+
+    # Find next 08:30:00 IST on an exchange trading day
+    candidate = today_date if (is_trading_day and secs_of_day < (8 * 3600 + 30 * 60)) else (today_date + datetime.timedelta(days=1))
+    for _ in range(15):
+        if candidate.weekday() < 5 and candidate not in holidays:
+            break
+        candidate += datetime.timedelta(days=1)
+    next_0830 = IST.localize(datetime.datetime.combine(candidate, datetime.time(8, 30, 0)))
+    return False, max(1.0, (next_0830 - now_ist).total_seconds())
+
+
 def get_analysis_window(now: Optional[datetime.datetime] = None) -> Optional[str]:
     """Returns scheduled pre/post market analysis window name if currently inside one."""
     now_ist = datetime.datetime.now(IST) if now is None else (IST.localize(now) if now.tzinfo is None else now.astimezone(IST))
@@ -242,6 +283,78 @@ def _calc_ema(values: List[float], period: int) -> Optional[float]:
     return round(ema, 2)
 
 
+def _calc_rsi(values: List[float], period: int = 14) -> Optional[float]:
+    """Computes Wilder's RSI(14) cleanly across close prices."""
+    if not values or len(values) < period + 2:
+        return None
+    gains: List[float] = []
+    losses: List[float] = []
+    for i in range(1, len(values)):
+        diff = values[i] - values[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for g, l in zip(gains[period:], losses[period:]):
+        avg_gain = ((avg_gain * (period - 1)) + g) / period
+        avg_loss = ((avg_loss * (period - 1)) + l) / period
+    if avg_loss <= 1e-9:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 1)
+
+
+def _calc_atr_adx(bars_ohlc: List[Dict[str, float]], period: int = 14) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """Computes Wilder 5m ATR(14), ADX(14), +DI, and -DI from aggregated OHLC bars."""
+    if not bars_ohlc or len(bars_ohlc) < 4:
+        return None, None, None, None
+    trs: List[float] = []
+    plus_dms: List[float] = []
+    minus_dms: List[float] = []
+    for i in range(1, len(bars_ohlc)):
+        cur = bars_ohlc[i]
+        prev = bars_ohlc[i - 1]
+        h, l, pc = cur["high"], cur["low"], prev["close"]
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        up_move = cur["high"] - prev["high"]
+        dn_move = prev["low"] - cur["low"]
+        trs.append(tr)
+        plus_dms.append(up_move if (up_move > dn_move and up_move > 0) else 0.0)
+        minus_dms.append(dn_move if (dn_move > up_move and dn_move > 0) else 0.0)
+
+    if len(trs) < period:
+        atr_simple = round(sum(trs) / max(1, len(trs)), 2)
+        return atr_simple, None, None, None
+
+    atr = sum(trs[:period]) / period
+    sm_p = sum(plus_dms[:period]) / period
+    sm_m = sum(minus_dms[:period]) / period
+    dx_list: List[float] = []
+    for i in range(period, len(trs)):
+        atr = ((atr * (period - 1)) + trs[i]) / period
+        sm_p = ((sm_p * (period - 1)) + plus_dms[i]) / period
+        sm_m = ((sm_m * (period - 1)) + minus_dms[i]) / period
+        if atr > 1e-9:
+            pdi = 100.0 * (sm_p / atr)
+            mdi = 100.0 * (sm_m / atr)
+            denom = pdi + mdi
+            dx_list.append((100.0 * abs(pdi - mdi) / denom) if denom > 1e-9 else 0.0)
+
+    atr_out = round(atr, 2)
+    pdi_out = round(100.0 * (sm_p / atr), 1) if atr > 1e-9 else None
+    mdi_out = round(100.0 * (sm_m / atr), 1) if atr > 1e-9 else None
+    if len(dx_list) >= period:
+        adx = sum(dx_list[:period]) / period
+        for dx in dx_list[period:]:
+            adx = ((adx * (period - 1)) + dx) / period
+        adx_out: Optional[float] = round(adx, 1)
+    elif dx_list:
+        adx_out = round(sum(dx_list) / len(dx_list), 1)
+    else:
+        adx_out = None
+    return atr_out, adx_out, pdi_out, mdi_out
+
+
 def compute_short_term_technicals(
     candles: List[Dict[str, Any]],
     spot: float = 0.0,
@@ -250,10 +363,17 @@ def compute_short_term_technicals(
     pdl: float = 0.0,
     tick_high: float = 0.0,
     tick_low: float = 0.0,
+    prev_close: float = 0.0,
+    vix_ltp: float = 0.0,
+    is_open: Optional[bool] = None,
+    session_date: str = "",
+    tick_open: float = 0.0,
+    is_pre_open: bool = False,
 ) -> Dict[str, Any]:
     """
-    Computes 5m/15m momentum, 5m EMA(9/21), 30m swing base/peak, and late-chase flags
-    from 1m OHLC candles so short-term intraday reversals are visible independently of full-session VWAP.
+    Computes multi-regime intraday technicals (5m/15m momentum, EMA9/21, ATR14, RSI14, ADX14,
+    15m ORB, Gap Classifier, HH/HL-LH/LL Market Structure, VWAP std-dev z-score, and
+    volatility/index-scaled late-chase flags) independently for NIFTY and BANKNIFTY.
     """
     valid_bars: List[Dict[str, Any]] = []
     for c in candles or []:
@@ -277,116 +397,263 @@ def compute_short_term_technicals(
     if spot <= 0 and valid_bars:
         spot = valid_bars[-1]["close"]
 
-    # Isolate the latest trading session inside multi-day 1m caches so Day High/Low & 5m/15m
-    # momentum do not measure overnight gaps as intraday moves.
-    today_bars = valid_bars
+    # Isolate the active trading session inside multi-day 1m caches so yesterday's bars never
+    # masquerade as today's highs/lows/momentum right after 09:15 open.
+    latest_bar_day = ""
     if valid_bars and valid_bars[-1]["timestamp"] > 0:
-        latest_day = datetime.datetime.fromtimestamp(valid_bars[-1]["timestamp"], IST).date()
-        same_day = [
+        latest_bar_day = datetime.datetime.fromtimestamp(valid_bars[-1]["timestamp"], IST).date().isoformat()
+    target_day = session_date if (is_open is True and session_date) else latest_bar_day
+    if target_day and valid_bars and valid_bars[-1]["timestamp"] > 0:
+        today_bars = [
             b for b in valid_bars
-            if b["timestamp"] > 0 and datetime.datetime.fromtimestamp(b["timestamp"], IST).date() == latest_day
+            if b["timestamp"] > 0 and datetime.datetime.fromtimestamp(b["timestamp"], IST).date().isoformat() == target_day
         ]
-        if same_day:
-            today_bars = same_day
+    else:
+        today_bars = valid_bars
+    is_prior_session_bars = bool(session_date and latest_bar_day and latest_bar_day != session_date)
+    # During PRE_OPEN (09:00-09:15), keep historical bar calculations anchored to prior settle close
+    # while evaluating opening gap from live indicative tick_open.
+    bar_spot = valid_bars[-1]["close"] if (is_pre_open and is_prior_session_bars and valid_bars and is_open is not True) else spot
 
     highs = [b["high"] for b in today_bars if b["high"] > 0]
-    if tick_high > 0:
+    if tick_high > 0 and not (is_pre_open and is_prior_session_bars):
         highs.append(float(tick_high))
-    if spot > 0:
-        highs.append(float(spot))
+    if bar_spot > 0:
+        highs.append(float(bar_spot))
     day_high = round(max(highs), 2) if highs else 0.0
 
     lows = [b["low"] for b in today_bars if b["low"] > 0]
-    if tick_low > 0:
+    if tick_low > 0 and not (is_pre_open and is_prior_session_bars):
         lows.append(float(tick_low))
-    if spot > 0:
-        lows.append(float(spot))
+    if bar_spot > 0:
+        lows.append(float(bar_spot))
     day_low = round(min(lows), 2) if lows else 0.0
 
-    drop_from_day_high = round(day_high - spot, 2) if (day_high > 0 and spot > 0) else 0.0
-    bounce_from_day_low = round(spot - day_low, 2) if (day_low > 0 and spot > 0) else 0.0
+    drop_from_day_high = round(day_high - bar_spot, 2) if (day_high > 0 and bar_spot > 0) else 0.0
+    bounce_from_day_low = round(bar_spot - day_low, 2) if (day_low > 0 and bar_spot > 0) else 0.0
 
     mom_5m = 0.0
     mom_15m = 0.0
-    if spot > 0 and today_bars:
+    if bar_spot > 0 and today_bars:
         if len(today_bars) >= 6:
-            mom_5m = round(spot - today_bars[-6]["close"], 2)
+            mom_5m = round(bar_spot - today_bars[-6]["close"], 2)
         elif len(today_bars) >= 2:
-            mom_5m = round(spot - today_bars[0]["open"], 2)
+            mom_5m = round(bar_spot - today_bars[0]["open"], 2)
 
         if len(today_bars) >= 16:
-            mom_15m = round(spot - today_bars[-16]["close"], 2)
+            mom_15m = round(bar_spot - today_bars[-16]["close"], 2)
         elif len(today_bars) >= 2:
-            mom_15m = round(spot - today_bars[0]["open"], 2)
+            mom_15m = round(bar_spot - today_bars[0]["open"], 2)
 
-    recent_30 = today_bars[-30:] if today_bars else valid_bars[-30:]
-    swing_30_high = round(max([b["high"] for b in recent_30] + ([spot] if spot > 0 else [0.0])), 2) if recent_30 else day_high
-    swing_30_low_vals = [b["low"] for b in recent_30 if b["low"] > 0] + ([spot] if spot > 0 else [])
+    recent_30 = today_bars[-30:] if today_bars else ([] if (is_open is True and session_date) else valid_bars[-30:])
+    swing_30_high = round(max([b["high"] for b in recent_30] + ([bar_spot] if bar_spot > 0 else [0.0])), 2) if recent_30 else day_high
+    swing_30_low_vals = [b["low"] for b in recent_30 if b["low"] > 0] + ([bar_spot] if bar_spot > 0 else [])
     swing_30_low = round(min(swing_30_low_vals), 2) if swing_30_low_vals else day_low
-    bounce_30m_low = round(spot - swing_30_low, 2) if (spot > 0 and swing_30_low > 0) else 0.0
-    drop_30m_high = round(swing_30_high - spot, 2) if (spot > 0 and swing_30_high > 0) else 0.0
+    bounce_30m_low = round(bar_spot - swing_30_low, 2) if (bar_spot > 0 and swing_30_low > 0) else 0.0
+    drop_30m_high = round(swing_30_high - bar_spot, 2) if (bar_spot > 0 and swing_30_high > 0) else 0.0
 
-    # Aggregate 1m bars into 5m buckets (keeping chronological order)
-    bars_5m: List[float] = []
-    if valid_bars and valid_bars[-1]["timestamp"] > 0:
-        buckets: Dict[int, float] = {}
-        for b in valid_bars:
-            b_idx = int(b["timestamp"] // 300) if b["timestamp"] > 0 else 0
-            buckets[b_idx] = b["close"]
-        bars_5m = [buckets[k] for k in sorted(buckets.keys())]
-    elif valid_bars:
-        for i in range(0, len(valid_bars), 5):
-            bars_5m.append(valid_bars[min(i + 4, len(valid_bars) - 1)]["close"])
-    if bars_5m and spot > 0:
-        bars_5m[-1] = spot
+    # Index & VIX volatility scaling: keeps NIFTY (~26k) & BANKNIFTY (~64k) mathematically proportional
+    idx_scale = (bar_spot / 25800.0) if bar_spot > 0 else ((spot / 25800.0) if spot > 0 else 1.0)
+    vix_mult = max(0.75, min(1.85, (vix_ltp / 15.0) if vix_ltp > 0 else 1.0))
+    scale = idx_scale * vix_mult
+
+    # Shift prior-session bars by today's overnight gap when active session bars exist so overnight gaps
+    # never fabricate fake bullish/bearish EMA crossovers or RSI overbought signals at morning open.
+    bars_for_5m = valid_bars
+    n_prior = max(0, len(valid_bars) - len(today_bars))
+    if today_bars and n_prior > 0 and not (is_pre_open and is_prior_session_bars):
+        prior_close_bar = valid_bars[n_prior - 1]["close"]
+        today_open_bar = today_bars[0]["open"]
+        gap_shift = today_open_bar - prior_close_bar
+        if abs(gap_shift) >= (5.0 * idx_scale):
+            bars_for_5m = [
+                {
+                    "timestamp": b["timestamp"],
+                    "open": b["open"] + gap_shift,
+                    "high": b["high"] + gap_shift,
+                    "low": b["low"] + gap_shift,
+                    "close": b["close"] + gap_shift,
+                }
+                for b in valid_bars[:n_prior]
+            ] + valid_bars[n_prior:]
+
+    def _agg_5m_ohlc(src_bars: List[Dict[str, Any]]) -> List[Dict[str, float]]:
+        if not src_bars:
+            return []
+        if src_bars[-1]["timestamp"] > 0:
+            bk: Dict[int, Dict[str, float]] = {}
+            for b in src_bars:
+                b_idx = int(b["timestamp"] // 300) if b["timestamp"] > 0 else 0
+                cur_b = bk.get(b_idx)
+                if cur_b is None:
+                    bk[b_idx] = {"open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"]}
+                else:
+                    cur_b["high"] = max(cur_b["high"], b["high"])
+                    cur_b["low"] = min(cur_b["low"], b["low"])
+                    cur_b["close"] = b["close"]
+            return [bk[k] for k in sorted(bk.keys())]
+        res: List[Dict[str, float]] = []
+        for i in range(0, len(src_bars), 5):
+            chunk = src_bars[i : i + 5]
+            res.append({
+                "open": chunk[0]["open"],
+                "high": max(x["high"] for x in chunk),
+                "low": min(x["low"] for x in chunk),
+                "close": chunk[-1]["close"],
+            })
+        return res
+
+    # Aggregate gap-adjusted 5m OHLC bars for EMA, ATR, RSI, ADX & intraday same-session Market Structure
+    bars_5m_ohlc = _agg_5m_ohlc(bars_for_5m)
+    today_5m_ohlc = _agg_5m_ohlc(today_bars) if (today_bars and n_prior > 0) else bars_5m_ohlc
+
+    bars_5m = [b["close"] for b in bars_5m_ohlc]
+    if bars_5m and bar_spot > 0:
+        bars_5m[-1] = bar_spot
+        bars_5m_ohlc[-1]["close"] = bar_spot
+        bars_5m_ohlc[-1]["high"] = max(bars_5m_ohlc[-1]["high"], bar_spot)
+        bars_5m_ohlc[-1]["low"] = min(bars_5m_ohlc[-1]["low"], bar_spot)
+        if today_5m_ohlc and today_5m_ohlc is not bars_5m_ohlc:
+            today_5m_ohlc[-1]["close"] = bar_spot
+            today_5m_ohlc[-1]["high"] = max(today_5m_ohlc[-1]["high"], bar_spot)
+            today_5m_ohlc[-1]["low"] = min(today_5m_ohlc[-1]["low"], bar_spot)
 
     ema9 = _calc_ema(bars_5m, 9)
     ema21 = _calc_ema(bars_5m, 21) if len(bars_5m) >= 10 else None
+    ema_tol = round(1.5 * idx_scale, 2)
     if ema9 is not None and ema21 is not None:
-        if ema9 > ema21 + 1.5:
+        if ema9 > ema21 + ema_tol:
             ema_cross = "BULLISH"
-        elif ema9 < ema21 - 1.5:
+        elif ema9 < ema21 - ema_tol:
             ema_cross = "BEARISH"
         else:
             ema_cross = "FLAT"
     else:
         ema_cross = "UNAVAILABLE"
 
+    atr_5m, adx_5m, plus_di, minus_di = _calc_atr_adx(bars_5m_ohlc, period=14)
+    rsi14_5m = _calc_rsi(bars_5m, period=14)
+
+    # Same-session Market Structure (never compare yesterday's swings against today's open)
+    market_structure = "COMPRESSION"
+    if len(today_5m_ohlc) >= 6:
+        s1_h = max(b["high"] for b in today_5m_ohlc[-6:-3])
+        s2_h = max(b["high"] for b in today_5m_ohlc[-3:])
+        s1_l = min(b["low"] for b in today_5m_ohlc[-6:-3])
+        s2_l = min(b["low"] for b in today_5m_ohlc[-3:])
+        if s2_h > s1_h + (2.0 * idx_scale) and s2_l >= s1_l - (2.0 * idx_scale):
+            market_structure = "HH_HL_UPTREND"
+        elif s2_l < s1_l - (2.0 * idx_scale) and s2_h <= s1_h + (2.0 * idx_scale):
+            market_structure = "LH_LL_DOWNTREND"
+    elif is_open is True and today_bars:
+        if len(today_bars) >= 12:
+            mid_i = len(today_bars) // 2
+            s1_h = max(b["high"] for b in today_bars[:mid_i])
+            s2_h = max(b["high"] for b in today_bars[mid_i:])
+            s1_l = min(b["low"] for b in today_bars[:mid_i])
+            s2_l = min(b["low"] for b in today_bars[mid_i:])
+            if s2_h > s1_h + (2.0 * idx_scale) and s2_l >= s1_l - (2.0 * idx_scale):
+                market_structure = "HH_HL_UPTREND"
+            elif s2_l < s1_l - (2.0 * idx_scale) and s2_h <= s1_h + (2.0 * idx_scale):
+                market_structure = "LH_LL_DOWNTREND"
+        else:
+            market_structure = "OPENING_STRUCTURE_FORMING"
+
+    # 15m Opening Range Breakout (ORB) & Opening Gap Classifier
+    orb_high, orb_low, orb_state = 0.0, 0.0, ("OPENING_RANGE_FORMING" if (is_open is True and tick_open > 0) else "INSUFFICIENT_BARS")
+    gap_pts, gap_pct, gap_type = 0.0, 0.0, "BALANCED_OPEN"
+    if is_pre_open and is_prior_session_bars and tick_open > 0:
+        day_open_px = float(tick_open)
+    else:
+        day_open_px = float(today_bars[0].get("open") or tick_open or spot) if today_bars else float(tick_open or 0.0)
+    if prev_close > 0 and day_open_px > 0 and (today_bars or is_open is True or is_pre_open):
+        gap_pts = round(day_open_px - prev_close, 2)
+        gap_pct = round((gap_pts / prev_close) * 100.0, 2)
+    if today_bars:
+        orb_slice = today_bars[:15]
+        orb_high = round(max(b["high"] for b in orb_slice), 2)
+        orb_low = round(min(b["low"] for b in orb_slice), 2)
+        if len(today_bars) >= 15 and spot > 0:
+            if spot > orb_high + (3.0 * idx_scale):
+                orb_state = "ABOVE_ORB_HIGH"
+            elif spot < orb_low - (3.0 * idx_scale):
+                orb_state = "BELOW_ORB_LOW"
+            else:
+                orb_state = "INSIDE_ORB"
+        elif today_bars:
+            orb_state = "OPENING_RANGE_FORMING"
+
+    if (today_bars or is_open is True) and prev_close > 0 and day_open_px > 0:
+        if gap_pct >= 0.35:
+            gap_type = "GAP_UP_AND_GO" if (spot > vwap and orb_state == "ABOVE_ORB_HIGH") else (
+                "GAP_UP_FILLING" if (vwap > 0 and spot < vwap) else "GAP_UP_HOLDING"
+            )
+        elif gap_pct <= -0.35:
+            gap_type = "GAP_DOWN_AND_GO" if (vwap > 0 and spot < vwap and orb_state == "BELOW_ORB_LOW") else (
+                "GAP_DOWN_FILLING" if (vwap > 0 and spot > vwap) else "GAP_DOWN_HOLDING"
+            )
+
+    # Session VWAP dispersion sigma & z-score
+    vwap_sigma, vwap_zscore = 0.0, 0.0
+    if vwap > 0 and today_bars and spot > 0:
+        sq_diffs = [(b["close"] - vwap) ** 2 for b in today_bars if b["close"] > 0]
+        if len(sq_diffs) >= 5:
+            vwap_sigma = round(max(5.0 * idx_scale, math.sqrt(sum(sq_diffs) / len(sq_diffs))), 2)
+            vwap_zscore = round((spot - vwap) / vwap_sigma, 2)
+
     runway_to_vwap = round(vwap - spot, 2) if (vwap > 0 and spot > 0) else 0.0
 
-    # Late-chase exhaustion flags: day already stretched >=135 pts into Day Low/High without waterfall/breakout
+    # Scaled exhaustion thresholds: ~135 pts for Nifty@15VIX, ~335 pts for BankNifty@15VIX
+    ext_thresh = round(135.0 * scale, 1)
+    rebound_cap = round(35.0 * scale, 1)
+    pdl_pdh_pad = round(15.0 * idx_scale, 1)
+    mom_burst = round(35.0 * scale, 1)
+    gap_up_filling = gap_pct >= 0.45 and prev_close > 0 and spot > (prev_close + 15.0 * idx_scale) and mom_15m <= (-35.0 * scale)
+    gap_down_filling = gap_pct <= -0.45 and prev_close > 0 and spot < (prev_close - 15.0 * idx_scale) and mom_15m >= (35.0 * scale)
+
+    # Late-chase exhaustion flags (calibrated for gap-fills so real gap-fill shorts/longs aren't trapped)
     late_put_chase = bool(
         spot > 0
         and day_high > 0
         and day_low > 0
-        and drop_from_day_high >= 135.0
-        and bounce_from_day_low <= 35.0
-        and (pdl <= 0 or spot > pdl + 15.0)
-        and mom_5m > -35.0
+        and not gap_up_filling
+        and drop_from_day_high >= ext_thresh
+        and bounce_from_day_low <= rebound_cap
+        and (pdl <= 0 or spot > pdl + pdl_pdh_pad)
+        and mom_5m > -mom_burst
     )
     late_call_chase = bool(
         spot > 0
         and day_high > 0
         and day_low > 0
-        and bounce_from_day_low >= 135.0
-        and drop_from_day_high <= 35.0
-        and (pdh <= 0 or spot < pdh - 15.0)
-        and mom_5m < 35.0
+        and not gap_down_filling
+        and bounce_from_day_low >= ext_thresh
+        and drop_from_day_high <= rebound_cap
+        and (pdh <= 0 or spot < pdh - pdl_pdh_pad)
+        and mom_5m < mom_burst
     )
 
-    above_ema9 = ema9 is None or spot >= ema9 - 2.0
-    below_ema9 = ema9 is None or spot <= ema9 + 2.0
-    if (mom_5m >= 22.0 or mom_15m >= 35.0) and bounce_30m_low >= 35.0 and above_ema9 and runway_to_vwap >= 35.0:
+    above_ema9 = ema9 is None or spot >= ema9 - (2.0 * idx_scale)
+    below_ema9 = ema9 is None or spot <= ema9 + (2.0 * idx_scale)
+    scalp_5m_th = round(22.0 * idx_scale, 1)
+    imp_5m_th = round(20.0 * idx_scale, 1)
+    mom_15m_th = round(35.0 * idx_scale, 1)
+    swing_th = round(35.0 * idx_scale, 1)
+    grind_low_th = round(65.0 * idx_scale, 1)
+    grind_15m_th = round(12.0 * idx_scale, 1)
+    grind_5m_th = round(2.0 * idx_scale, 1)
+
+    if (mom_5m >= scalp_5m_th or mom_15m >= mom_15m_th) and bounce_30m_low >= swing_th and above_ema9 and runway_to_vwap >= swing_th:
         st_regime = "BULLISH_REVERSAL_SCALP"
-    elif (mom_5m >= 20.0 or mom_15m >= 35.0) and above_ema9:
+    elif (mom_5m >= imp_5m_th or mom_15m >= mom_15m_th) and above_ema9:
         st_regime = "BULLISH_IMPULSE"
-    elif ema_cross == "BULLISH" and above_ema9 and mom_15m >= 12.0 and mom_5m >= 2.0 and (bounce_from_day_low >= 65.0 or bounce_30m_low >= 35.0):
+    elif ema_cross == "BULLISH" and above_ema9 and mom_15m >= grind_15m_th and mom_5m >= grind_5m_th and (bounce_from_day_low >= grind_low_th or bounce_30m_low >= swing_th):
         st_regime = "BULLISH_TREND_GRIND"
-    elif (mom_5m <= -22.0 or mom_15m <= -35.0) and drop_30m_high >= 35.0 and below_ema9 and runway_to_vwap <= -35.0:
+    elif (mom_5m <= -scalp_5m_th or mom_15m <= -mom_15m_th) and drop_30m_high >= swing_th and below_ema9 and runway_to_vwap <= -swing_th:
         st_regime = "BEARISH_REJECTION_SCALP"
-    elif (mom_5m <= -20.0 or mom_15m <= -35.0) and below_ema9:
+    elif (mom_5m <= -imp_5m_th or mom_15m <= -mom_15m_th) and below_ema9:
         st_regime = "BEARISH_IMPULSE"
-    elif ema_cross == "BEARISH" and below_ema9 and mom_15m <= -12.0 and mom_5m <= -2.0 and (drop_from_day_high >= 65.0 or drop_30m_high >= 35.0):
+    elif ema_cross == "BEARISH" and below_ema9 and mom_15m <= -grind_15m_th and mom_5m <= -grind_5m_th and (drop_from_day_high >= grind_low_th or drop_30m_high >= swing_th):
         st_regime = "BEARISH_TREND_GRIND"
     else:
         st_regime = "RANGE_CHOP"
@@ -397,6 +664,20 @@ def compute_short_term_technicals(
         "ema9_5m": ema9,
         "ema21_5m": ema21,
         "ema_cross_5m": ema_cross,
+        "atr_5m_pts": atr_5m,
+        "rsi14_5m": rsi14_5m,
+        "adx14_5m": adx_5m,
+        "plus_di_5m": plus_di,
+        "minus_di_5m": minus_di,
+        "market_structure": market_structure,
+        "orb_high": orb_high,
+        "orb_low": orb_low,
+        "orb_state": orb_state,
+        "gap_pts": gap_pts,
+        "gap_pct": gap_pct,
+        "gap_type": gap_type,
+        "vwap_sigma_pts": vwap_sigma,
+        "vwap_zscore": vwap_zscore,
         "swing_30m_high": swing_30_high,
         "swing_30m_low": swing_30_low,
         "bounce_from_30m_low_pts": bounce_30m_low,
@@ -410,6 +691,8 @@ def compute_short_term_technicals(
         "late_call_chase": late_call_chase,
         "short_term_regime": st_regime,
         "bars_5m_count": len(bars_5m),
+        "bars_session_date": latest_bar_day or None,
+        "is_prior_session_bars": is_prior_session_bars,
     }
 
 
@@ -454,9 +737,12 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     else:
         pin_risk = "LOW"
 
-    # ATM Straddle & ATM±3 Core ΔOI Skew
+    # ATM Straddle, IV Skew & ATM±3 Core ΔOI Skew
     atm_straddle = 0.0
     implied_move = 0.0
+    ce_iv_atm = 0.0
+    pe_iv_atm = 0.0
+    iv_skew_pct = 0.0
     ce_doi_core = 0
     pe_doi_core = 0
     if spot > 0 and chain:
@@ -465,6 +751,10 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
         atm_pe = chain.get(f"{atm}PE") or {}
         ce_p = float(atm_ce.get("ltp") or 0.0)
         pe_p = float(atm_pe.get("ltp") or 0.0)
+        ce_iv_atm = round(float(atm_ce.get("iv") or 0.0), 2)
+        pe_iv_atm = round(float(atm_pe.get("iv") or 0.0), 2)
+        if ce_iv_atm > 0 and pe_iv_atm > 0:
+            iv_skew_pct = round(pe_iv_atm - ce_iv_atm, 2)
         if ce_p > 0 and pe_p > 0:
             atm_straddle = round(ce_p + pe_p, 2)
             implied_move = round(0.85 * atm_straddle, 1)
@@ -481,18 +771,34 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
             elif k.endswith("PE"):
                 pe_doi_core += doi
 
-    if ce_doi_core > 250_000 and pe_doi_core > 250_000:
-        oi_flow_bias = "STRADDLE_WRITING_PIN"
-    elif ce_doi_core < -150_000 and pe_doi_core > 0:
+    if ce_doi_core < -150_000 and pe_doi_core > 0:
         oi_flow_bias = "CALL_SHORT_COVERING"
     elif pe_doi_core < -150_000 and ce_doi_core > 0:
         oi_flow_bias = "PUT_UNWINDING_CAPITULATION"
-    elif ce_doi_core > 200_000 and ce_doi_core > (pe_doi_core + 200_000):
+    elif ce_doi_core > 200_000 and ce_doi_core >= max(pe_doi_core * 1.75, pe_doi_core + 200_000):
         oi_flow_bias = "CALL_WRITING_CAP"
-    elif pe_doi_core > 200_000 and pe_doi_core > (ce_doi_core + 200_000):
+    elif pe_doi_core > 200_000 and pe_doi_core >= max(ce_doi_core * 1.75, ce_doi_core + 200_000):
         oi_flow_bias = "PUT_WRITING_FLOOR"
+    elif ce_doi_core > 250_000 and pe_doi_core > 250_000:
+        oi_flow_bias = "STRADDLE_WRITING_PIN"
     else:
         oi_flow_bias = "BALANCED_FLOW"
+
+    vix_chg_pct = float((indices.get("INDIAVIX") or {}).get("pct_change") or 0.0)
+    drop_day_hi = float(st.get("drop_from_day_high_pts") or 0.0)
+    bounce_day_lo = float(st.get("bounce_from_day_low_pts") or 0.0)
+    if gamma_regime == "LONG_GAMMA_PIN" and oi_flow_bias == "STRADDLE_WRITING_PIN":
+        seller_trap_risk = "HIGH_STRADDLE_PIN"
+    elif (oi_flow_bias == "PUT_WRITING_FLOOR" and gamma_regime == "LONG_GAMMA_PIN") or (
+        pe_doi_core >= 5_000_000 and drop_day_hi >= 220.0 and vix_chg_pct <= 0.5
+    ):
+        seller_trap_risk = "HIGH_PUT_WRITER_FLOOR"
+    elif (oi_flow_bias == "CALL_WRITING_CAP" and gamma_regime == "LONG_GAMMA_PIN") or (
+        ce_doi_core >= 5_000_000 and bounce_day_lo >= 220.0 and vix_chg_pct <= 0.5
+    ):
+        seller_trap_risk = "HIGH_CALL_WRITER_CAP"
+    else:
+        seller_trap_risk = "LOW"
 
     # Weighted heavyweight return vs raw simple average
     weighted_num = 0.0
@@ -514,11 +820,17 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     bn_rel_strength = round(bank_chg - nifty_chg, 2)
     st_regime = str(st.get("short_term_regime") or "RANGE_CHOP")
     dcvd = int(of.get("delta_nifty_cvd_1m") or 0)
+    orb_state = str(st.get("orb_state") or "INSUFFICIENT_BARS")
+    gap_type = str(st.get("gap_type") or "BALANCED_OPEN")
 
     if pin_risk == "HIGH" and st_regime == "RANGE_CHOP":
         playbook = "GAMMA_PIN_THETA_TRAP"
     elif gamma_regime == "SHORT_GAMMA_ACCELERATOR" and st_regime in ("BULLISH_IMPULSE", "BEARISH_IMPULSE"):
         playbook = "SHORT_GAMMA_TREND_CASCADE"
+    elif gap_type in ("GAP_UP_AND_GO", "GAP_DOWN_AND_GO") and st_regime != "RANGE_CHOP" and pin_risk != "HIGH":
+        playbook = "ORB_GAP_GO_TREND"
+    elif gap_type in ("GAP_UP_FILLING", "GAP_DOWN_FILLING") and abs(dcvd) > 0:
+        playbook = "GAP_FILL_MEAN_REVERT"
     elif st_regime in ("BULLISH_REVERSAL_SCALP", "BEARISH_REJECTION_SCALP") and pin_risk != "HIGH":
         playbook = "SCALP_REVERSAL_WITH_FLOW"
     elif st_regime in ("BULLISH_TREND_GRIND", "BEARISH_TREND_GRIND") and abs(dcvd) > 0 and pin_risk != "HIGH":
@@ -536,13 +848,24 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
         "pin_risk": pin_risk,
         "atm_straddle_px": atm_straddle,
         "implied_move_pts": implied_move,
+        "ce_iv_atm": ce_iv_atm,
+        "pe_iv_atm": pe_iv_atm,
+        "iv_skew_pct": iv_skew_pct,
         "expected_upper": round(spot + implied_move, 1) if (spot > 0 and implied_move > 0) else 0.0,
         "expected_lower": round(spot - implied_move, 1) if (spot > 0 and implied_move > 0) else 0.0,
         "ce_oi_delta_core": ce_doi_core,
         "pe_oi_delta_core": pe_doi_core,
         "oi_flow_bias": oi_flow_bias,
+        "seller_trap_risk": seller_trap_risk,
         "hw_weighted_chg_pct": hw_weighted_chg,
         "banknifty_rel_strength_pct": bn_rel_strength,
+        "orb_state": orb_state,
+        "gap_type": gap_type,
+        "atr_5m_pts": st.get("atr_5m_pts"),
+        "adx_5m": st.get("adx14_5m"),
+        "rsi_5m": st.get("rsi14_5m"),
+        "market_structure": st.get("market_structure"),
+        "vwap_zscore": st.get("vwap_zscore"),
         "quant_playbook": playbook,
     }
 
@@ -638,13 +961,22 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     else:
         fair_carry = nifty_spot * 0.0040 if (nifty_spot > 0 and fut_prem > 25.0) else 0.0
     adj_basis = fut_prem - fair_carry
-    ev_basis = "BULLISH" if adj_basis >= 15.0 else ("BEARISH" if adj_basis <= -15.0 else "NEUTRAL")
     carry_tag = f" | dte {fut_dte:.0f}d" if fut_dte is not None else ""
-    factors.append(_f(3, "Futures Cost-of-Carry Basis", "Spot & Futures", fut_ltp > 0, f"Prem {fut_prem:+.1f} (adj {adj_basis:+.1f}{carry_tag})", ev_basis, True))
+    if session_ctx.get("market_session") == "PRE_OPEN":
+        ev_basis = "NEUTRAL"
+        basis_val = f"Prem {fut_prem:+.1f} (Pre-open fut pending 09:15{carry_tag})"
+    else:
+        ev_basis = "BULLISH" if adj_basis >= 15.0 else ("BEARISH" if adj_basis <= -15.0 else "NEUTRAL")
+        basis_val = f"Prem {fut_prem:+.1f} (adj {adj_basis:+.1f}{carry_tag})"
+    factors.append(_f(3, "Futures Cost-of-Carry Basis", "Spot & Futures", fut_ltp > 0, basis_val, ev_basis, True))
 
     ev_vwap = "BULLISH" if dist_vwap >= 20.0 else ("BEARISH" if dist_vwap <= -20.0 else "NEUTRAL")
     factors.append(_f(4, "VWAP Trend & Distance", "Spot & Futures", vwap > 0 and nifty_spot > 0, f"VWAP {vwap:.1f} ({dist_vwap:+.1f} pts)", ev_vwap, True))
-    ev_vol = "BULLISH" if (d_vol > 0 and nifty_chg_pct > 0) else ("BEARISH" if (d_vol > 0 and nifty_chg_pct < 0) else "NEUTRAL")
+    st_ref = nifty.get("short_term") or {}
+    d_price = float(nifty.get("delta_price_1m") or 0.0)
+    mom5_v = float(st_ref.get("momentum_5m_pts") or 0.0)
+    intra_dir = d_price if abs(d_price) >= 3.0 else (mom5_v if abs(mom5_v) >= 8.0 else dist_vwap)
+    ev_vol = "BULLISH" if (d_vol > 0 and intra_dir > 5.0) else ("BEARISH" if (d_vol > 0 and intra_dir < -5.0) else "NEUTRAL")
     factors.append(_f(5, "Futures Volume & ΔVol", "Spot & Futures", fut_vol > 0, f"Vol {fut_vol/100000:.1f}L (Δ {d_vol:+d})", ev_vol, is_open))
 
     # B: Options & Greeks (6-16)
@@ -657,20 +989,42 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     call_wall_strike = float("".join(ch for ch in top_ce_key if ch.isdigit()) or 0)
     put_wall_strike = float("".join(ch for ch in top_pe_key if ch.isdigit()) or 0)
-    ev_cw = "BEARISH" if (call_wall_strike > 0 and nifty_spot < call_wall_strike) else "NEUTRAL"
-    ev_pw = "BULLISH" if (put_wall_strike > 0 and nifty_spot > put_wall_strike) else "NEUTRAL"
+    wall_zone = max(25.0, nifty_spot * 0.0035) if nifty_spot > 0 else 80.0
+    if call_wall_strike > 0 and nifty_spot > 0:
+        if nifty_spot > call_wall_strike + 15.0:
+            ev_cw = "BULLISH"  # Breakout above Call OI Wall triggers short covering
+        elif nifty_spot >= call_wall_strike - wall_zone:
+            ev_cw = "BEARISH"  # Approaching overhead Call OI Wall resistance
+        else:
+            ev_cw = "NEUTRAL"
+    else:
+        ev_cw = "NEUTRAL"
+    if put_wall_strike > 0 and nifty_spot > 0:
+        if nifty_spot < put_wall_strike - 15.0:
+            ev_pw = "BEARISH"  # Breakdown below Put OI Wall support
+        elif nifty_spot <= put_wall_strike + wall_zone:
+            ev_pw = "BULLISH"  # Defending Put OI Wall floor
+        else:
+            ev_pw = "NEUTRAL"
+    else:
+        ev_pw = "NEUTRAL"
     factors.append(_f(8, "Overhead Call OI Wall", "Options & Greeks", bool(top_ce_key), f"{top_ce_key or 'N/A'} OI {top_ce_oi/1e6:.2f}M", ev_cw, False))
     pe_doi = int(atm_pe.get("delta_oi") or 0)
-    ev_pw_flow = "BEARISH" if pe_doi < -50000 else ev_pw
+    pe_unwind_thresh = -325_000 if max(top_ce_oi, top_pe_oi) > 500_000 else -50_000
+    ev_pw_flow = "BEARISH" if pe_doi < pe_unwind_thresh else ev_pw
     factors.append(_f(9, "Put Wall & ATM ΔOI Flow", "Options & Greeks", bool(top_pe_key), f"{top_pe_key or 'N/A'} OI {top_pe_oi/1e6:.2f}M (ATM dOI {pe_doi:+,})", ev_pw_flow, False))
 
     sample_opt = atm_pe if ev_spot == "BEARISH" else (atm_ce or atm_pe)
     sample_opt_key = atm_pe_key if sample_opt is atm_pe else (atm_ce_key or atm_pe_key)
     delta_v = float(sample_opt.get("delta") or 0.0)
-    factors.append(_f(10, "ATM Option Delta", "Options & Greeks", delta_v != 0.0, f"{sample_opt_key or 'ATM'} Δ {delta_v:+.3f}", ev_spot if delta_v != 0 else "NEUTRAL", False))
+    ev_delta = ("BULLISH" if (sample_opt is atm_ce and delta_v >= 0.58) else ("BEARISH" if (sample_opt is atm_pe and abs(delta_v) >= 0.58) else "NEUTRAL")) if delta_v != 0 else "NEUTRAL"
+    factors.append(_f(10, "ATM Option Delta", "Options & Greeks", delta_v != 0.0, f"{sample_opt_key or 'ATM'} Δ {delta_v:+.3f}", ev_delta, False))
 
     gex_val = float(opt.get("NIFTY_GEX") or 0.0)
-    ev_gex = "BULLISH" if gex_val > 1e10 and nifty_chg_pct > 0 else ("BEARISH" if gex_val < 0 else "NEUTRAL")
+    if gex_val < -25e9:
+        ev_gex = "BULLISH" if (dist_vwap > 20.0 and mom5_v > 5.0) else ("BEARISH" if (dist_vwap < -20.0 and mom5_v < -5.0) else "NEUTRAL")
+    else:
+        ev_gex = "NEUTRAL"  # Positive GEX dampens moves; short gamma accelerates with trend
     factors.append(_f(11, "Dealer Gamma Exposure (GEX)", "Options & Greeks", gex_val != 0.0, f"GEX {gex_val/1e9:.2f}B", ev_gex, False))
     theta_v = float(sample_opt.get("theta") or 0.0)
     factors.append(_f(12, "Option Theta Decay", "Options & Greeks", theta_v != 0.0, f"Theta {theta_v:.2f}/day", "NEUTRAL", False))
@@ -768,8 +1122,24 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     # E: Global Macro, News & Institutional (27-32) — marked non-critical for intraday execution gating
     gift = macro.get("GIFT_NIFTY")
     gift_chg = float(macro.get("GIFT_NIFTY_change") or 0.0)
-    ev_gift = "BULLISH" if gift_chg > 35 else ("BEARISH" if gift_chg < -35 else "NEUTRAL")
-    factors.append(_f(27, "GIFT Nifty Benchmark", "Macro & News", gift is not None, f"GIFT {gift} ({gift_chg:+.1f})" if gift else "Pending", ev_gift, False))
+    gift_gap = macro.get("GIFT_implied_gap_pts")
+    gift_vs_fut = round(float(gift) - fut_ltp, 2) if (gift is not None and fut_ltp > 0) else None
+    if not is_open and gift_gap is not None:
+        gift_sig = float(gift_gap)
+    elif is_open and gift_vs_fut is not None:
+        gift_sig = float(gift_vs_fut)
+    else:
+        gift_sig = gift_chg
+    ev_gift = "BULLISH" if gift_sig > 35 else ("BEARISH" if gift_sig < -35 else "NEUTRAL")
+    if gift and not is_open and gift_gap is not None:
+        gift_val = f"GIFT {gift} (gap {float(gift_gap):+.1f} | chg {gift_chg:+.1f})"
+    elif gift and is_open and gift_vs_fut is not None:
+        gift_val = f"GIFT {gift} (vs Fut {gift_vs_fut:+.1f} | chg {gift_chg:+.1f})"
+    elif gift:
+        gift_val = f"GIFT {gift} ({gift_chg:+.1f})"
+    else:
+        gift_val = "Pending"
+    factors.append(_f(27, "GIFT Nifty Benchmark", "Macro & News", gift is not None, gift_val, ev_gift, False))
     dxy = macro.get("DXY")
     factors.append(_f(28, "US Dollar Index (DXY)", "Macro & News", dxy is not None, f"DXY {dxy:.2f}" if dxy else "Pending", "NEUTRAL", False))
     crude = macro.get("CRUDE")
@@ -792,8 +1162,24 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     neutral = sum(1 for x in factors if x["evidence"] in ("NEUTRAL", "MISSING"))
     hard_unavail = sum(1 for x in factors if x["critical"] and x["status"] == "UNAVAILABLE")
     directional_votes = bullish + bearish
-    net_alignment_pct = round((max(bullish, bearish) / max(1, directional_votes)) * 100.0, 1) if directional_votes else 0.0
+    # Apply a 6-factor participation floor so sparse/dead markets (e.g. 4 bear, 1 bull, 27 neutral) don't read as 80% alignment
+    net_alignment_pct = round((max(bullish, bearish) / max(6, directional_votes)) * 100.0, 1) if directional_votes else 0.0
     dominant_bias = "BULLISH" if bullish > bearish + 1 else ("BEARISH" if bearish > bullish + 1 else "NEUTRAL")
+
+    # Category-weighted conviction score (0-100): Price/Futures 30%, Orderflow/Options 40%, Breadth 25%, Macro 5%
+    cat_weights = {"Spot & Futures": 0.30, "Options & Greeks": 0.25, "Orderflow": 0.20, "Breadth": 0.20, "Macro & News": 0.05}
+    lead_ev = dominant_bias if dominant_bias in ("BULLISH", "BEARISH") else ("BULLISH" if bullish > bearish else ("BEARISH" if bearish > bullish else ""))
+    weighted_score = 0.0
+    if lead_ev:
+        for cat, wt in cat_weights.items():
+            cat_items = [x for x in factors if x.get("category") == cat]
+            dir_items = [x for x in cat_items if x.get("evidence") in ("BULLISH", "BEARISH")]
+            if dir_items:
+                aligned = sum(1 for x in dir_items if x.get("evidence") == lead_ev)
+                weighted_score += wt * (aligned / max(2, len(dir_items)))
+        if dominant_bias == "NEUTRAL" and directional_votes > 0:
+            weighted_score *= (abs(bullish - bearish) / float(directional_votes))
+    conviction_score = round(min(100.0, weighted_score * 100.0 + (20.0 if (dominant_bias != "NEUTRAL" and directional_votes >= 8 and net_alignment_pct >= 75.0) else 0.0)), 1)
 
     st_nifty = nifty.get("short_term") or {}
     return {
@@ -807,11 +1193,16 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
             "neutral_count": neutral,
             "critical_failures": hard_unavail,
             "net_alignment_pct": net_alignment_pct,
+            "quant_conviction_score": conviction_score,
             "dominant_bias": dominant_bias,
             "session_status": session_ctx.get("market_session"),
             "short_term_regime": st_nifty.get("short_term_regime", "UNKNOWN"),
             "momentum_5m_pts": st_nifty.get("momentum_5m_pts", 0.0),
             "momentum_15m_pts": st_nifty.get("momentum_15m_pts", 0.0),
+            "adx_5m": st_nifty.get("adx14_5m"),
+            "rsi_5m": st_nifty.get("rsi14_5m"),
+            "orb_state": st_nifty.get("orb_state"),
+            "gap_type": st_nifty.get("gap_type"),
             "late_put_chase": bool(st_nifty.get("late_put_chase", False)),
             "late_call_chase": bool(st_nifty.get("late_call_chase", False)),
         },
@@ -892,7 +1283,7 @@ def build_closed_session_fallback_decision(
         "risk_controls": {
             "execution_authorized": False,
             "max_lots_permitted": 0,
-            "min_confidence_required": int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78),
+            "min_confidence_required": max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90)),
             "market_session": market_session,
             "new_entries_allowed": False,
             "open_positions_count": len(open_pos),
@@ -1184,8 +1575,12 @@ class StateBuilder:
                         "source": tick.get("source", "live"),
                     }
 
-            # 6. Portfolio Positions
-            paper_positions_raw = await redis_db.redis.get("PAPER_POSITIONS")
+            # 6. Portfolio Positions (LIVE broker cache when TRADING_MODE=LIVE, PAPER_POSITIONS otherwise)
+            active_mode = str(getattr(settings, "TRADING_MODE", "PAPER") or "PAPER").upper()
+            pos_redis_key = "LIVE_POSITIONS" if active_mode == "LIVE" else "PAPER_POSITIONS"
+            paper_positions_raw = await redis_db.redis.get(pos_redis_key)
+            if not paper_positions_raw and active_mode != "LIVE":
+                paper_positions_raw = await redis_db.redis.get("PAPER_POSITIONS")
             portfolio = json.loads(paper_positions_raw) if paper_positions_raw else {}
 
             # 6.5 Institutional FII/DII & Real Prev Day OHLC
@@ -1210,6 +1605,7 @@ class StateBuilder:
                 },
             }
 
+            await ensure_nse_holidays_loaded()
             session_ctx = get_market_session_context()
             market_time = session_ctx["market_time"]
             market_open = session_ctx["is_market_open"]
@@ -1281,7 +1677,7 @@ class StateBuilder:
             analysis_raw = await redis_db.redis.get("LATEST_MARKET_ANALYSIS")
             latest_analysis = json.loads(analysis_raw) if analysis_raw else []
 
-            multi_day_memory = await self.memory_engine.get_multi_day_context()
+            multi_day_memory = await self.memory_engine.get_multi_day_context(mode=active_mode)
             last_poll_ts = feed_status.get("last_poll_ts")
             data_age_sec = round(max(0.0, now_ts - float(last_poll_ts)), 1) if last_poll_ts else None
 
@@ -1289,6 +1685,7 @@ class StateBuilder:
             bn_candles_doc = await redis_db.get_json("CHART:CANDLES:BANKNIFTY") or {}
             n_prev = prev_ohlc.get("NIFTY50") or {}
             bn_prev = prev_ohlc.get("BANKNIFTY") or {}
+            is_pre_open = session_ctx.get("market_session") == "PRE_OPEN"
             n_short_term = compute_short_term_technicals(
                 n_candles_doc.get("candles") or [],
                 spot=nifty_spot,
@@ -1297,6 +1694,12 @@ class StateBuilder:
                 pdl=float(n_prev.get("pdl") or n_prev.get("low") or 0.0),
                 tick_high=float(nifty_tick.get("high", 0.0) or 0.0),
                 tick_low=float(nifty_tick.get("low", 0.0) or 0.0),
+                prev_close=float(nifty_tick.get("close") or n_prev.get("close") or n_prev.get("pdc") or 0.0),
+                vix_ltp=vix_spot,
+                is_open=market_open,
+                session_date=session_ctx.get("trade_date", ""),
+                tick_open=float(nifty_tick.get("open", 0.0) or 0.0),
+                is_pre_open=is_pre_open,
             )
             bn_short_term = compute_short_term_technicals(
                 bn_candles_doc.get("candles") or [],
@@ -1306,6 +1709,12 @@ class StateBuilder:
                 pdl=float(bn_prev.get("pdl") or bn_prev.get("low") or 0.0),
                 tick_high=float(bank_tick.get("high", 0.0) or 0.0),
                 tick_low=float(bank_tick.get("low", 0.0) or 0.0),
+                prev_close=float(bank_tick.get("close") or bn_prev.get("close") or bn_prev.get("pdc") or 0.0),
+                vix_ltp=vix_spot,
+                is_open=market_open,
+                session_date=session_ctx.get("trade_date", ""),
+                tick_open=float(bank_tick.get("open", 0.0) or 0.0),
+                is_pre_open=is_pre_open,
             )
 
             dte_nifty = None
@@ -1328,6 +1737,15 @@ class StateBuilder:
             except Exception:
                 pass
 
+            macro_markets = dict(macro_state.get("markets", {}) or {})
+            gift_px = macro_markets.get("GIFT_NIFTY")
+            if gift_px and not market_open:
+                fut_ref = float(nifty_fut or 0.0) or float(n_prev.get("close") or nifty_spot or 0.0)
+                if fut_ref > 0:
+                    imp_gap = round(float(gift_px) - fut_ref, 2)
+                    macro_markets["GIFT_implied_gap_pts"] = imp_gap
+                    macro_markets["GIFT_implied_gap_pct"] = round((imp_gap / fut_ref) * 100.0, 2)
+
             state: Dict[str, Any] = {
                 "market_time": market_time,
                 "ist_datetime": session_ctx["ist_datetime"],
@@ -1337,6 +1755,7 @@ class StateBuilder:
                 "is_market_open": market_open,
                 "market_session": session_ctx["market_session"],
                 "new_entries_allowed": session_ctx["new_entries_allowed"],
+                "trading_mode": active_mode,
                 "session_context": session_ctx,
                 "analysis_window": get_analysis_window(),
                 "latest_analysis_context": latest_analysis,
@@ -1444,7 +1863,7 @@ class StateBuilder:
                     "chain": option_chain,
                 },
                 "heavyweights": heavyweights,
-                "macro": macro_state.get("markets", {}),
+                "macro": macro_markets,
                 "institutional": fii_dii,
                 "prev_ohlc": prev_ohlc,
                 "breaking_news": macro_state.get("news", {}).get("global_breaking", []),
@@ -1556,11 +1975,7 @@ class StateBuilder:
 
         session_ctx = state_dict.get("session_context") or get_market_session_context()
         scorecard_summary = (state_dict.get("factor_scorecard") or {}).get("summary_metrics") or {}
-        min_conf = (
-            90
-            if str(getattr(settings, "TRADING_MODE", "PAPER")).upper() == "LIVE"
-            else max(70, int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78))
-        )
+        min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
 
         market_part_b = {
             "market_time": state_dict.get("market_time"),
@@ -1603,7 +2018,7 @@ class StateBuilder:
             "open_positions": state_dict.get("portfolio", {}),
             "capital_available": getattr(settings, "MAX_CAPITAL", 50000),
             "trades_executed_today": 0,
-            "max_daily_trades": 3,
+            "max_daily_trades": 5,
             "cooldown_remaining_seconds": 0,
         }
 
@@ -1615,22 +2030,28 @@ class StateBuilder:
                 "continuity_rule": "Cite exact regime shift, session change, or metric delta vs part_a_previous_decision before altering conviction or action.",
                 "audit_rule": "Verify against factor_scorecard_summary (32 dimensions evaluated on server). Keep total_factors_evaluated=32.",
                 "patience_rule": (
-                    f"The 60s re-evaluation loop is an audit heartbeat, not an obligation to trade. Default to OBSERVE when flat unless >= {min_conf}% multi-factor alignment holds and new_entries_allowed is true."
+                    f"SNIPER PATIENCE MANDATE (PAPER & LIVE): Zero obligation to trade. Default to OBSERVE when flat unless >= {min_conf}% conviction, >=74% 32-factor alignment, ADX>=20, Spot outside INSIDE_ORB chop, non-climax 5m tape, confirming 1m CVD, and clean Deep ITM structure all agree simultaneously."
                 ),
                 "hold_vs_observe_rule": (
-                    "STRICT: Output HOLD ONLY when open_positions in part_c is non-empty. When flat (0 open positions), output OBSERVE (during market hours) or MARKET_CLOSED/ANALYSIS (when market is closed)."
+                    "STRICT: Output HOLD or EXIT ONLY when open_positions in part_c is non-empty; when flat output OBSERVE/MARKET_CLOSED/ANALYSIS. When holding an active position: output EXIT IMMEDIATELY (never wait for Hard SL) if 15m momentum, EMA9, and 1m CVD flip decisively against the position; otherwise if holding in profit >=+10 pts (+8.5%), ALWAYS set tightened `stop_loss` at cost+3.5 (or higher, +5.0 BankNifty) — never leave stop_loss null during drift."
                 ),
                 "confidence_separation_rule": (
-                    "Provide separate integer scores (0-100): direction_confidence (structural directional edge), setup_confidence (option/VWAP/OI setup quality), and entry_confidence (executability right now — MUST be 0 if closed, closing embargo, or cooldown > 0)."
+                    "Provide separate integer scores (0-100): direction_confidence (structural directional edge), setup_confidence (option/VWAP/OI setup quality), and entry_confidence (executability right now — MUST be 0 if closed or closing embargo; during post-exit cooldown set honest >=min_conf AND `cooldown_seconds: 0` if waiving cooldown on a confirmed setup, else `entry_confidence: 0`)."
+                ),
+                "situational_cooldown_rule": (
+                    "Post-trade cooldown is SITUATIONAL and decided by YOU via Contract 1 `cooldown_seconds` (int 0..1800), using `last_exit_context` and `cooldown_remaining_seconds` in part_c. After >=60s post-exit, set `cooldown_seconds: 0` when a clear breakout/reversal confirms with >=min_conf% & fresh CVD; set `180-480`s to let post-trend dust settle; set `600-1200`s after whipsaw SL losses in RANGE_CHOP or LONG_GAMMA_PIN."
                 ),
                 "anti_late_chase_rule": (
                     "NEVER trigger ENTER_PUT when short_term.late_put_chase is true (already down >=135 pts into Day Low exhaustion with PDL unbroken), and NEVER trigger ENTER_CALL when short_term.late_call_chase is true."
                 ),
                 "scalp_reversal_rule": (
-                    "If 5m/15m momentum or staircase EMA grind confirms a sustained intraday move (short_term_regime in {'BULLISH_REVERSAL_SCALP','BULLISH_TREND_GRIND'} or {'BEARISH_REJECTION_SCALP','BEARISH_TREND_GRIND'}) with >=35-50 pts runway to VWAP and confirming 1m CVD + option flow, use setup='SCALP_BOUNCE_CALL' or 'SCALP_REJECTION_PUT' instead of staying blinded by full-day VWAP."
+                    "If 5m/15m momentum or staircase EMA grind confirms a sustained intraday move (short_term_regime in {'BULLISH_REVERSAL_SCALP','BULLISH_TREND_GRIND'} or {'BEARISH_REJECTION_SCALP','BEARISH_TREND_GRIND'}) with BOTH aligned 5m & 15m flow (CALL: mom_5m>=20 AND mom_15m>=0; PUT: mom_5m<=-20 AND mom_15m<=0), >=35 pts runway to VWAP, and confirming 1m CVD + option flow, use setup='SCALP_BOUNCE_CALL' or 'SCALP_REJECTION_PUT'. NEVER buy counter-trend dead-cat bounces during GAP_UP_FILLING/GAP_DOWN_FILLING or against LONG_GAMMA_PIN MaxPain headwinds."
                 ),
                 "rag_direction_isolation_rule": (
                     "Check Direction-Isolated, sample_count, and advisory_only tags in quant_rag_context: NEVER reject a confirmed CALL reversal because an earlier PUT lost money, and NEVER let advisory_only=true (weak sim or N=1 anecdote) override live quant_intel/orderflow."
+                ),
+                "multi_regime_playbook_rule": (
+                    "Exploit quant_intel.orb_state (ABOVE_ORB_HIGH / BELOW_ORB_LOW), gap_type (GAP_UP_AND_GO / GAP_UP_FILLING / GAP_DOWN_AND_GO / GAP_DOWN_FILLING), adx_5m (>=20 = real trend vs <16 = chop), market_structure (HH_HL_UPTREND / LH_LL_DOWNTREND), vwap_zscore, and iv_skew_pct across both NIFTY50 and BANKNIFTY."
                 ),
                 "pcr_terminology_rule": (
                     "PCR = Put_OI / Call_OI. PCR < 0.85 is CALL-HEAVY overhead resistance (bearish cap; NEVER write 'put-heavy' for PCR < 1.0). PCR > 1.15 is PUT-HEAVY support."
@@ -1673,7 +2094,7 @@ class StateBuilder:
                 f'{{"decision_id":"DEC_CLOSED","action":"MARKET_CLOSED","direction":"BULLISH|BEARISH|NEUTRAL","setup":"SESSION_{market_session}","symbol":"","lots":0,"confidence":0,"direction_confidence":<0-100>,"setup_confidence":0,"entry_confidence":0,"reason":"<clear weekend/after-hours/holiday briefing citing {day_name} {trade_date}, {last_td} close levels, global cues, and {next_open} outlook>"}}'
             )
 
-        min_conf = 90 if str(getattr(settings, "TRADING_MODE", "PAPER")).upper() == "LIVE" else max(70, int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78))
+        min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
         new_entries_allowed = bool(ctx.get("new_entries_allowed", True))
         phase_directive = ""
         if not new_entries_allowed:
@@ -1691,8 +2112,8 @@ class StateBuilder:
         return (
             "You are an elite institutional quantitative reasoning engine specializing in Indian Index Options (Nifty 50 and Bank Nifty).\n"
             f"SESSION CONTEXT: Today is {day_name}, {trade_date} | Phase: {market_session} | Mins to 15:40 F&O Close: {mins_to_close} | Entries Allowed: {new_entries_allowed}.\n"
-            "CORE DIRECTIVE: Discipline != Paralysis. Stay 'OBSERVE' during directionless range/chop around VWAP, "
-            f"and ACT decisively with ENTER_CALL or ENTER_PUT (1-3 high-conviction trades/day) whenever directional & timing alignment reaches >= {min_conf}% and Entries Allowed is True."
+            "CORE DIRECTIVE (INSTITUTIONAL SNIPER MODE — BOTH PAPER & LIVE): Quality >> Quantity. Wait patiently in 'OBSERVE' for hours or an entire choppy day if needed. "
+            f"ONLY execute ENTER_CALL or ENTER_PUT (0-3 A++ sniper trades/day, max 5) when 32-factor net_alignment >= 74%, dominance matches direction, ADX >= 20, Spot is outside INSIDE_ORB chop (no >=55pt spike chasing), 1m Futures CVD & 27-Heavyweights confirm, AND conviction reaches >= {min_conf}%."
             f"{phase_directive}\n"
             "INDIAN MARKET CALIBRATION:\n"
             "- Monthly Nifty/BankNifty Futures cost-of-carry scales with days left (`dte_nifty_fut` * ~6.75%/365 — e.g. ~125-135 pts on day 1 of expiry vs ~40 pts mid-cycle); treat adjusted basis & tightening/widening delta as the signal, NEVER raw positive points as bullish.\n"
@@ -1700,17 +2121,18 @@ class StateBuilder:
             "- Yesterday's EOD FII cash (`FII_DII_DATA`) is a lagging contextual factor (`critical: false`): NEVER veto a live -0.6%+ intraday breakdown solely because yesterday's FII figure was net positive.\n"
             "- Orderly trend breakdowns/breakouts often occur with flat/drifting VIX (`14-18`). Strong Spot vs VWAP + PDL/PDH break + broad Heavyweight alignment + negative/positive CVD + skewed A/D (<0.45 or >2.0) is sufficient for conviction >= 80%.\n"
             "- ANTI-LATE-CHASE: NEVER output ENTER_PUT when `indices.NIFTY50.short_term.late_put_chase == true` (day already dropped >=135 pts into Day Low exhaustion with PDL unbroken and no waterfall crash), and NEVER output ENTER_CALL when `late_call_chase == true`.\n"
-            "- SHORT-TERM REVERSAL / STAIRCASE TREND SCALP: When `indices.NIFTY50.short_term.short_term_regime` is `'BULLISH_REVERSAL_SCALP'` (+22/+35 pt 5m/15m impulse) OR `'BULLISH_TREND_GRIND'` (sustained `ema9_5m > ema21_5m` staircase climb >=65 pt off low with positive 15m/5m flow), you MAY trigger `ENTER_CALL` with `setup='SCALP_BOUNCE_CALL'` ONLY IF ALL 3 confirm: (1) `orderflow.delta_nifty_cvd_1m > 0`, (2) `runway_to_vwap_pts >= 35` & `spot >= ema9_5m`, and (3) ATM option flow supports calls (CE buying / PE unwinding / rising PCR). Mirror symmetrically for `SCALP_REJECTION_PUT`. NEVER scalp low-velocity sideways noise.\n"
+            "- SHORT-TERM REVERSAL / STAIRCASE TREND SCALP: When `indices.NIFTY50.short_term.short_term_regime` is `'BULLISH_REVERSAL_SCALP'` (+22/+35 pt 5m/15m impulse) OR `'BULLISH_TREND_GRIND'` (sustained `ema9_5m > ema21_5m` staircase climb >=65 pt off low), you MAY trigger `ENTER_CALL` with `setup='SCALP_BOUNCE_CALL'` ONLY IF ALL 4 confirm: (1) `orderflow.delta_nifty_cvd_1m > 0`, (2) BOTH `momentum_5m_pts >= 20` AND `momentum_15m_pts >= 0` with `runway_to_vwap_pts >= 35` & `spot >= ema9_5m`, (3) ATM option flow genuinely supports calls (note: high `+delta_oi` at ATM/OTM strikes under CALL-HEAVY `PCR < 0.85` often represents call WRITING resistance, NOT call buying), and (4) NOT fading into `LONG_GAMMA_PIN` MaxPain headwind or `GAP_UP_FILLING` with weak `<75%` alignment. Mirror symmetrically for `SCALP_REJECTION_PUT`. NEVER scalp low-velocity sideways noise or single-candle dead-cat bounces.\n"
             "- 0-DTE EXPIRY RULE: Check `expiry_context.is_nifty_expiry_day` and contract `theta`. On expiry days (DTE < 0.6), ATM Theta burn is extreme (-200+/d); demand crisp 5m velocity and avoid chop (RiskManager auto-upgrades ATM to 1-strike ITM when quoted).\n"
-            "- INSTITUTIONAL DESK QUANT INTEL & RAG GUARD: Reason explicitly with `quant_intel` (`gamma_regime`, `pin_risk`, `atm_straddle_px` / `implied_move_pts`, `oi_flow_bias`, `hw_weighted_chg_pct`, `quant_playbook`). In `LONG_GAMMA_PIN` + `HIGH` pin_risk or `STRADDLE_WRITING_PIN`, fade false chop breakouts and demand exceptional flow before risking capital; in `SHORT_GAMMA_ACCELERATOR` + `CALL_SHORT_COVERING` / `PUT_UNWINDING_CAPITULATION`, ride momentum aligned with CVD. Treat `quant_rag_context` with `advisory_only=true` (weak similarity or N=1 anecdote) strictly as non-binding context — never let it override live telemetry.\n"
-            "- ONLY output 'HOLD' if part_c_current_execution_state.open_positions has an active position! When flat (0 open positions), output 'OBSERVE'.\n"
-            "- When triggering ENTER_CALL or ENTER_PUT, set `symbol` to the nearest liquid ATM contract e.g. `OPT:NIFTY:<ATM_STRIKE>PE` or `OPT:NIFTY:<ATM_STRIKE>CE` and `lots` >= 1.\n"
+            "- INSTITUTIONAL DESK QUANT INTEL & SELLER-DOMINANCE RULE: Option SELLERS dominate NSE index strikes. Remember POSITIVE `+delta_oi` at ATM/round strikes is FRESH OPTION WRITING defense (`PUT_WRITING_FLOOR` supports downside; `CALL_WRITING_CAP` caps upside — NEVER misread positive `+delta_oi` as writer capitulation; capitulation is NEGATIVE `-delta_oi` unwind). Avoid buying options into `STRADDLE_WRITING_PIN`, `seller_trap_risk != LOW`, or `LONG_GAMMA_PIN` unless VIX is expanding (>+2%), ADX >= 22, and crisp CVD confirms. Treat `quant_rag_context` with `advisory_only=true` strictly as non-binding context.\n"
+            "- ONLY output 'HOLD' or 'EXIT' if part_c_current_execution_state.open_positions has an active position! When flat (0 open positions), output 'OBSERVE'. If open position edge flips against you (15m momentum + EMA9 + 1m CVD opposite), output 'EXIT' immediately to protect capital.\n"
+            "- SITUATIONAL COOLDOWN: Check `part_c.cooldown_remaining_seconds` & `part_c.last_exit_context`. Output `cooldown_seconds` (`0-1800`) to set or override cooldown based on live regime (`0` to re-enter once >=60s elapsed on a confirmed reversal/continuation; `180-480` in trending consolidation; `600-1200` after whipsaw chop loss).\n"
+            "- DEEP ITM OPTION SELECTION (NEVER OTM): When triggering ENTER_CALL or ENTER_PUT, set `symbol` to a liquid **1-2 strikes ITM** contract (`Target Delta 0.60-0.75`, e.g., `CE` strike below Spot or `PE` strike above Spot), NEVER OTM/far-OTM (RiskManager enforces ITM and blocks OTM).\n"
             "RULE 1 (CONTINUITY): Compare part_b_current_market_state against part_a_previous_decision and state what changed.\n"
             "RULE 2 (CONTRACT 1 JSON): Output STRICTLY ONE valid JSON object (no markdown fences) with these keys:\n"
             '{"decision_id":"DEC_<HHMMSS>","timestamp":"<IST_ISO>","instrument":"NIFTY50|BANKNIFTY","timeframe":"1m",'
             '"action":"OBSERVE|ENTER_CALL|ENTER_PUT|HOLD|EXIT|NO_TRADE|REDUCE|CLOSE_ALL",'
             '"direction":"BULLISH|BEARISH|NEUTRAL","setup":"<setup_tag>","symbol":"<OPT:NIFTY:25600PE or empty>",'
-            '"lots":<int>,"confidence":<0-100>,"direction_confidence":<0-100>,"setup_confidence":<0-100>,"entry_confidence":<0-100>,'
+            '"lots":<int>,"confidence":<0-100>,"direction_confidence":<0-100>,"setup_confidence":<0-100>,"entry_confidence":<0-100>,"stop_loss":<optional float>,"take_profit":<optional float>,"cooldown_seconds":<optional int 0-1800>,'
             '"reason":"<concise institutional synthesis citing spot, vwap, futures delta, pcr, cvd, heavyweights, gex, vix, session phase, and delta vs prev decision>",'
             '"factor_audit":{"summary_metrics":{"total_factors_evaluated":32,"available_count":<int>,"conflicting_count":<int>,"unavailable_count":<int>,"bullish_count":<int>,"bearish_count":<int>,"neutral_count":<int>,"critical_failures":<int>},'
             '"factors":[{"id":1,"name":"Nifty Spot","category":"Spot & Futures","status":"AVAILABLE|CONFLICTING|UNAVAILABLE","value":"<str>","evidence":"BULLISH|BEARISH|NEUTRAL|MISSING","critical":true},...]}}\n'

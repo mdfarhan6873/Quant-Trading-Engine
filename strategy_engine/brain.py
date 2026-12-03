@@ -2,11 +2,13 @@ import asyncio
 import logging
 import time
 import datetime
+from typing import Any, Dict, Optional
 import pytz
 from core.config import settings
 from strategy_engine.state_builder import (
     StateBuilder,
     build_closed_session_fallback_decision,
+    get_active_market_window_status,
     get_market_session_context,
     is_decision_stale_for_session,
 )
@@ -24,12 +26,62 @@ class StrategyBrain:
     """
     def __init__(self, mode: str = "PAPER"):
         self.mode = mode
-        self.polling_interval = 15.0 # 15 seconds (respect Gemini free tier limits)
+        self.polling_interval = 15.0  # Adapted dynamically: 5s open market, 15s off-hours
         self.is_running = False
+        self._monitor_task = None
+        self.last_state_hash: str = ""
+        self.last_llm_call: float = 0.0
+        self.last_closed_llm_call: float = 0.0
+        self.closed_llm_interval_seconds: float = 3600.0  # Strict 1-hour cadence during closed market
+        self._last_failed_window_ts: Dict[str, float] = {}
         
         self.state_builder = StateBuilder()
         self.llm_client = LLMClient()
         self.risk_manager = RiskManager(mode=self.mode)
+
+    async def _stamp_closed_llm_ts(self, now_ts: float) -> None:
+        """Records off-hours LLM timestamp in memory & Redis so 1-hour spacing survives restarts."""
+        self.last_llm_call = now_ts
+        self.last_closed_llm_call = now_ts
+        try:
+            await redis_db.redis.set("SYSTEM:LAST_CLOSED_LLM_TS", str(now_ts), ex=86400)
+        except Exception:
+            pass
+
+    @staticmethod
+    def should_trigger_closed_llm(
+        now_ist: datetime.datetime,
+        session_ctx: Dict[str, Any],
+        last_closed_ts: float,
+        existing_signal: Optional[Dict[str, Any]],
+        interval_seconds: float = 3600.0,
+    ) -> bool:
+        """
+        Enforces strict 1-hour closed-market LLM cadence 24/7 while reserving
+        08:30 AM (PRE_MARKET_830) and 09:00 AM (PRE_OPEN) transitions cleanly.
+        """
+        cur_mins = now_ist.hour * 60 + now_ist.minute
+        cur_session_name = str(session_ctx.get("market_session") or "")
+        elapsed = (now_ist.timestamp() - last_closed_ts) if last_closed_ts > 0 else float("inf")
+
+        near_premarket_830 = (
+            not session_ctx.get("is_weekend")
+            and not session_ctx.get("is_holiday")
+            and (7 * 60 + 45) <= cur_mins < (8 * 60 + 30)
+            and last_closed_ts > 0
+            and elapsed < (interval_seconds * 2.0)
+        )
+        if near_premarket_830:
+            return False
+
+        preopen_transition = (
+            cur_session_name == "PRE_OPEN"
+            and str((existing_signal or {}).get("market_session") or "") != "PRE_OPEN"
+        )
+        if preopen_transition:
+            return True
+
+        return last_closed_ts <= 0.0 or elapsed >= interval_seconds
 
     async def start(self):
         """Initializes the Brain and begins the trading loop."""
@@ -44,7 +96,8 @@ class StrategyBrain:
         logger.info(f"AI Brain Online. Polling every {self.polling_interval} seconds.")
 
         # Start the Fast Loop in the background for Trailing SL & Theta Protection
-        asyncio.create_task(self.risk_manager.monitor_open_positions())
+        if self._monitor_task is None or self._monitor_task.done():
+            self._monitor_task = asyncio.create_task(self.risk_manager.monitor_open_positions())
 
         import json
         import hashlib
@@ -60,9 +113,10 @@ class StrategyBrain:
 
                 session_ctx = state_dict.get("session_context") or get_market_session_context()
                 is_open = bool(session_ctx.get("is_market_open", False))
+                is_active_win, secs_to_active = get_active_market_window_status()
                 analysis_window = state_dict.get("analysis_window", None)
                 server_factor_audit = state_dict.get("factor_scorecard")
-                self.polling_interval = 5.0
+                self.polling_interval = 5.0 if is_active_win else 15.0
 
                 system_prompt = await self.state_builder.get_system_prompt(
                     is_open=is_open,
@@ -71,15 +125,21 @@ class StrategyBrain:
                 )
 
                 state_hash = hashlib.md5(market_state.encode()).hexdigest()
+                ref_opt_quotes: dict[str, float] = {}
+                try:
+                    raw_chain = ((state_dict.get("options_data") or {}).get("chain") or {})
+                    for idx_k, und_k in (("NIFTY", "NIFTY"), ("BANKNIFTY", "BANKNIFTY")):
+                        for sk, sv in (raw_chain.get(idx_k) or {}).items():
+                            ltp_v = float((sv or {}).get("ltp") or 0.0)
+                            if ltp_v > 0:
+                                ref_opt_quotes[f"OPT:{und_k}:{str(sk).upper()}"] = ltp_v
+                except Exception:
+                    pass
                 raw_portfolio = state_dict.get("portfolio") or {}
                 has_open_positions = any(
                     abs(int(p.get("net_qty", p.get("qty", 0)) or 0)) > 0
                     for p in raw_portfolio.values()
                 ) if isinstance(raw_portfolio, dict) else False
-
-                if not getattr(self, "last_state_hash", None):
-                    self.last_state_hash = ""
-                    self.last_llm_call = 0.0
 
                 time_since_last_call = time.time() - self.last_llm_call
                 decision = None
@@ -110,7 +170,9 @@ class StrategyBrain:
                 if analysis_window:
                     ran_key = f"ANALYSIS_RAN:{analysis_window}:{today_str}"
                     already_ran = await redis_db.redis.get(ran_key)
-                    if not already_ran:
+                    win_fail_ts = float(self._last_failed_window_ts.get(analysis_window, 0.0) or 0.0)
+                    win_cooldown_ok = win_fail_ts <= 0.0 or (time.time() - win_fail_ts) >= 120.0
+                    if not already_ran and win_cooldown_ok:
                         logger.info(f"Triggering Scheduled Market Analysis: {analysis_window}")
                         self.last_llm_call = time.time()
                         should_call_llm = True
@@ -122,6 +184,8 @@ class StrategyBrain:
                             has_open_position=has_open_positions,
                         )
                         if decision:
+                            self._last_failed_window_ts.pop(analysis_window, None)
+                            await self._stamp_closed_llm_ts(time.time())
                             await redis_db.redis.set(ran_key, "1", ex=86400)
                             history_raw = await redis_db.redis.get("LATEST_MARKET_ANALYSIS")
                             history = json.loads(history_raw) if history_raw else []
@@ -134,7 +198,11 @@ class StrategyBrain:
                             })
                             history = history[-3:]
                             await redis_db.redis.set("LATEST_MARKET_ANALYSIS", json.dumps(history))
+                        else:
+                            self._last_failed_window_ts[analysis_window] = time.time()
                         is_analysis_call = True
+                    else:
+                        logger.debug(f"Scheduled window {analysis_window} already handled/cooling down for {today_str}; skipping duplicate LLM call.")
                 elif not is_open:
                     # Trigger automatic once-daily EOD closing archival after 15:42 IST on non-holiday weekdays
                     if (
@@ -156,24 +224,48 @@ class StrategyBrain:
                     signal_stale = is_decision_stale_for_session(
                         existing_signal, session_ctx, has_open_positions=has_open_positions
                     )
-                    if state_dict and (signal_stale or time_since_last_call >= 1800.0):
-                        if self.last_llm_call == 0.0 or time_since_last_call >= 120.0:
-                            self.last_llm_call = time.time()
-                            should_call_llm = True
-                            decision = await self.llm_client.get_decision(
-                                system_prompt,
-                                tripartite_payload,
-                                session_ctx=session_ctx,
-                                server_factor_audit=server_factor_audit,
-                                has_open_position=has_open_positions,
-                            )
-                            is_analysis_call = True
-                        if not decision and signal_stale:
-                            # Immediately replace stale prior-session HOLD with honest closed-session briefing
+                    now_ts = time.time()
+                    redis_closed_ts_raw = await redis_db.redis.get("SYSTEM:LAST_CLOSED_LLM_TS")
+                    try:
+                        redis_closed_ts = float(redis_closed_ts_raw) if redis_closed_ts_raw else 0.0
+                    except (TypeError, ValueError):
+                        redis_closed_ts = 0.0
+                    last_closed_ts = max(self.last_closed_llm_call, redis_closed_ts)
+                    elapsed_closed = (now_ts - last_closed_ts) if last_closed_ts > 0 else float("inf")
+                    cur_session_name = str(session_ctx.get("market_session") or "")
+
+                    closed_due = bool(state_dict) and self.should_trigger_closed_llm(
+                        now_ist=now_ist,
+                        session_ctx=session_ctx,
+                        last_closed_ts=last_closed_ts,
+                        existing_signal=existing_signal,
+                        interval_seconds=self.closed_llm_interval_seconds,
+                    )
+                    if closed_due and (self.last_llm_call == 0.0 or (now_ts - self.last_llm_call) >= 120.0):
+                        self.last_llm_call = now_ts
+                        should_call_llm = True
+                        decision = await self.llm_client.get_decision(
+                            system_prompt,
+                            tripartite_payload,
+                            session_ctx=session_ctx,
+                            server_factor_audit=server_factor_audit,
+                            has_open_position=has_open_positions,
+                        )
+                        if decision:
+                            await self._stamp_closed_llm_ts(time.time())
+                            if session_ctx.get("market_session"):
+                                decision.setdefault("trade_date", session_ctx.get("trade_date"))
+                                decision["market_session"] = session_ctx.get("market_session")
+                        elif signal_stale:
                             decision = build_closed_session_fallback_decision(state_dict, exec_state)
-                            is_analysis_call = True
+                        is_analysis_call = True
+                    elif state_dict and signal_stale:
+                        # Zero-token deterministic refresh while waiting for next 1-hour LLM window (or 08:30 AM)
+                        decision = build_closed_session_fallback_decision(state_dict, exec_state)
+                        is_analysis_call = True
                     else:
-                        logger.debug("Market is closed. Updating state and skipping off-hours LLM query.")
+                        next_mins = max(0, int((self.closed_llm_interval_seconds - elapsed_closed) // 60)) if last_closed_ts > 0 else 60
+                        logger.debug(f"Market closed ({cur_session_name}). Skipping LLM call (next 1h briefing in ~{next_mins}m).")
                 else:
                     eval_interval = 15.0 if has_open_positions else 60.0
                     if decision_stale or time_since_last_call >= eval_interval:
@@ -193,11 +285,36 @@ class StrategyBrain:
                 if decision:
                     if is_open and not is_analysis_call:
                         # Run Risk Gauntlet BEFORE finalizing persistence so risk_controls reflect final approval
+                        orig_action = str(decision.get("action") or "OBSERVE").upper()
+                        idx_k = "BANKNIFTY" if "BANK" in (str(decision.get("symbol") or "") + str(decision.get("instrument") or "")).upper() else "NIFTY50"
                         decision["_session_ctx"] = session_ctx
                         decision["_data_age_seconds"] = (state_dict.get("data_sources") or {}).get("data_age_seconds")
+                        decision["_ref_opt_quotes"] = ref_opt_quotes
+                        decision["_short_term"] = ((state_dict.get("indices") or {}).get(idx_k) or {}).get("short_term") or {}
+                        decision["_quant_intel"] = state_dict.get("quant_intel") or {}
+                        decision["_orderflow"] = state_dict.get("orderflow") or {}
                         await self.risk_manager.process_decision(decision)
-                        decision.pop("_session_ctx", None)
-                        decision.pop("_data_age_seconds", None)
+                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_quant_intel", "_orderflow"):
+                            decision.pop(tmp_k, None)
+                        if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not (decision.get("risk_controls") or {}).get("execution_authorized"):
+                            decision["blocked_action"] = orig_action
+                            decision["action"] = "OBSERVE"
+                            decision["lots"] = 0
+                            decision["qty"] = 0
+                            decision["entry_confidence"] = 0
+                            decision["symbol"] = ""
+
+                    # Never allow a slow in-flight LLM HOLD response to overwrite flat post-SL state
+                    if str(decision.get("action") or "").upper() == "HOLD":
+                        pos_k_now = f"{getattr(self.risk_manager, 'mode', 'PAPER')}_POSITIONS"
+                        live_pos_now = await redis_db.get_json(pos_k_now) or {}
+                        if not any(abs(int((p or {}).get("net_qty", 0) or 0)) > 0 for p in live_pos_now.values()):
+                            decision["action"] = "OBSERVE"
+                            decision["symbol"] = ""
+                            decision["lots"] = 0
+                            decision["qty"] = 0
+                            decision["entry_confidence"] = 0
+                            decision["reason"] = f"[FLAT POST-EXIT HOLD NORMALIZED TO OBSERVE] {decision.get('reason', '')}"
 
                     await redis_db.set_json("LATEST_AI_SIGNAL", decision)
                     await redis_db.set_json("DECISION:LATEST", decision)
@@ -229,8 +346,10 @@ class StrategyBrain:
                 latency = time.time() - start_time
                 logger.debug(f"Slow Loop Cycle Time: {latency:.2f}s")
                 
-                # Dynamic sleep to maintain exact polling interval
+                # Dynamic sleep to maintain exact polling interval & wake up promptly at 08:30 AM IST
                 sleep_time = max(0.1, self.polling_interval - latency)
+                if not is_active_win and secs_to_active > 0:
+                    sleep_time = min(sleep_time, max(1.0, secs_to_active))
                 await asyncio.sleep(sleep_time)
                 
             except asyncio.CancelledError:
@@ -241,6 +360,12 @@ class StrategyBrain:
 
     async def stop(self):
         self.is_running = False
+        if self._monitor_task and not self._monitor_task.done():
+            self._monitor_task.cancel()
+            try:
+                await self._monitor_task
+            except asyncio.CancelledError:
+                pass
         await self.risk_manager.shutdown()
         await self.llm_client.shutdown()
         logger.info("AI Brain Offline.")

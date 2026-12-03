@@ -95,6 +95,21 @@ class _RedisShim:
                 logger.debug(f"Redis MGET error, using memory cache: {e}")
         return [await self.get(k) for k in keys]
 
+    async def delete(self, *keys: str) -> int:
+        if not keys:
+            return 0
+        removed = 0
+        for k in keys:
+            if k in self._mgr._mem_store:
+                self._mgr._mem_store.pop(k, None)
+                removed += 1
+        if self._mgr._live_redis is not None:
+            try:
+                return int(await self._mgr._live_redis.delete(*keys))
+            except Exception as e:
+                logger.debug(f"Redis DELETE error: {e}")
+        return removed
+
 
 class RedisManager:
     def __init__(self):

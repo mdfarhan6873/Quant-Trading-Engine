@@ -67,7 +67,19 @@ export function HeaderIDE({
   const bank = ind?.BANKNIFTY;
   const vix = ind?.INDIAVIX;
 
-  const action = lastDecision?.action || lastSignal?.action || "OBSERVE";
+  const rawAction = lastDecision?.action || lastSignal?.action || "OBSERVE";
+  const execAuth = lastDecision?.risk_controls?.execution_authorized;
+  const isEntryBlocked =
+    (rawAction.includes("CALL") || rawAction.includes("PUT") || rawAction === "BUY") && execAuth === false;
+  const action = isEntryBlocked ? "OBSERVE" : rawAction;
+  const isLiveMode = tradingMode === "LIVE";
+  const execMatchesMode =
+    !executionState?.mode || executionState.mode.toUpperCase() === tradingMode.toUpperCase();
+  const displayFunds = isLiveMode
+    ? execMatchesMode && typeof executionState?.capital_available === "number"
+      ? executionState.capital_available
+      : 0
+    : paperFunds;
   const dirConfidence = lastDecision?.direction_confidence ?? lastDecision?.confidence ?? lastSignal?.confidence ?? 0;
   const entryConfidence = lastDecision?.entry_confidence ?? lastDecision?.confidence ?? lastSignal?.confidence ?? 0;
   const confidence = action === "MARKET_CLOSED" || action === "ANALYSIS" ? dirConfidence : (lastDecision?.confidence || lastSignal?.confidence || 0);
@@ -113,8 +125,14 @@ export function HeaderIDE({
           <span className="font-bold tracking-wider text-slate-900 text-[11px]">
             JINI<span className="text-sky-600">_IDE</span>
           </span>
-          <span className="text-[9px] px-1 py-0.2 bg-sky-50 text-sky-700 rounded border border-sky-200 font-mono font-bold">
-            LIVE
+          <span
+            className={`text-[9px] px-1 py-0.2 rounded border font-mono font-bold ${
+              isLiveMode
+                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                : "bg-sky-50 text-sky-700 border-sky-200"
+            }`}
+          >
+            {isLiveMode ? "LIVE" : "SIM"}
           </span>
         </div>
 
@@ -198,8 +216,8 @@ export function HeaderIDE({
       {/* Right: Trading Mode, Paper Funds, WebSocket, Kill Switch */}
       <div className="flex items-center gap-2">
         <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-50 border border-slate-200">
-          <span className="text-[10px] text-slate-500">CAPITAL:</span>
-          {isEditingFunds ? (
+          <span className="text-[10px] text-slate-500">{isLiveMode ? "LIVE MARGIN:" : "CAPITAL:"}</span>
+          {!isLiveMode && isEditingFunds ? (
             <div className="flex items-center gap-1">
               <input
                 type="number"
@@ -218,12 +236,13 @@ export function HeaderIDE({
             <div className="flex items-center gap-1.5">
               <span
                 className={`text-[11px] font-bold ${
-                  paperFunds >= 50000 ? "text-emerald-700" : "text-amber-700"
+                  displayFunds >= 50000 ? "text-emerald-700" : "text-amber-700"
                 }`}
               >
-                ₹{paperFunds.toLocaleString("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                ₹{displayFunds.toLocaleString("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
               </span>
-              {typeof executionState?.realized_pnl_today === "number" &&
+              {execMatchesMode &&
+                typeof executionState?.realized_pnl_today === "number" &&
                 (executionState.realized_pnl_today !== 0 || (executionState.trades_executed_today ?? 0) > 0) && (
                   <span
                     className={`text-[9px] font-bold px-1 rounded border ${
@@ -231,22 +250,24 @@ export function HeaderIDE({
                         ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                         : "bg-rose-50 text-rose-700 border-rose-200"
                     }`}
-                    title="Today's realized trading P&L"
+                    title={`Today's realized ${tradingMode} P&L (${executionState.trades_executed_today ?? 0}/${executionState.max_daily_trades ?? 5} trades)`}
                   >
                     {executionState.realized_pnl_today >= 0 ? "+" : ""}
                     ₹{executionState.realized_pnl_today.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
                   </span>
                 )}
-              <button
-                onClick={() => {
-                  setFundValue(paperFunds.toString());
-                  setIsEditingFunds(true);
-                }}
-                className="text-slate-400 hover:text-slate-700 transition-colors"
-                title="Edit paper capital"
-              >
-                <Edit3 size={10} />
-              </button>
+              {!isLiveMode && (
+                <button
+                  onClick={() => {
+                    setFundValue(paperFunds.toString());
+                    setIsEditingFunds(true);
+                  }}
+                  className="text-slate-400 hover:text-slate-700 transition-colors"
+                  title="Edit paper capital"
+                >
+                  <Edit3 size={10} />
+                </button>
+              )}
             </div>
           )}
         </div>

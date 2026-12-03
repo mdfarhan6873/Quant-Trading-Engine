@@ -332,7 +332,18 @@ class QuantEpisodicMemoryRAG:
             dim_7 = float(np.clip((ad - 1.0) / 1.0, -1.0, 1.0))
 
             # 9. Time phase of day (09:15=0.0, 12:00=0.5, 15:40=1.0 per NSE F&O schedule)
-            now = datetime.datetime.now(self.tz)
+            ist_str = state_dict.get("ist_datetime")
+            if ist_str:
+                try:
+                    now = datetime.datetime.fromisoformat(str(ist_str))
+                    if now.tzinfo is None:
+                        now = self.tz.localize(now)
+                    else:
+                        now = now.astimezone(self.tz)
+                except Exception:
+                    now = datetime.datetime.now(self.tz)
+            else:
+                now = datetime.datetime.now(self.tz)
             total_mins = (now.hour * 60 + now.minute) - (9 * 60 + 15)
             session_len = 385.0  # 6 hours 25 mins (09:15-15:40 IST)
             dim_8 = float(np.clip(total_mins / session_len, 0.0, 1.0))

@@ -5,27 +5,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 class Config:
-    # Broker APIs
-    SHOONYA_USER_ID = os.getenv("SHOONYA_USER_ID", "")
-    SHOONYA_PASSWORD = os.getenv("SHOONYA_PASSWORD", "")
-    SHOONYA_TOTP_SECRET = os.getenv("SHOONYA_TOTP_SECRET", "")
-    SHOONYA_API_KEY = os.getenv("SHOONYA_API_KEY", "")
-    SHOONYA_API_SECRET = os.getenv("SHOONYA_API_SECRET", "")
-    SHOONYA_VENDOR_CODE = os.getenv("SHOONYA_VENDOR_CODE", "")
-    SHOONYA_IMEI = os.getenv("SHOONYA_IMEI", "")
-    SHOONYA_BASE_URL = os.getenv("SHOONYA_BASE_URL", "https://api.shoonya.com/NorenWClientTP")
-
-    # Groww API
-    GROWW_CLIENT_ID = os.getenv("GROWW_CLIENT_ID", "")
-    GROWW_PASSWORD = os.getenv("GROWW_PASSWORD", "")
-    GROWW_TOTP_SECRET = os.getenv("GROWW_TOTP_SECRET", "")
+    # Groww Trade API (Sole LIVE Order Execution Broker)
     GROWW_API_KEY = os.getenv("GROWW_API_KEY", "")
     GROWW_API_SECRET = os.getenv("GROWW_API_SECRET", "")
+    GROWW_ACCESS_TOKEN = os.getenv("GROWW_ACCESS_TOKEN", "")
+    GROWW_BASE_URL = os.getenv("GROWW_BASE_URL", "https://api.groww.in")
 
-    # Market Data & Analytics Feed (Read-Only 1-Year Token — decoupled from live execution)
+    # Upstox Market Data & Analytics Feed (Read-Only Data Only — NEVER used for LIVE order execution)
     UPSTOX_ANALYTICS_TOKEN = os.getenv("UPSTOX_ANALYTICS_TOKEN", "")
-
-    # Live Broker Execution Credentials (Used ONLY when TRADING_MODE=LIVE)
     UPSTOX_API_KEY = os.getenv("UPSTOX_API_KEY", "")
     UPSTOX_API_SECRET = os.getenv("UPSTOX_API_SECRET", "")
     UPSTOX_REDIRECT_URI = os.getenv("UPSTOX_REDIRECT_URI", "")
@@ -35,6 +22,14 @@ class Config:
     def UPSTOX_DATA_TOKEN(self) -> str:
         """Prefers 1-year read-only Analytics Token for data ingestion, falling back to OAuth token."""
         return (self.UPSTOX_ANALYTICS_TOKEN or self.UPSTOX_ACCESS_TOKEN or "").strip()
+
+    def reload_groww_env(self) -> None:
+        """Hot-reloads Groww credentials from `.env` so daily key updates apply without restarting the server."""
+        load_dotenv(override=True)
+        self.GROWW_API_KEY = (os.getenv("GROWW_API_KEY", "") or "").strip()
+        self.GROWW_API_SECRET = (os.getenv("GROWW_API_SECRET", "") or "").strip()
+        self.GROWW_ACCESS_TOKEN = (os.getenv("GROWW_ACCESS_TOKEN", "") or "").strip()
+        self.GROWW_BASE_URL = (os.getenv("GROWW_BASE_URL", "https://api.groww.in") or "https://api.groww.in").strip()
 
 
     # LLM Providers (Paid & Free Tiers + Local Ollama)
@@ -57,7 +52,8 @@ class Config:
     OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free")
     GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
     CEREBRAS_MODEL = os.getenv("CEREBRAS_MODEL", "llama-3.3-70b")
-    LLM_MIN_CONFIDENCE = int(os.getenv("LLM_MIN_CONFIDENCE", "78"))
+    # Unified Institutional Sniper conviction floor across BOTH PAPER and LIVE
+    LLM_MIN_CONFIDENCE = max(90, int(os.getenv("LLM_MIN_CONFIDENCE", "90") or 90))
 
     # Macro & News APIs
     NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")
@@ -75,5 +71,11 @@ class Config:
 
     # Execution Mode (PAPER or LIVE)
     TRADING_MODE = os.getenv("TRADING_MODE", "PAPER")
+
+    # Cloud Deployment Security & Networking (AWS Lightsail + Netlify)
+    CORS_ALLOW_ORIGINS = os.getenv("CORS_ALLOW_ORIGINS", "*")
+    PUBLIC_APP_URL = (os.getenv("PUBLIC_APP_URL", "") or "").strip()
+    API_AUTH_TOKEN = (os.getenv("API_AUTH_TOKEN", "") or "").strip()
+    API_PORT = int(os.getenv("PORT", os.getenv("API_PORT", "8000")) or 8000)
 
 settings = Config()

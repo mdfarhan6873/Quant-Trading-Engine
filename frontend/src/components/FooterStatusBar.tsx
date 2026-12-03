@@ -65,8 +65,8 @@ export function FooterStatusBar({
 
       <div className="flex items-center gap-3">
         <div className="flex items-center gap-1">
-          <span className="w-1.5 h-1.5 rounded-full bg-sky-600" />
-          <span className="font-bold text-slate-800">{tradingMode} MODE</span>
+          <span className={`w-1.5 h-1.5 rounded-full ${tradingMode === "LIVE" ? "bg-rose-600 animate-pulse" : "bg-sky-600"}`} />
+          <span className={`font-bold ${tradingMode === "LIVE" ? "text-rose-700" : "text-slate-800"}`}>{tradingMode} MODE</span>
         </div>
 
         <div className="flex items-center gap-1 text-emerald-700 font-bold">

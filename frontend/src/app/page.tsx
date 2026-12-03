@@ -9,6 +9,12 @@ import { CenterChart } from "@/components/CenterChart";
 import { CenterTradeDetails } from "@/components/CenterTradeDetails";
 import { RightTelemetryAndJSON } from "@/components/RightTelemetryAndJSON";
 import { FooterStatusBar } from "@/components/FooterStatusBar";
+import {
+  TerminalConfirmModal,
+  TerminalToastBanner,
+  TerminalConfirmSpec,
+  TerminalToastMessage,
+} from "@/components/TerminalModal";
 import { WifiOff, Terminal, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from "lucide-react";
 
 const subscribeNoop = () => () => {};
@@ -20,6 +26,9 @@ export default function QuantTerminalDashboard() {
   const [data, setData] = useState<DashboardWebSocketPayload | null>(null);
   const [connected, setConnected] = useState(false);
   const [paperFunds, setPaperFunds] = useState(50000);
+  const [confirmModal, setConfirmModal] = useState<TerminalConfirmSpec | null>(null);
+  const [modalBusy, setModalBusy] = useState(false);
+  const [toast, setToast] = useState<TerminalToastMessage | null>(null);
 
   // Interactive IDE Resizable Layout State
   const [leftWidth, setLeftWidth] = useState(340);
@@ -32,6 +41,13 @@ export default function QuantTerminalDashboard() {
   const mainRef = useRef<HTMLElement | null>(null);
   const centerRef = useRef<HTMLElement | null>(null);
   const dragModeRef = useRef<"left" | "right" | "vertical" | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((tone: TerminalToastMessage["tone"], title: string, message: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), tone, title, message });
+    toastTimerRef.current = setTimeout(() => setToast(null), 5500);
+  }, []);
 
   const handleMouseMove = useCallback((e: MouseEvent) => {
     if (!dragModeRef.current) return;
@@ -69,7 +85,9 @@ export default function QuantTerminalDashboard() {
   useEffect(() => {
     if (!hasMounted) return;
 
-    fetch(`${API_CONFIG.BASE_URL}/api/paper_funds`)
+    fetch(`${API_CONFIG.BASE_URL}/api/paper_funds`, {
+      headers: { ...API_CONFIG.authHeaders() },
+    })
       .then((r) => r.json())
       .then((d) => {
         if (d.funds) setPaperFunds(d.funds);
@@ -80,7 +98,7 @@ export default function QuantTerminalDashboard() {
     let timer: ReturnType<typeof setTimeout>;
 
     const connectWS = () => {
-      ws = new WebSocket(API_CONFIG.WS_URL);
+      ws = new WebSocket(API_CONFIG.wsUrl());
 
       ws.onopen = () => {
         setConnected(true);
@@ -112,6 +130,7 @@ export default function QuantTerminalDashboard() {
 
     return () => {
       clearTimeout(timer);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       ws?.close();
     };
   }, [hasMounted]);
@@ -120,65 +139,161 @@ export default function QuantTerminalDashboard() {
     try {
       const resp = await fetch(`${API_CONFIG.BASE_URL}/api/paper_funds`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...API_CONFIG.authHeaders() },
         body: JSON.stringify({ funds: newFunds }),
       });
+      if (resp.status === 401) {
+        showToast("error", "Unauthorized", "API token mismatch (check NEXT_PUBLIC_API_TOKEN vs API_AUTH_TOKEN).");
+        return;
+      }
       const res = await resp.json();
       if (res.status === "success") {
         setPaperFunds(newFunds);
+        showToast("success", "Paper Capital Updated", `Simulated wallet set to ₹${newFunds.toLocaleString("en-IN")}.`);
+      } else {
+        showToast("error", "Paper Capital Error", res.message || "Could not update paper funds.");
       }
     } catch {
-      alert("Failed to update paper funds balance.");
+      showToast("error", "Paper Capital Error", "Failed to reach backend to update paper funds balance.");
+    }
+  };
+
+  const executeModeSwitch = async (nextMode: "PAPER" | "LIVE") => {
+    try {
+      const resp = await fetch(`${API_CONFIG.BASE_URL}/api/set_mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...API_CONFIG.authHeaders() },
+        body: JSON.stringify({ mode: nextMode }),
+      });
+      if (resp.status === 401) {
+        showToast("error", "Unauthorized", "API token mismatch (check NEXT_PUBLIC_API_TOKEN vs API_AUTH_TOKEN).");
+        return;
+      }
+      const res = await resp.json();
+      if (res.message === "MISSING_CREDENTIALS") {
+        showToast("error", "Missing Groww Credentials", "Add GROWW_API_KEY + GROWW_API_SECRET or GROWW_ACCESS_TOKEN in .env.");
+      } else if (res.status === "error") {
+        showToast("error", "Mode Switch Failed", res.message || "Groww broker authentication failed.");
+      } else {
+        showToast(
+          nextMode === "LIVE" ? "warning" : "info",
+          `${nextMode} Mode Armed`,
+          nextMode === "LIVE"
+            ? "Groww Trade API v1 verified. Live audit, margin, and positions synchronized."
+            : "Switched to isolated PAPER simulation mode.",
+        );
+      }
+    } catch {
+      showToast("error", "Connection Error", "Failed to toggle trading mode on backend server.");
     }
   };
 
   const handleToggleMode = async (currentMode?: string) => {
     const nextMode = currentMode === "LIVE" ? "PAPER" : "LIVE";
-    if (nextMode === "LIVE") {
-      const confirmed = confirm("⚠️ Switch to LIVE trading mode? Real broker capital will be engaged.");
-      if (!confirmed) return;
+    if (nextMode !== "LIVE") {
+      await executeModeSwitch("PAPER");
+      return;
     }
-
-    try {
-      const resp = await fetch(`${API_CONFIG.BASE_URL}/api/set_mode`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: nextMode }),
-      });
-      const res = await resp.json();
-      if (res.message === "MISSING_CREDENTIALS") {
-        alert("❌ Missing Broker Credentials in .env (Add Groww or Dhan API keys).");
-      }
-    } catch {
-      alert("Failed to toggle trading mode.");
-    }
+    const sess = data?.market_state?.session_context?.market_session || data?.market_state?.market_session || "UNKNOWN";
+    const isMktOpen = Boolean(data?.market_state?.is_market_open);
+    setConfirmModal({
+      variant: "live",
+      title: "Switch to LIVE Trading Mode",
+      subtitle: "Real Broker Execution • Groww F&O Direct",
+      message:
+        "Switching to LIVE connects directly to your Groww F&O account and resets order history, P&L, and risk counters to real LIVE executions only.",
+      highlights: [
+        { label: "Execution Broker", value: "Groww Trade API v1", tone: "neutral" },
+        { label: "Market Session", value: `${sess}${isMktOpen ? " (OPEN)" : " (CLOSED)"}`, tone: isMktOpen ? "positive" : "warning" },
+        { label: "Order Policy", value: "MIS/NRML · Auto Broker SL", tone: "neutral" },
+      ],
+      confirmLabel: "ENABLE LIVE MODE",
+      cancelLabel: "STAY IN PAPER",
+      onConfirm: async () => {
+        await executeModeSwitch("LIVE");
+      },
+    });
   };
 
   const handleKillSwitch = async () => {
-    const confirmed = confirm("🚨 EMERGENCY KILL SWITCH:\nImmediately square off ALL active positions and halt the trading engine?");
-    if (!confirmed) return;
-
-    try {
-      const resp = await fetch(`${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.KILL_SWITCH}`, {
-        method: "POST",
-      });
-      const res = await resp.json();
-      alert(res.message || "Kill switch executed.");
-    } catch {
-      alert("Failed to execute emergency kill switch.");
-    }
+    const openCount = Object.keys(data?.positions || {}).length;
+    setConfirmModal({
+      variant: "danger",
+      title: "Emergency Kill Switch",
+      subtitle: "Immediate Liquidation & Engine Halt",
+      message:
+        "This immediately cancels all resting stop orders, squares off active positions at market price, and halts autonomous entries until manually reset.",
+      highlights: [
+        { label: "Active Mode", value: data?.trading_mode || "PAPER", tone: "danger" },
+        { label: "Open Positions", value: `${openCount} active`, tone: openCount > 0 ? "danger" : "neutral" },
+      ],
+      confirmLabel: "EXECUTE KILL SWITCH",
+      cancelLabel: "CANCEL",
+      onConfirm: async () => {
+        try {
+          const resp = await fetch(`${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.KILL_SWITCH}`, {
+            method: "POST",
+            headers: { ...API_CONFIG.authHeaders() },
+          });
+          if (resp.status === 401) {
+            showToast("error", "Unauthorized", "API token mismatch (check NEXT_PUBLIC_API_TOKEN vs API_AUTH_TOKEN).");
+            return;
+          }
+          const res = await resp.json();
+          showToast("warning", "Kill Switch Executed", res.message || "All positions closed and engine halted.");
+        } catch {
+          showToast("error", "Kill Switch Error", "Failed to execute emergency kill switch.");
+        }
+      },
+    });
   };
 
   const handleSquareOffPosition = async (symbol: string) => {
-    const confirmed = confirm(`Close active position for ${symbol}?`);
-    if (!confirmed) return;
+    const modeNow = data?.trading_mode || "PAPER";
+    setConfirmModal({
+      variant: "warning",
+      title: "Square Off Active Position",
+      subtitle: `${modeNow} Execution • Market Exit`,
+      message: `Close active ${modeNow} position for ${symbol} immediately at current market price and cancel any resting stop-loss orders?`,
+      highlights: [
+        { label: "Instrument", value: symbol, tone: "neutral" },
+        { label: "Route", value: modeNow === "LIVE" ? "Groww F&O Market Exit" : "Paper Simulator", tone: modeNow === "LIVE" ? "danger" : "neutral" },
+      ],
+      confirmLabel: "CLOSE POSITION",
+      cancelLabel: "KEEP OPEN",
+      onConfirm: async () => {
+        try {
+          const resp = await fetch(`${API_CONFIG.BASE_URL}/api/close_position`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...API_CONFIG.authHeaders() },
+            body: JSON.stringify({ symbol }),
+          });
+          if (resp.status === 401) {
+            showToast("error", "Unauthorized", "API token mismatch (check NEXT_PUBLIC_API_TOKEN vs API_AUTH_TOKEN).");
+            return;
+          }
+          const res = await resp.json();
+          if (res.status === "success") {
+            showToast("success", "Position Closed", res.message || `Squared off ${symbol}.`);
+          } else {
+            showToast("error", "Square Off Failed", res.message || `Could not close ${symbol}.`);
+          }
+        } catch {
+          showToast("error", "Square Off Failed", `Failed to reach backend to close ${symbol}.`);
+        }
+      },
+    });
+  };
+
+  const handleModalConfirm = async () => {
+    if (!confirmModal || modalBusy) return;
+    setModalBusy(true);
     try {
-      await fetch(`${API_CONFIG.BASE_URL}/api/close_position`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ symbol }),
-      });
-    } catch {}
+      await confirmModal.onConfirm();
+    } finally {
+      setModalBusy(false);
+      setConfirmModal(null);
+    }
   };
 
   const startDrag = (mode: "left" | "right" | "vertical") => {
@@ -359,6 +474,20 @@ export default function QuantTerminalDashboard() {
         tradingMode={tradingMode}
         hasPositions={Object.keys(positions || {}).length > 0}
         marketState={ms}
+      />
+
+      <TerminalConfirmModal
+        modal={confirmModal}
+        busy={modalBusy}
+        onCancel={() => {
+          if (!modalBusy) setConfirmModal(null);
+        }}
+        onConfirm={handleModalConfirm}
+      />
+
+      <TerminalToastBanner
+        toast={toast}
+        onDismiss={() => setToast(null)}
       />
     </div>
   );

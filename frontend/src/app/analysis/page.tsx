@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { format } from "date-fns";
 import { ArrowLeft, RefreshCw, CheckCircle2, XCircle, BarChart2, Activity } from "lucide-react";
@@ -10,6 +10,14 @@ interface Trade {
   timestamp: string; mode: string; action: string;
   symbol: string; price: number; current_ltp?: number | null;
   confidence: number; pnl: number; fund_balance?: number; reason: string;
+}
+
+interface RoundTrip {
+  id: string;
+  status: string;
+  mode: string;
+  symbol: string;
+  net_pnl: number;
 }
 
 function HealthRow({ label, status }: { label: string; status: boolean }) {
@@ -39,27 +47,73 @@ function Panel({ title, badge, children, className = "" }: {
 
 export default function AnalysisPage() {
   const [trades,     setTrades]     = useState<Trade[]>([]);
+  const [roundTrips, setRoundTrips] = useState<RoundTrip[]>([]);
   const [health,     setHealth]     = useState<Record<string, unknown> | null>(null);
   const [logs,       setLogs]       = useState<string[]>([]);
-  const [modeFilter, setModeFilter] = useState("ALL");
+  const [modeFilter, setModeFilter] = useState<string | null>(null);
+  const userOverrodeFilter = useRef(false);
 
   useEffect(() => {
-    const fetchAll = async () => {
-      try { setTrades((await (await fetch(`${API_CONFIG.BASE_URL}/api/trades?mode=${modeFilter}`)).json()).trades || []); } catch {}
-      try { setHealth(await (await fetch(`${API_CONFIG.BASE_URL}/api/system/health`)).json()); } catch {}
-      try { setLogs((await (await fetch(`${API_CONFIG.BASE_URL}/api/system/logs`)).json()).logs || []); } catch {}
+    let cancelled = false;
+    const syncAndFetch = async () => {
+      let activeFilter = modeFilter;
+      try {
+        const hRes = await fetch(`${API_CONFIG.BASE_URL}/api/system/health`, {
+          headers: { ...API_CONFIG.authHeaders() },
+        });
+        if (hRes.ok) {
+          const hJson = await hRes.json();
+          if (!cancelled) setHealth(hJson);
+          const engMode = typeof hJson?.active_mode === "string" ? hJson.active_mode.toUpperCase() : "PAPER";
+          if (!userOverrodeFilter.current && activeFilter !== engMode) {
+            activeFilter = engMode;
+            if (!cancelled) setModeFilter(engMode);
+          }
+        }
+      } catch {}
+      const resolvedFilter = activeFilter || "LIVE";
+      try {
+        const res = await fetch(`${API_CONFIG.BASE_URL}/api/trades?mode=${encodeURIComponent(resolvedFilter)}`, {
+          headers: { ...API_CONFIG.authHeaders() },
+        });
+        const json = await res.json();
+        if (!cancelled) {
+          setTrades(json.trades || []);
+          setRoundTrips(json.round_trips || []);
+        }
+      } catch {}
+      try {
+        const lJson = await (await fetch(`${API_CONFIG.BASE_URL}/api/system/logs`, {
+          headers: { ...API_CONFIG.authHeaders() },
+        })).json();
+        if (!cancelled) setLogs(lJson.logs || []);
+      } catch {}
     };
-    fetchAll();
+    syncAndFetch();
     const logInt = setInterval(async () => {
-      try { setLogs((await (await fetch(`${API_CONFIG.BASE_URL}/api/system/logs`)).json()).logs || []); } catch {}
+      try {
+        const lJson = await (await fetch(`${API_CONFIG.BASE_URL}/api/system/logs`, {
+          headers: { ...API_CONFIG.authHeaders() },
+        })).json();
+        if (!cancelled) setLogs(lJson.logs || []);
+      } catch {}
     }, 5000);
-    return () => clearInterval(logInt);
+    return () => {
+      cancelled = true;
+      clearInterval(logInt);
+    };
   }, [modeFilter]);
 
+  const closedTrips = roundTrips.filter(r => r.status === "CLOSED");
   const sells   = trades.filter(t => t.action === "SELL");
-  const pnl     = sells.reduce((s, t) => s + (t.pnl || 0), 0);
-  const wins    = sells.filter(t => t.pnl > 0).length;
-  const acc     = sells.length > 0 ? ((wins / sells.length) * 100).toFixed(1) : "0.0";
+  const totalClosed = closedTrips.length > 0 ? closedTrips.length : sells.length;
+  const pnl     = closedTrips.length > 0
+    ? closedTrips.reduce((s, r) => s + (r.net_pnl || 0), 0)
+    : sells.reduce((s, t) => s + (t.pnl || 0), 0);
+  const wins    = closedTrips.length > 0
+    ? closedTrips.filter(r => (r.net_pnl || 0) > 0).length
+    : sells.filter(t => t.pnl > 0).length;
+  const acc     = totalClosed > 0 ? ((wins / totalClosed) * 100).toFixed(1) : "0.0";
 
   return (
     <div className="min-h-screen bg-slate-50 font-mono text-slate-900 flex flex-col">
@@ -86,14 +140,20 @@ export default function AnalysisPage() {
           <div className="lg:col-span-1 space-y-3">
 
             {/* Mode filter */}
-            <Panel title="Mode Filter">
+            <Panel title="Mode Filter" badge={typeof health?.active_mode === "string" ? `ENGINE: ${health.active_mode}` : undefined}>
               <div className="p-2">
                 <div className="flex rounded-sm overflow-hidden border border-slate-200 text-[10px] font-black tracking-wider">
                   {["ALL", "PAPER", "LIVE"].map(m => (
-                    <button key={m} onClick={() => setModeFilter(m)}
+                    <button
+                      key={m}
+                      onClick={() => {
+                        userOverrodeFilter.current = true;
+                        setModeFilter(m);
+                      }}
                       className={`flex-1 py-1.5 transition-colors ${
-                        modeFilter === m ? "bg-[#05B3D0] text-white" : "bg-slate-50 text-slate-500 hover:bg-slate-100"
-                      }`}>
+                        (modeFilter || "LIVE") === m ? "bg-[#05B3D0] text-white" : "bg-slate-50 text-slate-500 hover:bg-slate-100"
+                      }`}
+                    >
                       {m}
                     </button>
                   ))}
@@ -116,7 +176,7 @@ export default function AnalysisPage() {
                 </div>
                 <div className="bg-slate-50 border border-slate-100 rounded-sm p-2.5">
                   <div className="text-[9px] font-semibold uppercase tracking-widest text-slate-400 mb-1">Profitable</div>
-                  <div className="text-xl font-black text-[#05B3D0]">{wins} / {sells.length}</div>
+                  <div className="text-xl font-black text-[#05B3D0]">{wins} / {totalClosed}</div>
                 </div>
               </div>
             </Panel>

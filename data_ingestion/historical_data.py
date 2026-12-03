@@ -14,7 +14,7 @@ class UpstoxHistoryClient:
     """
     def __init__(self):
         self.configuration = upstox_client.Configuration()
-        self.configuration.access_token = settings.UPSTOX_ACCESS_TOKEN
+        self.configuration.access_token = settings.UPSTOX_DATA_TOKEN
         self.api_client = upstox_client.ApiClient(self.configuration)
         self.history_api = upstox_client.HistoryApi(self.api_client)
         self._last_request_time = 0.0

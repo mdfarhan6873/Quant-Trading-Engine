@@ -3,10 +3,15 @@ import os
 import json
 import logging
 from datetime import datetime
+import pytz
 
 logger = logging.getLogger(__name__)
+IST = pytz.timezone("Asia/Kolkata")
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trading_records.db")
+DB_PATH = os.getenv("DB_PATH") or os.path.join(os.path.dirname(os.path.dirname(__file__)), "trading_records.db")
+_db_parent = os.path.dirname(os.path.abspath(DB_PATH))
+if _db_parent:
+    os.makedirs(_db_parent, exist_ok=True)
 
 def init_db():
     try:
@@ -43,6 +48,12 @@ def init_db():
         # Try to add 'fund_balance' column if it doesn't exist
         try:
             cursor.execute('ALTER TABLE trade_logs ADD COLUMN fund_balance REAL DEFAULT 0.0')
+        except sqlite3.OperationalError:
+            pass # Column exists
+
+        # Try to add 'expiry_date' column if it doesn't exist
+        try:
+            cursor.execute('ALTER TABLE trade_logs ADD COLUMN expiry_date TEXT DEFAULT ""')
         except sqlite3.OperationalError:
             pass # Column exists
             
@@ -82,6 +93,16 @@ def get_setting(key: str, default: str = None) -> str:
         return default
 
 
+def resolve_trading_mode(env_default: str = "PAPER") -> str:
+    """Resolves active trading mode, preferring dashboard-persisted SQLite mode over .env defaults."""
+    init_db()
+    saved = (get_setting("TRADING_MODE") or "").strip().upper()
+    if saved in ("PAPER", "LIVE"):
+        return saved
+    fallback = str(env_default or "PAPER").strip().upper()
+    return fallback if fallback in ("PAPER", "LIVE") else "PAPER"
+
+
 def log_trade(
     symbol: str,
     action: str,
@@ -92,6 +113,7 @@ def log_trade(
     pnl: float = 0.0,
     mode: str = "PAPER",
     fund_balance: float = 0.0,
+    expiry_date: str = "",
 ):
     try:
         with sqlite3.connect(DB_PATH, timeout=5.0) as conn:
@@ -99,10 +121,22 @@ def log_trade(
             cursor = conn.cursor()
             cursor.execute(
                 """
-                INSERT INTO trade_logs (timestamp, symbol, action, qty, price, confidence, reason, pnl, mode, fund_balance)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO trade_logs (timestamp, symbol, action, qty, price, confidence, reason, pnl, mode, fund_balance, expiry_date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (datetime.now().isoformat(), symbol, action, qty, price, confidence, reason, pnl, mode, fund_balance),
+                (
+                    datetime.now(IST).isoformat(),
+                    symbol,
+                    action,
+                    qty,
+                    price,
+                    confidence,
+                    reason,
+                    pnl,
+                    mode,
+                    fund_balance,
+                    str(expiry_date or ""),
+                ),
             )
             conn.commit()
     except Exception as e:

@@ -14,16 +14,18 @@ from core.redis_client import redis_db
 from execution_engine.paper_trader import PaperTrader
 
 logger = logging.getLogger(__name__)
+IST = pytz.timezone("Asia/Kolkata")
 
 
 class RiskManager:
     """
-    The ultimate safeguard placed strictly between the LLM Brain and Execution Engine.
-    Enforces:
-    - Patience Protocol (max 3 trades/day persisted in SQLite across restarts, 20m cooldown)
-    - Minimum Conviction floor (configurable PAPER floor >=70%, strict LIVE floor >=90%)
-    - One position at a time + Hard Stop Loss (-25% / -30pt) + Trailing SL (+15/-10) + Theta Guard
-    - Automatic episode learning into QuantEpisodicMemoryRAG when positions close
+    Unified Institutional Risk Guard placed strictly between the AI Brain and Execution Routers.
+    Enforces identical protection in BOTH PAPER and LIVE modes:
+    - Patience Protocol (max 5 trades/day, LLM-driven situational cooldown, consecutive-loss circuit breaker)
+    - Minimum Conviction floor & Capital Affordability / VIX-scaled sizing
+    - One active position at a time + 15:15 EOD MIS square-off
+    - Dynamic ATR/Delta-scaled Hard SL, Partial Target Scale-Out (lots >= 2), Trailing SL & Theta Protection
+    - Automatic episode learning into QuantEpisodicMemoryRAG on full position exit
     """
 
     def __init__(self, mode: str = "PAPER"):
@@ -31,17 +33,11 @@ class RiskManager:
         self.max_daily_loss = settings.MAX_DAILY_LOSS
         self.max_consecutive_losses = settings.MAX_CONSECUTIVE_LOSSES
 
-        # Execution Engines
+        # Execution Engines (PAPER simulation or Groww Trade API v1 SOLE LIVE broker)
         self.paper_trader = PaperTrader()
+        self.groww_router = None
         if self.mode == "LIVE":
-            from execution_engine.fallback_router import DhanFallbackRouter
-            from execution_engine.groww_router import GrowwRouter
-
-            self.groww_router = GrowwRouter()
-            self.dhan_router = DhanFallbackRouter()
-        else:
-            self.groww_router = None
-            self.dhan_router = None
+            self._init_live_routers()
 
         # State tracking & async re-entrancy guard between Slow Loop (Brain) & Fast Loop (1s SL Monitor)
         self._exec_lock = asyncio.Lock()
@@ -49,48 +45,193 @@ class RiskManager:
         self.consecutive_losses = 0
         self.is_halted = False
 
-        # Anti-Overtrading & Patience Engine State
-        self.max_daily_trades = 3
+        # Anti-Overtrading & LLM-Driven Situational Cooldown State
+        self.max_daily_trades = 5
         self.daily_trades_count = 0
         self.current_trade_date = None
         self.last_trade_closed_time = 0.0
-        self.post_trade_cooldown_seconds = 1200.0  # 20-minute mandatory observation cooldown
+        self.default_post_trade_cooldown_seconds = 300.0  # Safety buffer after exit until LLM sets situational cooldown
+        self.post_trade_cooldown_seconds = 300.0
+        self.min_anti_churn_seconds = 60.0  # Minimal anti-double-fill guard right after exit
+        self.cooldown_source = "DEFAULT_BUFFER"
+        self.last_exit_meta: Dict[str, Any] = {}
         self.enforce_market_hours = True
         self.max_data_stale_seconds = 120.0
         self.max_entry_spread_pts = 8.0
+        self.max_entry_drift_pct = 0.15  # Block entry if option jumped >15% while LLM reasoned
         self._live_eod_squared_off_date: Optional[str] = None
         self._cooldown_was_active: bool = False
         self._entry_rag_contexts: Dict[str, Dict[str, Any]] = {}
+        self._last_broker_sync_ts: float = 0.0
+        self._last_sl_modify_ts: Dict[str, float] = {}
+        self._recent_local_exits: Dict[str, float] = {}
+        self._stale_quote_warn_ts: Dict[str, float] = {}
+        self._cached_live_capital: float = float(getattr(settings, "MAX_CAPITAL", 50000))
+        self._live_margin_synced: bool = False
+        self._stopped: bool = False
+        self._manual_kill_switch_halt: bool = False
+        self._last_groww_login_date: Optional[str] = None
+        self._last_groww_login_attempt_ts: float = 0.0
+        self._live_auth_ready: bool = False
+
+    def _init_live_routers(self):
+        from execution_engine.groww_router import GrowwRouter
+
+        if self.groww_router is None:
+            self.groww_router = GrowwRouter()
+
+    async def _ensure_live_broker_ready(self, force: bool = False) -> bool:
+        """
+        Ensures Groww LIVE router is authenticated for today's 06:00 AM IST key cycle.
+        Rate-limits retries to once every 60s when unauthenticated so headless 24/7
+        deployments recover automatically without manual dashboard clicks.
+        """
+        if self.mode != "LIVE":
+            self._live_auth_ready = True
+            return True
+
+        self._init_live_routers()
+        if not self.groww_router:
+            self._live_auth_ready = False
+            return False
+
+        has_custom_day = hasattr(self.groww_router, "_current_session_day")
+        cur_day = (
+            self.groww_router._current_session_day()
+            if has_custom_day
+            else datetime.datetime.now(IST).date().isoformat()
+        )
+        tok = getattr(self.groww_router, "session_token", None)
+        tok_date = str(getattr(self.groww_router, "_token_date", "") or "")
+
+        if not force and tok and (not has_custom_day or tok_date == cur_day):
+            self._live_auth_ready = True
+            return True
+
+        now_ts = time.time()
+        if not force and (now_ts - self._last_groww_login_attempt_ts) < 60.0:
+            return self._live_auth_ready
+
+        self._last_groww_login_attempt_ts = now_ts
+        if hasattr(settings, "reload_groww_env"):
+            settings.reload_groww_env()
+
+        has_creds = bool(
+            (getattr(settings, "GROWW_API_KEY", "") or "").strip()
+            or (getattr(settings, "GROWW_ACCESS_TOKEN", "") or "").strip()
+            or getattr(self.groww_router, "api_key", "")
+            or getattr(self.groww_router, "access_token", "")
+            or tok
+        )
+        if not has_creds:
+            self._live_auth_ready = False
+            logger.warning(
+                "LIVE Groww credentials pending in .env — engine remains alive headless (new LIVE entries blocked; retrying every 60s)."
+            )
+            return False
+
+        try:
+            ok = bool(await self.groww_router.login()) if hasattr(self.groww_router, "login") else bool(tok)
+        except Exception as e:
+            logger.warning(f"Groww LIVE login retry exception: {e}")
+            ok = False
+
+        self._live_auth_ready = ok
+        if ok:
+            self._last_groww_login_date = cur_day
+        return ok
+
+    def _rollover_trade_date_if_needed(self) -> bool:
+        """
+        Resets per-day counters on a new IST session date and auto-clears prior-day
+        daily-loss / consecutive-loss halts when no manual emergency Kill Switch is active.
+        """
+        today = datetime.datetime.now(IST).date()
+        if self.current_trade_date == today:
+            return False
+        prev_date = self.current_trade_date
+        self.current_trade_date = today
+        self.daily_trades_count = 0
+        self.daily_pnl = 0.0
+        self.consecutive_losses = 0
+        self._live_eod_squared_off_date = None
+        if prev_date is not None and self.is_halted and not self._manual_kill_switch_halt:
+            self.is_halted = False
+            logger.info(
+                f"Headless Next-Day Rollover ({prev_date} -> {today}): Cleared prior-day risk halt & reset daily counters."
+            )
+        else:
+            logger.info(f"Daily Trade Counter reset for session: {today}")
+        return True
+
+    @staticmethod
+    def compute_dynamic_sl_distance(
+        avg_price: float,
+        delta: float = 0.5,
+        atr_5m_pts: float = 20.0,
+        tight_mode: bool = False,
+    ) -> float:
+        """
+        Computes volatility- & premium-aware Hard Stop Loss distance (points below avg_price).
+        Prevents ₹400 BankNifty options from getting whipsawed while protecting ₹40 0-DTE options.
+        """
+        avg_p = max(1.0, float(avg_price or 0.0))
+        d_abs = max(0.25, min(0.95, abs(float(delta or 0.5))))
+        atr_v = max(8.0, float(atr_5m_pts or 20.0))
+        raw = d_abs * atr_v * (0.95 if tight_mode else 1.15)
+        lo = max(8.0, avg_p * (0.08 if tight_mode else 0.09))
+        max_pct = 0.13 if tight_mode else 0.15
+        hi = max(lo, min(avg_p * max_pct, 22.0 if tight_mode else (28.0 if avg_p < 220.0 else 36.0)))
+        return round(max(lo, min(hi, raw)), 2)
+
+    @staticmethod
+    def compute_dynamic_tsl_params(
+        avg_price: float,
+        delta: float = 0.5,
+        atr_5m_pts: float = 20.0,
+        tight_mode: bool = False,
+    ) -> tuple[float, float]:
+        """Computes volatility-scaled (tsl_activation_pts, tsl_trail_pts) targeting positive R:R."""
+        avg_p = max(1.0, float(avg_price or 0.0))
+        d_abs = max(0.25, min(0.95, abs(float(delta or 0.5))))
+        atr_v = max(8.0, float(atr_5m_pts or 20.0))
+        trig_lo = max(8.0 if tight_mode else 12.0, avg_p * (0.075 if tight_mode else 0.09))
+        trig_hi = max(trig_lo, avg_p * (0.14 if tight_mode else 0.18))
+        trig_raw = d_abs * atr_v * (0.75 if tight_mode else 0.90)
+        trigger_pts = round(max(trig_lo, min(trig_hi, trig_raw)), 2)
+        trail_pts = round(max(5.0 if tight_mode else 7.0, min(trigger_pts * 0.72, avg_p * (0.07 if tight_mode else 0.085))), 2)
+        return trigger_pts, trail_pts
 
     async def initialize(self) -> bool:
-        """Arms the risk manager, hydrates open Paper positions & today's SQLite counts, and authenticates routers."""
+        """Arms the risk manager, hydrates open Paper/Live positions & today's SQLite counts, and authenticates routers."""
         init_db()
+        self._stopped = False
+        self._manual_kill_switch_halt = False
 
-        tz = pytz.timezone("Asia/Kolkata")
-        today = datetime.datetime.now(tz).date()
+        today = datetime.datetime.now(IST).date()
         self.current_trade_date = today
         self._restore_daily_counters_from_sqlite(today.isoformat())
 
         if self.mode == "PAPER":
             await self.paper_trader.hydrate_from_redis()
-            # Clean up any zero-qty phantom entries leftover in PAPER_POSITIONS if clean
             for sym, p in list(self.paper_trader.open_positions.items()):
                 if int(p.get("net_qty", 0) or 0) == 0:
                     self.paper_trader.open_positions.pop(sym, None)
             await redis_db.set_json("PAPER_POSITIONS", self.paper_trader.open_positions)
 
         if self.mode == "LIVE":
-            success = await self.groww_router.login()
-            if not success:
-                logger.critical("Failed to authenticate Primary Router. Halting system.")
-                self.is_halted = True
-                return False
+            if await self._ensure_live_broker_ready(force=True):
+                await self._sync_live_positions_from_broker(force=True)
+            else:
+                logger.error(
+                    "Groww LIVE authentication unavailable on boot — keeping StrategyBrain & 60s auth-retry active headless (LIVE entries safely paused)."
+                )
 
         await self.sync_execution_state()
         return True
 
     def _restore_daily_counters_from_sqlite(self, today_iso: str):
-        """Restores today's executed BUY count, realized PnL, and last SELL cooldown across server restarts."""
+        """Restores today's executed BUY count, realized PnL, consecutive losses, and cooldown across restarts."""
         try:
             conn = sqlite3.connect(DB_PATH, timeout=5.0)
             cursor = conn.cursor()
@@ -103,30 +244,393 @@ class RiskManager:
 
             buy_count = 0
             realized_pnl = 0.0
+            consec_losses = 0
             last_sell_ts = 0.0
-            tz_ist = pytz.timezone("Asia/Kolkata")
             for act, pnl_val, ts_str in rows:
                 if act == "BUY":
                     buy_count += 1
                 elif act == "SELL":
-                    realized_pnl += float(pnl_val or 0.0)
+                    pnl_f = float(pnl_val or 0.0)
+                    realized_pnl += pnl_f
+                    if pnl_f < 0:
+                        consec_losses += 1
+                    elif pnl_f > 0:
+                        consec_losses = 0
                     try:
                         dt_parsed = datetime.datetime.fromisoformat(ts_str)
                         if dt_parsed.tzinfo is None:
-                            dt_parsed = tz_ist.localize(dt_parsed)
+                            dt_parsed = IST.localize(dt_parsed)
                         last_sell_ts = dt_parsed.timestamp()
                     except Exception:
                         pass
 
             self.daily_trades_count = buy_count
             self.daily_pnl = round(realized_pnl, 2)
+            self.consecutive_losses = consec_losses
             if last_sell_ts > 0:
                 self.last_trade_closed_time = last_sell_ts
             if self.daily_pnl <= -self.max_daily_loss:
                 self.is_halted = True
                 logger.critical(f"MAX DAILY LOSS ALREADY EXCEEDED ({self.daily_pnl}). Halted.")
+            elif self.max_consecutive_losses > 0 and self.consecutive_losses >= self.max_consecutive_losses:
+                self.is_halted = True
+                logger.critical(f"MAX CONSECUTIVE LOSSES REACHED ({self.consecutive_losses}/{self.max_consecutive_losses}). Halted.")
         except Exception as e:
             logger.debug(f"Could not restore daily counters from SQLite: {e}")
+
+    async def on_mode_changed(self, target_mode: str) -> None:
+        """
+        Resets & re-hydrates all mode-scoped daily counters, positions, and execution state
+        so toggling PAPER <-> LIVE never leaks Paper trade counts, PnL, losses, or halts into Live (or vice versa).
+        """
+        new_mode = str(target_mode or "PAPER").upper()
+        self.mode = new_mode
+        today = datetime.datetime.now(IST).date()
+        self.current_trade_date = today
+        self.daily_trades_count = 0
+        self.daily_pnl = 0.0
+        self.consecutive_losses = 0
+        self.last_trade_closed_time = 0.0
+        self.last_exit_meta = {}
+        self.post_trade_cooldown_seconds = self.default_post_trade_cooldown_seconds
+        self.cooldown_source = "DEFAULT_BUFFER"
+        self._manual_kill_switch_halt = False
+        self.is_halted = False
+        self._cooldown_was_active = False
+        self._last_broker_sync_ts = 0.0
+        self._restore_daily_counters_from_sqlite(today.isoformat())
+
+        if new_mode == "LIVE":
+            self._live_margin_synced = False
+            if await self._ensure_live_broker_ready(force=True):
+                await self._sync_live_positions_from_broker(force=True)
+        else:
+            await self.paper_trader.hydrate_from_redis()
+            for sym, p in list(self.paper_trader.open_positions.items()):
+                if int((p or {}).get("net_qty", 0) or 0) == 0:
+                    self.paper_trader.open_positions.pop(sym, None)
+            await redis_db.set_json("PAPER_POSITIONS", self.paper_trader.open_positions)
+
+        await self.sync_execution_state()
+
+    def _positions_redis_key(self) -> str:
+        return "LIVE_POSITIONS" if self.mode == "LIVE" else "PAPER_POSITIONS"
+
+    async def _reconcile_external_live_exit(
+        self,
+        symbol: str,
+        prev_pos: Dict[str, Any],
+    ):
+        """Records PnL, cooldown, SQLite ledger & RAG lesson when a LIVE position closes externally (broker SL/RMS/app)."""
+        prev_qty = abs(int(prev_pos.get("net_qty") or 0))
+        avg_px = float(prev_pos.get("avg_price") or 0.0)
+        if prev_qty <= 0:
+            return
+
+        exit_px = float(prev_pos.get("current_ltp") or avg_px)
+        exit_reason = "Broker SL / External LIVE Square-Off Reconciled"
+        if self.groww_router:
+            if hasattr(self.groww_router, "cancel_symbol_exit_orders"):
+                known_ids = [s.get("order_id") for s in (prev_pos.get("broker_sl_slices") or []) if isinstance(s, dict)]
+                await self.groww_router.cancel_symbol_exit_orders(symbol, known_order_ids=known_ids)
+            if hasattr(self.groww_router, "get_orders"):
+                orders = await self.groww_router.get_orders(segment="FNO")
+                if orders:
+                    broker_sym = str(prev_pos.get("broker_symbol") or "").upper()
+                    for ord_row in orders:
+                        same_sym = (
+                            ord_row.get("internal_symbol") == symbol
+                            or (broker_sym and ord_row.get("trading_symbol", "").upper() == broker_sym)
+                        )
+                        if (
+                            same_sym
+                            and ord_row.get("transaction_type") == "SELL"
+                            and ord_row.get("order_status") in getattr(self.groww_router, "TERMINAL_FILLED_STATUSES", {"EXECUTED"})
+                        ):
+                            fill_p = float(ord_row.get("average_fill_price") or 0.0)
+                            if fill_p > 0:
+                                exit_px = fill_p
+                            if ord_row.get("remark"):
+                                exit_reason = f"Groww Broker Close: {ord_row['remark']}"
+                            break
+
+        ext_pnl = round((exit_px - avg_px) * prev_qty, 2) if (avg_px > 0 and exit_px > 0) else 0.0
+        self.daily_pnl = round(self.daily_pnl + ext_pnl, 2)
+        self.last_trade_closed_time = time.time()
+        self._recent_local_exits[symbol] = self.last_trade_closed_time
+        if ext_pnl < 0:
+            self.consecutive_losses += 1
+        elif ext_pnl > 0:
+            self.consecutive_losses = 0
+
+        entry_ctx = self._entry_rag_contexts.pop(symbol, None) or prev_pos.get("entry_rag")
+        await self._update_pnl_state()
+        avail = await self._get_available_capital()
+        log_trade(symbol, "SELL", prev_qty, round(exit_px, 2), 100, exit_reason, ext_pnl, "LIVE", avail)
+        await self._record_closed_episode("SELL", ext_pnl, exit_reason, symbol=symbol, entry_ctx=entry_ctx)
+        logger.warning(f"EXTERNAL LIVE EXIT RECONCILED: {symbol} qty={prev_qty} @ ₹{exit_px:.2f} | PnL=₹{ext_pnl:+.2f}")
+
+    async def _sync_live_positions_from_broker(self, force: bool = False) -> Dict[str, Any]:
+        """Synchronizes open FNO positions & Groww margin; detects & reconciles external/broker-SL closes."""
+        if self.mode != "LIVE" or not self.groww_router or not hasattr(self.groww_router, "get_positions"):
+            return await redis_db.get_json("LIVE_POSITIONS") or {}
+        if not await self._ensure_live_broker_ready():
+            return await redis_db.get_json("LIVE_POSITIONS") or {}
+
+        now_ts = time.time()
+        existing_raw = await redis_db.get_json("LIVE_POSITIONS") or {}
+        if not force:
+            from strategy_engine.state_builder import get_market_session_context
+
+            has_open = any(abs(int((v or {}).get("net_qty") or 0)) > 0 for v in existing_raw.values())
+            sync_interval = 2.0 if (has_open or get_market_session_context().get("is_market_open")) else 60.0
+            if (now_ts - self._last_broker_sync_ts) < sync_interval:
+                return existing_raw
+
+        self._last_broker_sync_ts = now_ts
+        broker_pos = await self.groww_router.get_positions(segment="FNO")
+        # Preserve cached LIVE_POSITIONS if Groww API had a transient HTTP/network glitch
+        if broker_pos is None:
+            return existing_raw
+
+        margins = await self.groww_router.get_margins() if hasattr(self.groww_router, "get_margins") else {}
+        if margins and margins.get("option_buy_balance_available") is not None:
+            self._cached_live_capital = max(0.0, float(margins.get("option_buy_balance_available") or 0.0))
+            self._live_margin_synced = True
+
+        # Reconcile any previously open LIVE position that closed externally on Groww
+        for prev_sym, prev_data in list(existing_raw.items()):
+            if abs(int((prev_data or {}).get("net_qty") or 0)) > 0 and prev_sym not in broker_pos:
+                recently_closed_locally = (now_ts - self._recent_local_exits.get(prev_sym, 0.0)) < 15.0
+                if not recently_closed_locally:
+                    await self._reconcile_external_live_exit(prev_sym, prev_data)
+
+        merged: Dict[str, Any] = {}
+        for sym, bpos in broker_pos.items():
+            prev = existing_raw.get(sym) or {}
+            avg_px = float(bpos.get("avg_price") or prev.get("avg_price") or 0.0)
+            net_qty = int(bpos.get("net_qty") or 0)
+            if net_qty == 0:
+                continue
+            cur_ltp = float(prev.get("current_ltp") or avg_px)
+            merged[sym] = {
+                **prev,
+                "symbol": sym,
+                "broker_symbol": bpos.get("broker_symbol") or prev.get("broker_symbol"),
+                "net_qty": net_qty,
+                "avg_price": round(avg_px, 2),
+                "current_ltp": round(cur_ltp, 2),
+                "realized_pnl": float(bpos.get("realised_pnl") or prev.get("realized_pnl") or 0.0),
+                "unrealized_pnl": round((cur_ltp - avg_px) * net_qty, 2) if avg_px > 0 else 0.0,
+                "highest_price": float(prev.get("highest_price") or avg_px),
+                "lowest_price": float(prev.get("lowest_price") or avg_px),
+                "entry_time": float(prev.get("entry_time") or now_ts),
+                "product": bpos.get("product") or "MIS",
+            }
+            if sym in self._entry_rag_contexts and "entry_rag" not in merged[sym]:
+                merged[sym]["entry_rag"] = self._entry_rag_contexts[sym]
+
+        await redis_db.set_json("LIVE_POSITIONS", merged)
+        return merged
+
+    async def _sync_broker_sl_order(
+        self,
+        symbol: str,
+        pos: Dict[str, Any],
+        qty: int,
+        target_sl: Optional[float] = None,
+        force_replace: bool = False,
+    ) -> bool:
+        """Creates or modifies a resting Groww exchange Stop-Loss order protecting an open LIVE long option."""
+        if self.mode != "LIVE" or not self.groww_router or qty <= 0:
+            return False
+        if not hasattr(self.groww_router, "place_sl_order"):
+            return False
+
+        trig = float(target_sl or pos.get("custom_stop_loss") or pos.get("stop_loss") or 0.0)
+        if trig <= 0:
+            return False
+        trig = self.groww_router._round_to_tick(trig, 0.05)
+
+        cur_ltp = float(pos.get("current_ltp") or pos.get("avg_price") or 0.0)
+        if cur_ltp > 0 and trig >= cur_ltp - 0.5:
+            # Too close to market — local 1s loop will exit immediately instead of risking SL rejection
+            return False
+
+        existing_slices = [s for s in (pos.get("broker_sl_slices") or []) if isinstance(s, dict) and s.get("order_id")]
+        total_sl_qty = sum(int(s.get("qty") or 0) for s in existing_slices)
+
+        if existing_slices and total_sl_qty == qty and not force_replace and hasattr(self.groww_router, "modify_order"):
+            now_ts = time.time()
+            if (now_ts - self._last_sl_modify_ts.get(symbol, 0.0)) < 3.0:
+                return False
+            self._last_sl_modify_ts[symbol] = now_ts
+            ok_all = True
+            for sl_s in existing_slices:
+                mod_ok = await self.groww_router.modify_order(
+                    str(sl_s["order_id"]),
+                    segment=str(sl_s.get("segment") or "FNO"),
+                    quantity=int(sl_s.get("qty") or qty),
+                    trigger_price=trig,
+                    order_type="SL",
+                )
+                ok_all = ok_all and mod_ok
+            if ok_all:
+                pos["broker_sl_trigger"] = trig
+                return True
+
+        # Modify failed: verify broker position & SL order status BEFORE replacing (avoid naked short if SL already triggered!)
+        if existing_slices:
+            if hasattr(self.groww_router, "get_positions"):
+                live_pos_map = await self.groww_router.get_positions("FNO")
+                if live_pos_map is not None:
+                    live_net = int((live_pos_map.get(symbol) or {}).get("net_qty") or 0)
+                    if live_net <= 0:
+                        logger.info(f"Groww SL modify skipped/aborted for {symbol}: broker position already flat.")
+                        pos.pop("broker_sl_slices", None)
+                        pos.pop("broker_sl_trigger", None)
+                        return False
+            if hasattr(self.groww_router, "get_order_detail"):
+                terminal_filled = getattr(self.groww_router, "TERMINAL_FILLED_STATUSES", {"EXECUTED", "COMPLETE", "FILLED"})
+                for sl_s in existing_slices:
+                    d = await self.groww_router.get_order_detail(str(sl_s["order_id"]), segment=str(sl_s.get("segment") or "FNO"))
+                    if str((d or {}).get("order_status") or "").upper() in terminal_filled:
+                        logger.info(f"Groww SL {sl_s['order_id']} already EXECUTED; skipping replacement.")
+                        pos.pop("broker_sl_slices", None)
+                        pos.pop("broker_sl_trigger", None)
+                        return False
+            if hasattr(self.groww_router, "cancel_symbol_exit_orders"):
+                await self.groww_router.cancel_symbol_exit_orders(
+                    symbol, known_order_ids=[str(s["order_id"]) for s in existing_slices]
+                )
+                pos.pop("broker_sl_slices", None)
+                pos.pop("broker_sl_trigger", None)
+
+        placed = await self.groww_router.place_sl_order(
+            symbol, qty, trigger_price=trig, side="SELL", product=str(pos.get("product") or "MIS")
+        )
+        if placed:
+            pos["broker_sl_slices"] = [
+                {"order_id": p["order_id"], "qty": p["qty"], "segment": p["segment"]} for p in placed
+            ]
+            pos["broker_sl_trigger"] = trig
+            return True
+        return False
+
+    async def _apply_target_updates_unlocked(
+        self,
+        symbol: str,
+        stop_loss: Optional[float] = None,
+        take_profit: Optional[float] = None,
+        trailing_offset: Optional[float] = None,
+        reset_auto: bool = False,
+        ai_tighten_only: bool = False,
+        force_sync: bool = False,
+    ) -> Dict[str, Any]:
+        """Unlocked implementation updating SL, Target (TP), or TSL offset on an open position & syncing Groww."""
+        pos_key = self._positions_redis_key()
+        if self.mode == "LIVE":
+            positions = await self._sync_live_positions_from_broker(force=force_sync)
+        else:
+            positions = await redis_db.get_json(pos_key) or {}
+
+        sym_clean = (symbol or "").strip().upper()
+        matched_sym = None
+        for k, p_val in positions.items():
+            if int((p_val or {}).get("net_qty") or 0) == 0:
+                continue
+            if not sym_clean or k.upper() == sym_clean or str((p_val or {}).get("broker_symbol") or "").upper() == sym_clean:
+                matched_sym = k
+                break
+
+        if not matched_sym:
+            return {"status": "error", "message": "No matching open position found."}
+
+        pos = positions[matched_sym]
+        net_qty = int(pos.get("net_qty") or 0)
+        tick = await self.paper_trader.get_live_quote(matched_sym)
+        cur_ltp = float((tick or {}).get("ltp") or pos.get("current_ltp") or pos.get("avg_price") or 0.0)
+
+        if reset_auto:
+            pos.pop("custom_stop_loss", None)
+            pos.pop("take_profit", None)
+            pos.pop("custom_trailing_offset", None)
+            pos["manual_override"] = False
+        else:
+            if stop_loss is not None:
+                if ai_tighten_only:
+                    cur_best_sl = max(float(pos.get("custom_stop_loss") or 0.0), float(pos.get("stop_loss") or 0.0), float(pos.get("trailing_sl") or 0.0))
+                    if stop_loss > cur_best_sl and (cur_ltp <= 0 or stop_loss < cur_ltp - 0.5):
+                        sl_r = round(float(stop_loss), 2)
+                        pos["custom_stop_loss"] = sl_r
+                        pos["stop_loss"] = sl_r
+                elif stop_loss <= 0:
+                    pos.pop("custom_stop_loss", None)
+                elif cur_ltp > 0 and stop_loss >= cur_ltp:
+                    return {
+                        "status": "error",
+                        "message": f"Stop loss ₹{stop_loss:.2f} must be strictly below current LTP ₹{cur_ltp:.2f}.",
+                    }
+                else:
+                    sl_r = round(float(stop_loss), 2)
+                    pos["custom_stop_loss"] = sl_r
+                    pos["stop_loss"] = sl_r
+                    pos["manual_override"] = True
+                    if pos.get("trailing_sl") is not None and float(pos["trailing_sl"]) > sl_r:
+                        pos["trailing_sl"] = sl_r
+
+            if take_profit is not None:
+                if ai_tighten_only:
+                    if cur_ltp <= 0 or take_profit > cur_ltp * 1.02:
+                        pos["take_profit"] = round(float(take_profit), 2)
+                elif take_profit <= 0:
+                    pos.pop("take_profit", None)
+                elif cur_ltp > 0 and take_profit <= cur_ltp:
+                    return {
+                        "status": "error",
+                        "message": f"Take profit ₹{take_profit:.2f} must be above current LTP ₹{cur_ltp:.2f}.",
+                    }
+                else:
+                    pos["take_profit"] = round(float(take_profit), 2)
+                    pos["manual_override"] = True
+
+            if trailing_offset is not None and not ai_tighten_only:
+                if trailing_offset <= 0:
+                    pos.pop("custom_trailing_offset", None)
+                else:
+                    pos["custom_trailing_offset"] = round(max(3.0, float(trailing_offset)), 2)
+
+        if self.mode == "LIVE":
+            await self._sync_broker_sl_order(
+                matched_sym, pos, abs(net_qty), target_sl=pos.get("custom_stop_loss") or pos.get("stop_loss")
+            )
+        elif matched_sym in self.paper_trader.open_positions:
+            self.paper_trader.open_positions[matched_sym] = dict(pos)
+
+        positions[matched_sym] = pos
+        await redis_db.set_json(pos_key, positions)
+        await self.sync_execution_state()
+        return {"status": "success", "symbol": matched_sym, "position": pos}
+
+    async def update_position_targets(
+        self,
+        symbol: str,
+        stop_loss: Optional[float] = None,
+        take_profit: Optional[float] = None,
+        trailing_offset: Optional[float] = None,
+        reset_auto: bool = False,
+    ) -> Dict[str, Any]:
+        """Thread-safe manual/API endpoint updating SL, Target (TP), or TSL offset on an open position."""
+        async with self._exec_lock:
+            return await self._apply_target_updates_unlocked(
+                symbol=symbol,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                trailing_offset=trailing_offset,
+                reset_auto=reset_auto,
+                ai_tighten_only=False,
+                force_sync=True,
+            )
 
     async def sync_execution_state(self) -> Dict[str, Any]:
         """Persists live execution & risk-budget state to EXECUTION:STATE:LATEST in Redis."""
@@ -135,8 +639,11 @@ class RiskManager:
 
         session_ctx = get_market_session_context()
 
-        pos_raw = await redis_db.redis.get("PAPER_POSITIONS") if self.mode == "PAPER" else None
-        positions = json.loads(pos_raw) if pos_raw else {}
+        if self.mode == "LIVE":
+            positions = await self._sync_live_positions_from_broker()
+        else:
+            pos_raw = await redis_db.redis.get("PAPER_POSITIONS")
+            positions = json.loads(pos_raw) if pos_raw else {}
 
         open_positions = {}
         total_realized = 0.0
@@ -151,17 +658,40 @@ class RiskManager:
         if self.mode == "PAPER":
             capital_available = float(get_setting("PAPER_FUNDS", getattr(settings, "MAX_CAPITAL", 50000)))
         else:
-            capital_available = float(getattr(settings, "MAX_CAPITAL", 50000))
+            max_cap = float(getattr(settings, "MAX_CAPITAL", 50000))
+            capital_available = min(
+                max_cap,
+                self._cached_live_capital if self._live_margin_synced else max_cap,
+            )
 
         lot_nifty_raw = await redis_db.redis.get("SYSTEM:LOT:NIFTY")
         lot_bank_raw = await redis_db.redis.get("SYSTEM:LOT:BANKNIFTY")
         cooldown_rem = 0
+        secs_since_exit = None
+        last_exit_ctx = None
         if self.last_trade_closed_time > 0:
-            cooldown_rem = max(0, int(self.post_trade_cooldown_seconds - (time.time() - self.last_trade_closed_time)))
+            secs_since_exit = round(max(0.0, time.time() - self.last_trade_closed_time), 1)
+            cooldown_rem = max(0, int(self.post_trade_cooldown_seconds - secs_since_exit))
+            last_exit_ctx = {
+                **self.last_exit_meta,
+                "seconds_ago": int(secs_since_exit),
+                "current_cooldown_target_seconds": int(self.post_trade_cooldown_seconds),
+                "cooldown_source": self.cooldown_source,
+            }
 
+        live_ready_flag = (
+            True
+            if self.mode != "LIVE"
+            else (
+                self._live_auth_ready
+                if self._last_groww_login_attempt_ts > 0
+                else bool(getattr(self.groww_router, "session_token", None))
+            )
+        )
         exec_state = {
             "mode": self.mode,
             "is_halted": self.is_halted,
+            "live_auth_ready": bool(live_ready_flag),
             "market_session": session_ctx.get("market_session"),
             "is_market_open": session_ctx.get("is_market_open"),
             "new_entries_allowed": session_ctx.get("new_entries_allowed"),
@@ -171,7 +701,12 @@ class RiskManager:
             "capital_available": round(capital_available, 2),
             "trades_executed_today": self.daily_trades_count,
             "max_daily_trades": self.max_daily_trades,
+            "consecutive_losses": self.consecutive_losses,
+            "max_consecutive_losses": self.max_consecutive_losses,
             "cooldown_remaining_seconds": cooldown_rem,
+            "cooldown_target_seconds": int(self.post_trade_cooldown_seconds),
+            "cooldown_source": self.cooldown_source,
+            "last_exit_context": last_exit_ctx,
             "active_lot_size_nifty": int(lot_nifty_raw) if lot_nifty_raw else 65,
             "active_lot_size_banknifty": int(lot_bank_raw) if lot_bank_raw else 30,
             "updated_at": time.time(),
@@ -200,9 +735,14 @@ class RiskManager:
         return True
 
     async def _update_pnl_state(self):
-        """Enforces MAX_DAILY_LOSS across closed + active positions."""
+        """Enforces MAX_DAILY_LOSS and MAX_CONSECUTIVE_LOSSES across both PAPER & LIVE."""
         if self.daily_pnl <= -self.max_daily_loss:
-            logger.critical(f"MAX DAILY LOSS EXCEEDED! PnL: {self.daily_pnl}. Halting.")
+            logger.critical(f"MAX DAILY LOSS EXCEEDED! PnL: ₹{self.daily_pnl:.2f} <= -₹{self.max_daily_loss:.2f}. Halting.")
+            self.is_halted = True
+        elif self.max_consecutive_losses > 0 and self.consecutive_losses >= self.max_consecutive_losses:
+            logger.critical(
+                f"MAX CONSECUTIVE LOSSES EXCEEDED! {self.consecutive_losses}/{self.max_consecutive_losses}. Halting."
+            )
             self.is_halted = True
 
     async def process_decision(self, decision: Dict[str, Any]) -> bool:
@@ -210,7 +750,24 @@ class RiskManager:
         async with self._exec_lock:
             return await self._process_decision_unlocked(decision)
 
+    async def _get_available_capital(self) -> float:
+        if self.mode == "PAPER":
+            from core.database import get_setting
+
+            return float(get_setting("PAPER_FUNDS", getattr(settings, "MAX_CAPITAL", 50000)))
+        if self.groww_router and hasattr(self.groww_router, "get_margins") and await self._ensure_live_broker_ready():
+            margins = await self.groww_router.get_margins()
+            if margins and margins.get("option_buy_balance_available") is not None:
+                self._cached_live_capital = max(0.0, float(margins.get("option_buy_balance_available") or 0.0))
+                self._live_margin_synced = True
+        max_cap = float(getattr(settings, "MAX_CAPITAL", 50000))
+        return min(
+            max_cap,
+            self._cached_live_capital if self._live_margin_synced else max_cap,
+        )
+
     async def _process_decision_unlocked(self, decision: Dict[str, Any]) -> bool:
+        self._rollover_trade_date_if_needed()
         if self.is_halted:
             logger.warning("System is HALTED due to risk limit breach. Discarding decision.")
             return False
@@ -230,27 +787,51 @@ class RiskManager:
         market_session = session_ctx.get("market_session", "UNKNOWN")
         risk_controls["market_session"] = market_session
 
-        tz = pytz.timezone("Asia/Kolkata")
-        today = datetime.datetime.now(tz).date()
-        if self.current_trade_date != today:
-            self.current_trade_date = today
-            self.daily_trades_count = 0
-            self.daily_pnl = 0.0
-            logger.info(f"Daily Trade Counter reset for session: {today}")
+        raw_llm_cd = decision.get("cooldown_seconds")
+        cooldown_updated = False
+        if self.last_trade_closed_time > 0 and raw_llm_cd is not None:
+            try:
+                requested_cd = max(0.0, min(1800.0, float(raw_llm_cd)))
+                elapsed_exit = max(0.0, time.time() - self.last_trade_closed_time)
+                # Enforce minimal 60s anti-double-fill safety window immediately after exit
+                effective_cd = (
+                    self.min_anti_churn_seconds
+                    if requested_cd < self.min_anti_churn_seconds and elapsed_exit < self.min_anti_churn_seconds
+                    else requested_cd
+                )
+                self.post_trade_cooldown_seconds = effective_cd
+                self.cooldown_source = "LLM_SITUATIONAL"
+                risk_controls["llm_cooldown_seconds"] = int(effective_cd)
+                cooldown_updated = True
+            except (TypeError, ValueError):
+                pass
 
         if raw_action in ["OBSERVE", "HOLD", "NO_TRADE", "PRESERVE_CAPITAL", "ANALYSIS", "MARKET_CLOSED"]:
             risk_controls["execution_authorized"] = False
             risk_controls["max_lots_permitted"] = 0
+            if raw_action == "HOLD" and (decision.get("stop_loss") is not None or decision.get("take_profit") is not None):
+                try:
+                    ai_sl = float(decision["stop_loss"]) if decision.get("stop_loss") else None
+                    ai_tp = float(decision["take_profit"]) if decision.get("take_profit") else None
+                    if ai_sl or ai_tp:
+                        await self._apply_target_updates_unlocked(
+                            symbol=symbol, stop_loss=ai_sl, take_profit=ai_tp, ai_tighten_only=True
+                        )
+                except Exception as e:
+                    logger.debug(f"Ignored invalid AI HOLD SL/TP update: {e}")
             cooldown_rem = 0
             if self.last_trade_closed_time > 0:
                 cooldown_rem = max(0, int(self.post_trade_cooldown_seconds - (time.time() - self.last_trade_closed_time)))
             if cooldown_rem > 0:
                 risk_controls["post_trade_cooldown_active"] = True
-                if not any(r.startswith("COOLDOWN_ACTIVE") for r in block_reasons):
-                    block_reasons.append(f"COOLDOWN_ACTIVE:{cooldown_rem}s")
+                block_reasons = [r for r in block_reasons if not r.startswith("COOLDOWN_ACTIVE")]
+                block_reasons.append(f"COOLDOWN_ACTIVE:{cooldown_rem}s")
             else:
+                risk_controls["post_trade_cooldown_active"] = False
                 block_reasons = [r for r in block_reasons if not r.startswith("COOLDOWN_ACTIVE")]
             risk_controls["block_reasons"] = block_reasons
+            if cooldown_updated:
+                await self.sync_execution_state()
             logger.debug(f"Patience Engine: Maintaining {raw_action} state. Zero capital committed.")
             return True
 
@@ -274,7 +855,6 @@ class RiskManager:
             return result
 
         if is_entry:
-            # Independent Session / Market Hours / Closing Window Embargo Gate
             if self.enforce_market_hours:
                 if not session_ctx.get("is_market_open", True):
                     return _deny(
@@ -287,7 +867,6 @@ class RiskManager:
                         f"CLOSING EMBARGO BLOCK: Phase {market_session} blocks new option buys.",
                     )
 
-            # Data freshness gate during live session
             data_age = decision.get("_data_age_seconds")
             if data_age is None and self.enforce_market_hours and session_ctx.get("is_market_open", False):
                 try:
@@ -329,10 +908,14 @@ class RiskManager:
                 await self.sync_execution_state()
                 return _deny(
                     f"COOLDOWN_ACTIVE:{remaining_cooldown}s",
-                    f"PATIENCE ENGINE LOCKOUT: Cooldown active ({remaining_cooldown}s remaining).",
+                    f"SITUATIONAL COOLDOWN ACTIVE: {remaining_cooldown}s remaining ({self.cooldown_source}).",
                 )
+            else:
+                risk_controls["post_trade_cooldown_active"] = False
+                block_reasons = [r for r in block_reasons if not r.startswith("COOLDOWN_ACTIVE")]
+                risk_controls["block_reasons"] = block_reasons
 
-            min_conf = 90 if self.mode == "LIVE" else max(70, int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78))
+            min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
             if effective_entry_conf < min_conf:
                 await self.sync_execution_state()
                 return _deny(
@@ -340,7 +923,14 @@ class RiskManager:
                     f"Patience Protocol: Low entry confidence ({effective_entry_conf:.0f}% < {min_conf}%).",
                 )
 
-        # Auto-resolve ATM option symbol if missing
+            if self.mode == "LIVE" and not await self._ensure_live_broker_ready():
+                await self.sync_execution_state()
+                return _deny(
+                    "GROWW_AUTH_REQUIRED",
+                    "LIVE Trade Blocked: Groww session unauthenticated; headless 60s retry active.",
+                )
+
+            # Auto-resolve ITM option symbol when missing
         if action == "BUY" and (not symbol or symbol in ("NIFTY50", "BANKNIFTY", "NIFTY")):
             idx_key = "BANKNIFTY" if "BANK" in (decision.get("instrument", "") + symbol).upper() else "NIFTY"
             spot_key = "LTP:INDEX:NIFTYBANK" if idx_key == "BANKNIFTY" else "LTP:INDEX:NIFTY50"
@@ -348,52 +938,118 @@ class RiskManager:
             spot_tick = await redis_db.get_json(spot_key)
             spot_px = float((spot_tick or {}).get("ltp") or 0.0)
             if spot_px > 0:
-                atm = int(round(spot_px / float(step))) * step
                 opt_side = "PE" if raw_action == "ENTER_PUT" else "CE"
-                symbol = f"OPT:{idx_key}:{atm}{opt_side}"
+                near_strike = int(spot_px // step) * step if opt_side == "CE" else int(-(-spot_px // step)) * step
+                if opt_side == "CE" and (spot_px - near_strike) < (step * 0.5):
+                    near_strike -= step
+                elif opt_side == "PE" and (near_strike - spot_px) < (step * 0.5):
+                    near_strike += step
+                itm2 = near_strike - step if opt_side == "CE" else near_strike + step
+                symbol = f"OPT:{idx_key}:{itm2}{opt_side}"
                 decision["symbol"] = symbol
 
-        if action == "BUY":
-            if "BANKNIFTY" in symbol:
-                lot_raw = await redis_db.redis.get("SYSTEM:LOT:BANKNIFTY")
-                base_lot = int(lot_raw) if lot_raw else 30
-            else:
-                lot_raw = await redis_db.redis.get("SYSTEM:LOT:NIFTY")
-                base_lot = int(lot_raw) if lot_raw else 65
-            lots = max(1, int(decision.get("lots") or decision.get("qty") or 1))
-            if confidence >= 95:
-                from core.database import get_setting
+        pos_key = self._positions_redis_key()
+        if self.mode == "LIVE":
+            current_positions = await self._sync_live_positions_from_broker()
+        else:
+            pos_raw = await redis_db.redis.get(pos_key)
+            current_positions = json.loads(pos_raw) if pos_raw else {}
 
-                max_capital = float(
-                    get_setting("PAPER_FUNDS", getattr(settings, "MAX_CAPITAL", 50000))
-                    if self.mode == "PAPER"
-                    else getattr(settings, "MAX_CAPITAL", 50000)
+        base_lot = 65
+        if symbol and "BANKNIFTY" in symbol:
+            lot_raw = await redis_db.redis.get("SYSTEM:LOT:BANKNIFTY")
+            base_lot = int(lot_raw) if lot_raw else 30
+        elif symbol:
+            lot_raw = await redis_db.redis.get("SYSTEM:LOT:NIFTY")
+            base_lot = int(lot_raw) if lot_raw else 65
+
+        if action == "BUY":
+            if any(abs(int(p.get("net_qty", 0) or 0)) > 0 for p in current_positions.values()):
+                await self.sync_execution_state()
+                return _deny(
+                    "OPEN_POSITION_ACTIVE",
+                    "Trade Blocked: Open position active ('One Trade At A Time' rule).",
                 )
-                tick = await self.paper_trader.get_live_quote(symbol)
-                price = float(tick.get("ltp", 0.0) or 0.0) if tick else 0.0
-                target_lots = 5 if confidence >= 97 else 3
-                if price > 0:
-                    max_affordable_lots = int(max_capital / (price * base_lot))
-                    lots = max(1, min(target_lots, max_affordable_lots))
-                else:
-                    lots = target_lots
+
+            is_scalp_setup = str(decision.get("setup") or "").upper().startswith("SCALP_")
+            chase_veto = await self._check_anti_late_chase(raw_action, symbol, decision, is_scalp_setup)
+            if chase_veto:
+                await self.sync_execution_state()
+                return _deny(
+                    chase_veto,
+                    f"Trade Blocked by Anti-Chase Guard ({chase_veto}): exhausted extension or missing scalp momentum.",
+                )
+
+            avail_capital = await self._get_available_capital()
+            symbol, is_expiry_dte, otm_blocked = await self._enforce_itm_strike_selection(
+                symbol, raw_action, decision, avail_capital=avail_capital, base_lot=base_lot
+            )
+            if otm_blocked:
+                await self.sync_execution_state()
+                return _deny(
+                    "OTM_STRIKE_BLOCKED",
+                    f"Safety Shield: Refusing OTM option {symbol}; no liquid affordable ITM contract available.",
+                )
+
+            q_tick = await self.paper_trader.get_live_quote(symbol)
+            q_bid = float((q_tick or {}).get("bid") or 0.0)
+            q_ask = float((q_tick or {}).get("ask") or 0.0)
+            if q_bid > 0 and q_ask > q_bid and (q_ask - q_bid) > self.max_entry_spread_pts:
+                await self.sync_execution_state()
+                return _deny(
+                    f"SPREAD_TOO_WIDE:{q_ask - q_bid:.2f}",
+                    f"Liquidity Guard: {symbol} bid-ask spread ₹{q_ask - q_bid:.2f} > ₹{self.max_entry_spread_pts}.",
+                )
+
+            # Conviction + VIX + Capital-affordability lot sizing across ALL entry tiers
+            lots = max(1, int(decision.get("lots") or decision.get("qty") or 1))
+            if confidence >= 97:
+                lots = max(lots, 5)
+            elif confidence >= 95:
+                lots = max(lots, 3)
+
+            vix_tick = await redis_db.get_json("LTP:INDEX:INDIAVIX") or {}
+            vix_val = float(vix_tick.get("ltp") or 0.0)
+            if vix_val >= 22.0:
+                lots = 1
+            elif vix_val >= 18.5:
+                lots = max(1, lots // 2)
+            est_px = q_ask if q_ask > 0 else float((q_tick or {}).get("ltp") or 0.0)
+            ref_quotes = decision.get("_ref_opt_quotes") or {}
+            ref_px = float(ref_quotes.get(symbol.upper()) or 0.0)
+            if ref_px > 0 and est_px > 0 and ((est_px - ref_px) / ref_px) > self.max_entry_drift_pct:
+                await self.sync_execution_state()
+                return _deny(
+                    "PRICE_DRIFT_TOO_HIGH",
+                    f"Drift Guard: {symbol} jumped {(est_px - ref_px) / ref_px * 100:.1f}% (₹{ref_px:.2f}->₹{est_px:.2f}) during LLM reasoning.",
+                )
+            if est_px > 0:
+                max_affordable_lots = int(avail_capital / (est_px * base_lot))
+                if max_affordable_lots <= 0:
+                    await self.sync_execution_state()
+                    return _deny(
+                        "INSUFFICIENT_CAPITAL",
+                        f"Capital Guard: 1 lot of {symbol} (~₹{est_px * base_lot:.0f}) exceeds available balance ₹{avail_capital:.0f}.",
+                    )
+                lots = min(lots, max_affordable_lots)
+
+            decision["lots"] = lots
             qty = lots * base_lot
         elif action == "SELL":
             qty = 0
-            if self.mode == "PAPER":
-                pos_raw = await redis_db.redis.get("PAPER_POSITIONS")
-                positions = json.loads(pos_raw) if pos_raw else {}
-                if symbol and symbol in positions and int(positions[symbol].get("net_qty", 0) or 0) != 0:
-                    qty = abs(int(positions[symbol]["net_qty"]))
-                elif not symbol:
-                    for sym_k, p_val in positions.items():
-                        nq = int(p_val.get("net_qty", 0) or 0)
-                        if nq != 0:
-                            symbol = sym_k
-                            qty = abs(nq)
-                            break
-            else:
-                qty = int(decision.get("qty", 0) or 0)
+            requested_qty = int(decision.get("_exact_exit_qty") or 0)
+            if symbol and symbol in current_positions and int(current_positions[symbol].get("net_qty", 0) or 0) != 0:
+                open_q = abs(int(current_positions[symbol]["net_qty"]))
+                qty = min(open_q, requested_qty) if requested_qty > 0 else open_q
+            elif not symbol:
+                for sym_k, p_val in current_positions.items():
+                    nq = int(p_val.get("net_qty", 0) or 0)
+                    if nq != 0:
+                        symbol = sym_k
+                        qty = min(abs(nq), requested_qty) if requested_qty > 0 else abs(nq)
+                        break
+            if qty <= 0 and self.mode == "LIVE":
+                qty = requested_qty or (int(decision.get("qty") or 0) * base_lot if int(decision.get("lots") or 0) > 0 else int(decision.get("qty") or 0))
         else:
             qty = 0
 
@@ -408,45 +1064,8 @@ class RiskManager:
             await self.sync_execution_state()
             return False
 
-        if action == "BUY":
-            pos_raw = await redis_db.redis.get("PAPER_POSITIONS") if self.mode == "PAPER" else None
-            if pos_raw:
-                positions = json.loads(pos_raw)
-                if any(abs(int(p.get("net_qty", 0) or 0)) > 0 for p in positions.values()):
-                    await self.sync_execution_state()
-                    return _deny(
-                        "OPEN_POSITION_ACTIVE",
-                        "Trade Blocked: Open position active ('One Trade At A Time' rule).",
-                    )
-
-            # Hardware Anti-Late-Chase & Low-Velocity Contrarian Scalp Guard
-            is_scalp_setup = str(decision.get("setup") or "").upper().startswith("SCALP_")
-            chase_veto = await self._check_anti_late_chase(raw_action, symbol, decision, is_scalp_setup)
-            if chase_veto:
-                await self.sync_execution_state()
-                return _deny(
-                    chase_veto,
-                    f"Trade Blocked by Anti-Chase Guard ({chase_veto}): exhausted extension or missing scalp momentum.",
-                )
-
-            # 0-DTE Expiry 1-Strike ITM Protection (avoids severe ATM expiry theta burn when ITM quote is active)
-            symbol, is_expiry_dte = await self._maybe_upgrade_expiry_itm(symbol, raw_action, decision)
-
-            # Option bid-ask liquidity check
-            try:
-                q_tick = await self.paper_trader.get_live_quote(symbol)
-                q_bid = float((q_tick or {}).get("bid") or 0.0)
-                q_ask = float((q_tick or {}).get("ask") or 0.0)
-                if q_bid > 0 and q_ask > q_bid and (q_ask - q_bid) > self.max_entry_spread_pts:
-                    await self.sync_execution_state()
-                    return _deny(
-                        f"SPREAD_TOO_WIDE:{q_ask - q_bid:.2f}",
-                        f"Liquidity Guard: {symbol} bid-ask spread ₹{q_ask - q_bid:.2f} > ₹{self.max_entry_spread_pts}.",
-                    )
-            except Exception:
-                pass
-
         if not await self._check_circuit_breakers():
+            self._manual_kill_switch_halt = True
             self.is_halted = True
             await self._trigger_kill_switch_unlocked()
             await self.sync_execution_state()
@@ -456,18 +1075,23 @@ class RiskManager:
                 result=False,
             )
 
-        approved_lots = int(decision.get("lots") or 1) if action == "BUY" else 0
+        approved_lots = int(decision.get("lots") or max(1, qty // max(1, base_lot))) if action == "BUY" else 0
         risk_controls["execution_authorized"] = True
         risk_controls["max_lots_permitted"] = approved_lots
         risk_controls["block_reasons"] = []
-        logger.info(f"RISK APPROVED: Executing {action} {qty} {symbol}")
+        logger.info(f"RISK APPROVED [{self.mode}]: Executing {action} {qty} {symbol}")
 
         order_id = None
         trade_pnl = 0.0
+        fill_price = 0.0
         closed_entry_ctx: Optional[Dict[str, Any]] = None
+        pos_src = current_positions.get(symbol)
+        is_partial_exit = bool(decision.get("_partial_tp")) and pos_src and qty < abs(int(pos_src.get("net_qty") or 0))
+
         if action == "SELL":
-            pos_src = self.paper_trader.open_positions.get(symbol) if self.mode == "PAPER" else None
-            cached_ctx = self._entry_rag_contexts.pop(symbol, None)
+            cached_ctx = self._entry_rag_contexts.get(symbol)
+            if not is_partial_exit:
+                self._entry_rag_contexts.pop(symbol, None)
             if isinstance(pos_src, dict) and pos_src.get("entry_rag"):
                 closed_entry_ctx = pos_src.get("entry_rag")
             elif isinstance(cached_ctx, dict):
@@ -480,31 +1104,153 @@ class RiskManager:
 
         if self.mode == "PAPER":
             order_id, trade_pnl = await self.paper_trader.place_order(symbol, qty, action, "MKT")
-            # Remove closed zero-qty keys cleanly so stale monitor loops cannot revive them
             for s_k in list(self.paper_trader.open_positions.keys()):
                 if int(self.paper_trader.open_positions[s_k].get("net_qty", 0) or 0) == 0:
                     self.paper_trader.open_positions.pop(s_k, None)
             await redis_db.set_json("PAPER_POSITIONS", self.paper_trader.open_positions)
+            if self.paper_trader.trade_log:
+                fill_price = float(self.paper_trader.trade_log[-1].get("fill_price", 0.0) or 0.0)
         elif self.mode == "LIVE":
-            order_id = await self.groww_router.place_order(symbol, qty, action, "MKT")
-            if not order_id and getattr(settings, "DHAN_ACCESS_TOKEN", ""):
-                logger.error("Primary Router Failed. Routing to Fallback (Dhan)...")
-                order_id = await self.dhan_router.place_order(symbol, qty, action, "MKT")
+            if self.groww_router:
+                if action == "SELL" and hasattr(self.groww_router, "cancel_symbol_exit_orders"):
+                    known_ids = [s.get("order_id") for s in ((pos_src or {}).get("broker_sl_slices") or []) if isinstance(s, dict)]
+                    await self.groww_router.cancel_symbol_exit_orders(symbol, known_order_ids=known_ids)
+                if action == "SELL" and hasattr(self.groww_router, "get_open_orders"):
+                    open_ords = await self.groww_router.get_open_orders("FNO")
+                    recent_cancels = getattr(self.groww_router, "recently_cancelled_ids", {}) or {}
+                    now_chk = time.time()
+                    if open_ords and any(
+                        (o.get("internal_symbol") == symbol or o.get("trading_symbol", "").upper() == symbol.upper())
+                        and o.get("transaction_type") == "SELL"
+                        and (now_chk - float(recent_cancels.get(str(o.get("groww_order_id") or ""), 0.0))) > 10.0
+                        for o in open_ords
+                    ):
+                        logger.warning(f"LIVE Exit Guard: Pending SELL order already open on Groww for {symbol}; skipping duplicate SELL.")
+                        return True
+
+                est_ref = float(locals().get("est_px", 0.0) or 0.0)
+                pos_product = str((pos_src or {}).get("product") or "MIS")
+                if action == "BUY" and est_ref > 0:
+                    mkt_lmt_cap = round(min(est_ref * 1.02, est_ref + 12.0), 2)
+                    order_id = await self.groww_router.place_order(symbol, qty, action, "MKT_LMT", price=mkt_lmt_cap, product="MIS")
+                else:
+                    order_id = await self.groww_router.place_order(symbol, qty, action, "MKT", product=pos_product)
+
+                broker_tsym = ""
+                if order_id and hasattr(self.groww_router, "last_order_meta"):
+                    meta = self.groww_router.last_order_meta.get(order_id) or {}
+                    fill_price = float(meta.get("fill_price") or 0.0)
+                    actual_filled = int(meta.get("filled_qty") or 0)
+                    broker_tsym = str(meta.get("trading_symbol") or "")
+                    if actual_filled > 0:
+                        qty = actual_filled
+
+            if order_id and qty > 0:
+                if fill_price <= 0:
+                    tick = await self.paper_trader.get_live_quote(symbol)
+                    fill_price = float(tick.get("ltp", 0.0) or 0.0) if tick else 0.0
+                if action == "BUY":
+                    exp_flag = bool(locals().get("is_expiry_dte", False))
+                    is_scalp_entry = str(decision.get("setup") or "").upper().startswith("SCALP_")
+                    entry_rag_ctx = await self._capture_entry_rag_context(raw_action, decision, symbol)
+                    if entry_rag_ctx:
+                        self._entry_rag_contexts[symbol] = entry_rag_ctx
+                    greek_init = await redis_db.get_json(f"GREEKS:{symbol}") or {}
+                    init_sl_dist = self.compute_dynamic_sl_distance(
+                        fill_price, abs(float(greek_init.get("delta") or 0.5)), 20.0, tight_mode=(exp_flag or is_scalp_entry)
+                    )
+                    init_sl = round(max(1.0, fill_price - init_sl_dist), 2)
+                    ai_sl_val = float(decision.get("stop_loss") or 0.0)
+                    if 0 < ai_sl_val < fill_price:
+                        init_sl = round(max(init_sl, ai_sl_val), 2)
+                    live_doc = await redis_db.get_json("LIVE_POSITIONS") or {}
+                    live_pos = {
+                        "symbol": symbol,
+                        "broker_symbol": broker_tsym,
+                        "net_qty": qty,
+                        "avg_price": round(fill_price, 2),
+                        "current_ltp": round(fill_price, 2),
+                        "highest_price": round(fill_price, 2),
+                        "lowest_price": round(fill_price, 2),
+                        "stop_loss": init_sl,
+                        "entry_time": time.time(),
+                        "product": "MIS",
+                        "is_expiry_dte": exp_flag,
+                        "is_scalp": is_scalp_entry,
+                        "entry_rag": entry_rag_ctx,
+                    }
+                    ai_tp_val = float(decision.get("take_profit") or 0.0)
+                    if ai_tp_val > fill_price * 1.02:
+                        live_pos["take_profit"] = round(ai_tp_val, 2)
+                    await self._sync_broker_sl_order(symbol, live_pos, qty, target_sl=init_sl)
+                    live_doc[symbol] = live_pos
+                    await redis_db.set_json("LIVE_POSITIONS", live_doc)
+                elif action == "SELL":
+                    entry_avg = float((pos_src or {}).get("avg_price") or 0.0)
+                    if entry_avg > 0 and fill_price > 0:
+                        trade_pnl = round((fill_price - entry_avg) * qty, 2)
+                    live_doc = await redis_db.get_json("LIVE_POSITIONS") or {}
+                    if symbol in live_doc:
+                        rem_qty = int(live_doc[symbol].get("net_qty") or 0) - qty
+                        if rem_qty <= 0:
+                            self._recent_local_exits[symbol] = time.time()
+                            live_doc.pop(symbol, None)
+                        else:
+                            live_doc[symbol]["net_qty"] = rem_qty
+                            runner_sl = float(live_doc[symbol].get("trailing_sl") or live_doc[symbol].get("stop_loss") or 0.0)
+                            if runner_sl > 0:
+                                await self._sync_broker_sl_order(symbol, live_doc[symbol], rem_qty, target_sl=runner_sl, force_replace=True)
+                    else:
+                        self._recent_local_exits[symbol] = time.time()
+                    await redis_db.set_json("LIVE_POSITIONS", live_doc)
 
         if order_id:
             if action == "BUY":
                 self.daily_trades_count += 1
                 logger.info(f"Trade Execution Count: {self.daily_trades_count}/{self.max_daily_trades} for today.")
-                entry_rag_ctx = await self._capture_entry_rag_context(raw_action, decision, symbol)
-                if entry_rag_ctx:
-                    self._entry_rag_contexts[symbol] = entry_rag_ctx
+                if self.mode == "PAPER":
+                    entry_rag_ctx = await self._capture_entry_rag_context(raw_action, decision, symbol)
+                    if entry_rag_ctx:
+                        self._entry_rag_contexts[symbol] = entry_rag_ctx
             elif action == "SELL":
-                self.last_trade_closed_time = time.time()
                 self.daily_pnl = round(self.daily_pnl + trade_pnl, 2)
-                logger.info(f"Position Closed (PnL: ₹{trade_pnl:+.2f}). 20-minute observation lockout activated.")
-                await self._record_closed_episode(
-                    raw_action, trade_pnl, reason, symbol=symbol, entry_ctx=closed_entry_ctx
-                )
+                if not is_partial_exit:
+                    closed_now = time.time()
+                    self.last_trade_closed_time = closed_now
+                    if decision.get("cooldown_seconds") is not None:
+                        try:
+                            self.post_trade_cooldown_seconds = max(
+                                self.min_anti_churn_seconds,
+                                min(1800.0, float(decision["cooldown_seconds"])),
+                            )
+                            self.cooldown_source = "LLM_EXIT_DECISION"
+                        except (TypeError, ValueError):
+                            self.post_trade_cooldown_seconds = 300.0 if trade_pnl < 0 else 180.0
+                            self.cooldown_source = "POST_EXIT_BUFFER"
+                    else:
+                        self.post_trade_cooldown_seconds = 300.0 if trade_pnl < 0 else 180.0
+                        self.cooldown_source = "POST_EXIT_BUFFER"
+                    self.last_exit_meta = {
+                        "symbol": symbol,
+                        "pnl": round(trade_pnl, 2),
+                        "is_loss": trade_pnl < 0,
+                        "reason": str(reason or "")[:160],
+                        "closed_at": closed_now,
+                    }
+                    if trade_pnl < 0:
+                        self.consecutive_losses += 1
+                    elif trade_pnl > 0:
+                        self.consecutive_losses = 0
+                    logger.info(
+                        f"Position Closed (PnL: ₹{trade_pnl:+.2f}, ConsecLoss={self.consecutive_losses}). "
+                        f"Situational cooldown buffer={int(self.post_trade_cooldown_seconds)}s ({self.cooldown_source})."
+                    )
+                    await self._record_closed_episode(
+                        raw_action, trade_pnl, reason, symbol=symbol, entry_ctx=closed_entry_ctx
+                    )
+                else:
+                    logger.info(f"Partial Scale-Out Executed ({qty} {symbol}, PnL: ₹{trade_pnl:+.2f}); trailing runner.")
+                await self._update_pnl_state()
 
             updated_fund = 0.0
             if self.mode == "PAPER":
@@ -513,15 +1259,23 @@ class RiskManager:
                 current_fund = float(get_setting("PAPER_FUNDS", getattr(settings, "MAX_CAPITAL", 50000)))
                 updated_fund = round(current_fund - 60.0 + trade_pnl, 2)
                 set_setting("PAPER_FUNDS", str(updated_fund))
+            else:
+                updated_fund = await self._get_available_capital()
 
-            fill_price = 0.0
-            if self.mode == "PAPER" and self.paper_trader.trade_log:
-                fill_price = float(self.paper_trader.trade_log[-1].get("fill_price", 0.0) or 0.0)
             if fill_price <= 0:
                 tick = await self.paper_trader.get_live_quote(symbol)
                 fill_price = float(tick.get("ltp", 0.0) or 0.0) if tick else 0.0
 
-            log_trade(symbol, action, qty, fill_price, int(confidence), reason, trade_pnl, self.mode, updated_fund)
+            trade_expiry = ""
+            if str(symbol or "").upper().startswith("OPT:"):
+                greek_exp = await redis_db.get_json(f"GREEKS:{symbol}") or {}
+                trade_expiry = str(greek_exp.get("expiry_date") or greek_exp.get("expiry") or "")
+                if not trade_expiry:
+                    idx_key = "BANKNIFTY" if "BANKNIFTY" in str(symbol).upper() else "NIFTY"
+                    exp_doc = await redis_db.get_json(f"SYSTEM:EXPIRY:{idx_key}") or {}
+                    trade_expiry = str(exp_doc.get("expiry_date") or "")
+
+            log_trade(symbol, action, qty, fill_price, int(confidence), reason, trade_pnl, self.mode, updated_fund, trade_expiry)
 
         if action == "BUY" and order_id is not None and self.mode == "PAPER":
             try:
@@ -531,16 +1285,24 @@ class RiskManager:
                     exp_flag = await self._is_symbol_expiry_dte(symbol, decision.get("_dte"))
                 pos_doc = await redis_db.get_json("PAPER_POSITIONS") or {}
                 if symbol in pos_doc:
+                    avg_p = float(pos_doc[symbol].get("avg_price") or fill_price or 0.0)
+                    init_sl_dist = self.compute_dynamic_sl_distance(avg_p, 0.5, 20.0, tight_mode=(exp_flag or is_scalp_entry))
+                    init_sl = round(max(1.0, avg_p - init_sl_dist), 2) if avg_p > 0 else None
+                    ai_sl_val = float(decision.get("stop_loss") or 0.0)
+                    if init_sl and avg_p > 0 and 0 < ai_sl_val < avg_p:
+                        init_sl = round(max(init_sl, ai_sl_val), 2)
                     pos_doc[symbol]["is_expiry_dte"] = exp_flag
                     pos_doc[symbol]["is_scalp"] = is_scalp_entry
+                    if init_sl:
+                        pos_doc[symbol]["stop_loss"] = init_sl
+                    ai_tp_val = float(decision.get("take_profit") or 0.0)
+                    if avg_p > 0 and ai_tp_val > avg_p * 1.02:
+                        pos_doc[symbol]["take_profit"] = round(ai_tp_val, 2)
                     if symbol in self._entry_rag_contexts:
                         pos_doc[symbol]["entry_rag"] = self._entry_rag_contexts[symbol]
                     await redis_db.set_json("PAPER_POSITIONS", pos_doc)
                     if symbol in self.paper_trader.open_positions:
-                        self.paper_trader.open_positions[symbol]["is_expiry_dte"] = exp_flag
-                        self.paper_trader.open_positions[symbol]["is_scalp"] = is_scalp_entry
-                        if symbol in self._entry_rag_contexts:
-                            self.paper_trader.open_positions[symbol]["entry_rag"] = self._entry_rag_contexts[symbol]
+                        self.paper_trader.open_positions[symbol].update(pos_doc[symbol])
             except Exception as e:
                 logger.debug(f"Could not annotate expiry/scalp position metadata: {e}")
 
@@ -554,12 +1316,22 @@ class RiskManager:
         decision: Dict[str, Any],
         is_scalp_setup: bool = False,
     ) -> Optional[str]:
-        """Prevents buying options into exhausted intraday extensions (Day Low PUT chase / Day High CALL chase)."""
+        """
+        Prevents buying options into exhausted extensions, unconfirmed counter-trend dead-cat bounces,
+        gap-fill fades without consensus, or LONG_GAMMA_PIN MaxPain headwinds.
+        """
         st = decision.get("_short_term")
-        if not isinstance(st, dict):
+        qi = decision.get("_quant_intel")
+        of = decision.get("_orderflow")
+        if not isinstance(st, dict) or not st or not isinstance(qi, dict):
             state_doc = await redis_db.get_json("FULL_MARKET_STATE") or {}
             idx_key = "BANKNIFTY" if "BANK" in (symbol + str(decision.get("instrument") or "")).upper() else "NIFTY50"
-            st = ((state_doc.get("indices") or {}).get(idx_key) or {}).get("short_term") or {}
+            if not isinstance(st, dict) or not st:
+                st = ((state_doc.get("indices") or {}).get(idx_key) or {}).get("short_term") or {}
+            if not isinstance(qi, dict) or not qi:
+                qi = state_doc.get("quant_intel") or {}
+            if not isinstance(of, dict) or not of:
+                of = state_doc.get("orderflow") or {}
         if not st:
             return None
 
@@ -573,11 +1345,123 @@ class RiskManager:
         if is_call and bool(st.get("late_call_chase")):
             return "ANTI_LATE_CHASE:CALL_AT_EXHAUSTION"
 
+        mom_5m_signed = float(st.get("momentum_5m_pts") or 0.0)
+        mom_15m_signed = float(st.get("momentum_15m_pts") or 0.0)
+        mom_5m = abs(mom_5m_signed)
+        mom_15m = abs(mom_15m_signed)
         if is_scalp_setup:
-            mom_5m = abs(float(st.get("momentum_5m_pts") or 0.0))
-            mom_15m = abs(float(st.get("momentum_15m_pts") or 0.0))
             if st.get("short_term_regime") == "RANGE_CHOP" and mom_5m < 15.0 and mom_15m < 25.0:
                 return "SCALP_LOW_VELOCITY"
+
+        runway = float(st.get("runway_to_vwap_pts") or 0.0)
+        # Positive runway >= 35 means spot is >= 35 pts BELOW VWAP (counter-trend for CALL)
+        # Negative runway <= -35 means spot is >= 35 pts ABOVE VWAP (counter-trend for PUT)
+        is_counter_vwap = (is_call and runway >= 35.0) or (is_put and runway <= -35.0)
+        if (is_scalp_setup or is_counter_vwap) and st.get("momentum_15m_pts") is not None:
+            if is_call and (mom_5m_signed < 15.0 or mom_15m_signed < 0.0):
+                return "COUNTER_TREND_UNCONFIRMED:CALL_NEG_15M"
+            if is_put and (mom_5m_signed > -15.0 or mom_15m_signed > 0.0):
+                return "COUNTER_TREND_UNCONFIRMED:PUT_POS_15M"
+
+        summary = ((decision.get("factor_audit") or {}).get("summary_metrics") or {})
+        total_eval = int(summary.get("total_factors_evaluated") or 0)
+        net_align = float(summary.get("net_alignment_pct") or 0.0)
+        dom_bias = str(summary.get("dominant_bias") or "").upper()
+        entry_conf = float(decision.get("entry_confidence") if decision.get("entry_confidence") is not None else (decision.get("confidence") or 0.0))
+
+        # Block counter-gap-fill fades without strong multi-factor + 15m velocity + CVD confirmation
+        gap_type = str(st.get("gap_type") or qi.get("gap_type") or "")
+        orb_state = str(st.get("orb_state") or qi.get("orb_state") or "")
+        is_bn = "BANK" in (symbol + str(decision.get("instrument") or "")).upper()
+        idx_scale_v = 2.5 if is_bn else 1.0
+        cvd_key = "delta_banknifty_cvd_1m" if is_bn else "delta_nifty_cvd_1m"
+        has_cvd = isinstance(of, dict) and (cvd_key in of)
+        dcvd = int((of or {}).get(cvd_key) or 0)
+
+        # Sniper Velocity Gate: demand aligned 5m & 15m directional impulse (no flat chop or dead-cat drift)
+        if st.get("momentum_5m_pts") is not None and st.get("momentum_15m_pts") is not None:
+            if is_call and (mom_5m_signed < (5.0 * idx_scale_v) or mom_15m_signed < (15.0 * idx_scale_v)):
+                return "SNIPER_WEAK_MOMENTUM:CALL_UNCONFIRMED"
+            if is_put and (mom_5m_signed > (-5.0 * idx_scale_v) or mom_15m_signed > (-15.0 * idx_scale_v)):
+                return "SNIPER_WEAK_MOMENTUM:PUT_UNCONFIRMED"
+
+        # Institutional Orderflow (1m Futures CVD) confirmation when telemetry present
+        if has_cvd:
+            if is_call and dcvd < 1500:
+                return "SNIPER_CVD_UNCONFIRMED:CALL_NEGATIVE_TAPE"
+            if is_put and dcvd > -1500:
+                return "SNIPER_CVD_UNCONFIRMED:PUT_POSITIVE_TAPE"
+
+        if is_call and gap_type == "GAP_UP_FILLING" and orb_state != "ABOVE_ORB_HIGH":
+            if mom_15m_signed < 25.0 or (summary and net_align < 76.0) or dcvd <= 0:
+                return "GAP_FILL_HEADWIND:CALL_IN_GAP_FILL"
+        if is_put and gap_type == "GAP_DOWN_FILLING" and orb_state != "BELOW_ORB_LOW":
+            if mom_15m_signed > -25.0 or (summary and net_align < 76.0) or dcvd >= 0:
+                return "GAP_FILL_HEADWIND:PUT_IN_GAP_FILL"
+
+        # Block low-ADX sideways chop unless high-velocity breakout
+        adx_val = st.get("adx14_5m")
+        if adx_val is not None and float(adx_val) < 20.0:
+            strong_orb = (
+                entry_conf >= 92.0
+                and abs(mom_5m_signed) >= (30.0 * idx_scale_v)
+                and abs(mom_15m_signed) >= (35.0 * idx_scale_v)
+                and ((is_call and dcvd >= 2000) or (is_put and dcvd <= -2000) or not has_cvd)
+            )
+            if not strong_orb:
+                return "LOW_TREND_ADX:CHOP_GUARD"
+
+        # Sniper Institutional ORB Gate: block entries inside the 15-min Opening Range chop unless strong confirmed impulse
+        if orb_state == "INSIDE_ORB":
+            strong_inside_impulse = (
+                entry_conf >= 92.0
+                and abs(mom_5m_signed) >= (25.0 * idx_scale_v)
+                and abs(mom_15m_signed) >= (30.0 * idx_scale_v)
+                and ((is_call and dcvd >= 2500) or (is_put and dcvd <= -2500) or not has_cvd)
+            )
+            if not strong_inside_impulse:
+                return "ORB_INSIDE_CHOP_GUARD:WAIT_RANGE_BREAK"
+
+        # Anti-Climax-Spike Chase: block chasing vertical >=55-pt 5m climax spikes (wait for pullback)
+        if abs(mom_5m_signed) >= (55.0 * idx_scale_v):
+            return "SNIPER_SPIKE_CHASE:WAIT_PULLBACK"
+
+        # Block option buying into Seller Pin/Wall Defense traps unless ADX >= 24 + explosive impulse confirms
+        gamma_reg = str(qi.get("gamma_regime") or "")
+        pin_risk = str(qi.get("pin_risk") or "")
+        mp_dist = float(qi.get("max_pain_dist_pts") or 0.0)
+        oi_bias = str(qi.get("oi_flow_bias") or "")
+        seller_trap = str(qi.get("seller_trap_risk") or "")
+        adx_ok_break = adx_val is None or float(adx_val) >= 24.0
+        strong_seller_override = (
+            entry_conf >= 92.0
+            and adx_ok_break
+            and ((is_call and mom_5m_signed >= 30.0 * idx_scale_v) or (is_put and mom_5m_signed <= -30.0 * idx_scale_v))
+        )
+        if gamma_reg == "LONG_GAMMA_PIN" and oi_bias == "STRADDLE_WRITING_PIN" and not strong_seller_override:
+            return "SELLER_WALL_TRAP:STRADDLE_PIN"
+        if ((is_put and seller_trap == "HIGH_PUT_WRITER_FLOOR") or (is_call and seller_trap == "HIGH_CALL_WRITER_CAP")) and not strong_seller_override:
+            return "SELLER_WALL_TRAP:WRITER_DEFENSE"
+        if gamma_reg == "LONG_GAMMA_PIN" and pin_risk in ("MODERATE", "HIGH"):
+            opposing_pin = (is_call and mp_dist > 10.0) or (is_put and mp_dist < -10.0)
+            strong_breakout = entry_conf >= 92.0 and ((is_call and orb_state == "ABOVE_ORB_HIGH" and mom_15m_signed >= 35.0) or (is_put and orb_state == "BELOW_ORB_LOW" and mom_15m_signed <= -35.0))
+            if opposing_pin and not strong_breakout:
+                return "GAMMA_PIN_HEADWIND:AGAINST_MAXPAIN"
+
+        # Strict 32-Factor Alignment & Bias Guard when full scorecard evaluated
+        if total_eval >= 16:
+            if net_align < 74.0:
+                return "SNIPER_LOW_ALIGNMENT"
+            if is_call and dom_bias != "BULLISH":
+                return "SCORECARD_BIAS_CONFLICT:NOT_BULLISH"
+            if is_put and dom_bias != "BEARISH":
+                return "SCORECARD_BIAS_CONFLICT:NOT_BEARISH"
+        elif summary and entry_conf < 90.0:
+            if is_call and dom_bias == "BEARISH" and mom_15m_signed < 35.0:
+                return "SCORECARD_BIAS_CONFLICT:BEARISH_DOMINANT"
+            if is_put and dom_bias == "BULLISH" and mom_15m_signed > -35.0:
+                return "SCORECARD_BIAS_CONFLICT:BULLISH_DOMINANT"
+
         return None
 
     async def _is_symbol_expiry_dte(self, symbol: str, explicit_dte: Any = None) -> bool:
@@ -597,53 +1481,106 @@ class RiskManager:
         except Exception:
             return False
 
-    async def _maybe_upgrade_expiry_itm(
+    async def _enforce_itm_strike_selection(
         self,
         symbol: str,
         raw_action: str,
         decision: Dict[str, Any],
-    ) -> tuple[str, bool]:
-        """On 0-DTE expiry days (DTE < 0.6), shifts ATM/OTM option entries 1 strike ITM when quoted in Redis."""
+        avail_capital: Optional[float] = None,
+        base_lot: int = 65,
+    ) -> tuple[str, bool, bool]:
+        """
+        Upgrades ATM/OTM option entries to Deep ITM (1-2 strikes ITM, Target Delta ~0.60-0.75) across ALL days
+        and BOTH PAPER & LIVE modes, subject to liquidity and capital constraints. Returns (symbol, is_expiry, otm_blocked).
+        """
         sym_u = str(symbol or "").upper()
-        if not sym_u.startswith("OPT:") or not (sym_u.endswith("CE") or sym_u.endswith("PE")):
-            return symbol, False
-
         is_expiry = await self._is_symbol_expiry_dte(sym_u, decision.get("_dte"))
-        if not is_expiry:
-            return symbol, False
+        if not sym_u.startswith("OPT:") or not (sym_u.endswith("CE") or sym_u.endswith("PE")):
+            return symbol, is_expiry, False
 
         parts = sym_u.split(":")
         if len(parts) != 3:
-            return symbol, True
+            return symbol, is_expiry, False
         idx_key = parts[1]
         opt_side = parts[2][-2:]
         try:
             strike = int(parts[2][:-2])
         except ValueError:
-            return symbol, True
+            return symbol, is_expiry, False
 
         step = 100 if idx_key == "BANKNIFTY" else 50
         spot_key = "LTP:INDEX:NIFTYBANK" if idx_key == "BANKNIFTY" else "LTP:INDEX:NIFTY50"
         spot_tick = await redis_db.get_json(spot_key) or {}
         spot_px = float(spot_tick.get("ltp") or 0.0)
         if spot_px <= 0:
-            return symbol, True
+            return symbol, is_expiry, False
 
-        needs_upgrade = (
-            (opt_side == "CE" and strike >= (spot_px - step * 0.5))
-            or (opt_side == "PE" and strike <= (spot_px + step * 0.5))
-        )
-        if not needs_upgrade:
-            return symbol, True
+        intrinsic = (spot_px - strike) if opt_side == "CE" else (strike - spot_px)
+        req_tick = await self.paper_trader.get_live_quote(sym_u)
+        req_px = float((req_tick or {}).get("ask") or (req_tick or {}).get("ltp") or 0.0)
 
-        itm_strike = strike - step if opt_side == "CE" else strike + step
-        candidate = f"OPT:{idx_key}:{itm_strike}{opt_side}"
-        itm_tick = await self.paper_trader.get_live_quote(candidate)
-        if itm_tick and float(itm_tick.get("ltp") or 0.0) > 0:
-            logger.info(f"0-DTE Expiry Protection: Upgraded {symbol} -> 1-strike ITM {candidate}")
-            decision["symbol"] = candidate
-            return candidate, True
-        return symbol, True
+        # Already Deep ITM (1.5-3.5 steps intrinsic) with valid liquid quote
+        if (step * 1.5) <= intrinsic <= (step * 3.5) and req_px > 0:
+            if avail_capital is None or (req_px * base_lot) <= avail_capital:
+                return symbol, is_expiry, False
+
+        if opt_side == "CE":
+            itm1 = int(spot_px // step) * step
+            if (spot_px - itm1) < (step * 0.5):
+                itm1 -= step
+            itm2 = itm1 - step
+        else:
+            itm1 = int(-(-spot_px // step)) * step
+            if (itm1 - spot_px) < (step * 0.5):
+                itm1 += step
+            itm2 = itm1 + step
+
+        ordered_cands = []
+        for s_cand in (itm2, itm1):
+            c_sym = f"OPT:{idx_key}:{s_cand}{opt_side}"
+            if c_sym not in ordered_cands:
+                ordered_cands.append(c_sym)
+
+        any_itm_quoted = False
+        chosen = None
+        for c_sym in ordered_cands:
+            t_q = await self.paper_trader.get_live_quote(c_sym)
+            if not t_q:
+                continue
+            c_ltp = float(t_q.get("ltp") or 0.0)
+            c_ask = float(t_q.get("ask") or 0.0)
+            c_bid = float(t_q.get("bid") or 0.0)
+            eff_px = c_ask if c_ask > 0 else c_ltp
+            if eff_px <= 0:
+                continue
+            any_itm_quoted = True
+            if c_bid > 0 and c_ask > c_bid and (c_ask - c_bid) > self.max_entry_spread_pts:
+                continue
+            if avail_capital is not None and avail_capital > 0 and (eff_px * base_lot) > avail_capital:
+                continue
+            chosen = c_sym
+            break
+
+        if chosen:
+            if chosen != sym_u:
+                logger.info(f"Deep ITM Engine [{self.mode}]: Upgraded {symbol} -> ITM {chosen} (spot={spot_px:.1f})")
+                decision["symbol"] = chosen
+            return chosen, is_expiry, False
+
+        is_otm = (opt_side == "CE" and strike > spot_px) or (opt_side == "PE" and strike < spot_px)
+        if is_otm and any_itm_quoted:
+            return symbol, is_expiry, True
+        return symbol, is_expiry, False
+
+    async def _maybe_upgrade_expiry_itm(
+        self,
+        symbol: str,
+        raw_action: str,
+        decision: Dict[str, Any],
+    ) -> tuple[str, bool]:
+        """Backward-compatible wrapper delegating to unconditional ITM strike selection."""
+        chosen, is_expiry, _ = await self._enforce_itm_strike_selection(symbol, raw_action, decision)
+        return chosen, is_expiry
 
     async def _capture_entry_rag_context(
         self,
@@ -720,154 +1657,305 @@ class RiskManager:
 
         self._live_eod_squared_off_date = trade_date
         logger.warning(
-            f"LIVE EOD AUTO SQUARE-OFF ({session_ctx.get('market_time')}): Closing live positions before 15:20/15:25 broker RMS cutoff."
+            f"LIVE EOD AUTO SQUARE-OFF ({session_ctx.get('market_time')}): Closing Groww positions before 15:20 broker RMS cutoff."
         )
+        live_now = await redis_db.get_json("LIVE_POSITIONS") or {}
+        now_t = time.time()
+        for sym_k in live_now:
+            self._recent_local_exits[sym_k] = now_t
         if self.groww_router:
             await self.groww_router.close_all_positions()
-        if self.dhan_router and getattr(settings, "DHAN_ACCESS_TOKEN", ""):
-            await self.dhan_router.close_all_positions()
+        await redis_db.set_json("LIVE_POSITIONS", {})
         await self.sync_execution_state()
         return True
 
+    async def _evaluate_position_risk_rules(
+        self,
+        positions: Dict[str, Any],
+        s_ctx: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Shared 1-second risk evaluator for BOTH PAPER and LIVE positions:
+        0. 15:15+ IST EOD MIS Square-Off
+        1. ATR/Delta-scaled or Custom Hard Stop Loss
+        2. Fixed Take-Profit Target Exit (`take_profit`) + Partial Target Scale-Out (when qty >= 2 lots)
+        3. Dynamic Monotonic Trailing Stop Loss + Breakeven guard after Partial TP
+        4. Theta Stagnation Protection (>15m flat range)
+        """
+        full_state = await redis_db.get_json("FULL_MARKET_STATE") or {}
+        lot_n_raw = await redis_db.redis.get("SYSTEM:LOT:NIFTY")
+        lot_b_raw = await redis_db.redis.get("SYSTEM:LOT:BANKNIFTY")
+        lot_n = int(lot_n_raw) if lot_n_raw else 65
+        lot_b = int(lot_b_raw) if lot_b_raw else 30
+
+        for symbol, pos in list(positions.items()):
+            qty = int(pos.get("net_qty", 0) or 0)
+            if qty == 0:
+                positions.pop(symbol, None)
+                continue
+
+            side = "SELL" if qty > 0 else "BUY"
+            if self.enforce_market_hours and s_ctx.get("square_off_window"):
+                logger.warning(
+                    f"EOD SQUARE-OFF WINDOW ({s_ctx.get('market_time')}): Closing {symbol} ahead of broker RMS cutoff."
+                )
+                return {
+                    "action": side,
+                    "symbol": symbol,
+                    "qty": abs(qty),
+                    "confidence": 100,
+                    "reason": f"EOD Auto Square-Off at 15:15+ ({s_ctx.get('market_time')} IST)",
+                }
+
+            avg_price = float(pos.get("avg_price", 0.0) or 0.0)
+            if avg_price <= 0:
+                continue
+
+            tick = await self.paper_trader.get_live_quote(symbol)
+            if not tick:
+                continue
+
+            # Guard against evaluating SL/TSL on frozen/stale cached option ticks
+            tick_ts = float(tick.get("timestamp") or 0.0)
+            if tick_ts > 1e12:
+                tick_ts /= 1000.0
+            if tick_ts > 0 and (time.time() - tick_ts) > 60.0 and s_ctx.get("is_market_open"):
+                if (time.time() - self._stale_quote_warn_ts.get(symbol, 0.0)) >= 15.0:
+                    self._stale_quote_warn_ts[symbol] = time.time()
+                    logger.warning(
+                        f"Stale quote for open {self.mode} position {symbol} ({int(time.time() - tick_ts)}s old) — holding SL checks for fresh tick."
+                    )
+                continue
+
+            ltp = float(tick.get("ltp", 0.0) or 0.0)
+            if ltp <= 0:
+                continue
+
+            pos["current_ltp"] = ltp
+            pos["unrealized_pnl"] = round((ltp - avg_price) * qty, 2)
+            pos.setdefault("highest_price", avg_price)
+            pos.setdefault("lowest_price", avg_price)
+            pos.setdefault("entry_time", time.time())
+
+            if ltp > pos["highest_price"]:
+                pos["highest_price"] = ltp
+            if ltp < pos["lowest_price"]:
+                pos["lowest_price"] = ltp
+
+            hold_time = time.time() - float(pos["entry_time"])
+            is_bank = "BANKNIFTY" in symbol.upper()
+            base_lot = lot_b if is_bank else lot_n
+            idx_key = "BANKNIFTY" if is_bank else "NIFTY50"
+            st_block = ((full_state.get("indices") or {}).get(idx_key) or {}).get("short_term") or {}
+            atr_5m = float(st_block.get("atr_5m_pts") or (45.0 if is_bank else 20.0))
+
+            greek_doc = await redis_db.get_json(f"GREEKS:{symbol}") or {}
+            opt_delta = abs(float(greek_doc.get("delta") or 0.5))
+
+            if qty > 0:
+                tight_mode = bool(pos.get("is_expiry_dte") or pos.get("is_scalp"))
+                if not tight_mode:
+                    tight_mode = await self._is_symbol_expiry_dte(symbol)
+
+                sl_dist = self.compute_dynamic_sl_distance(avg_price, opt_delta, atr_5m, tight_mode=tight_mode)
+                tsl_trigger_pts, tsl_trail_pts = self.compute_dynamic_tsl_params(
+                    avg_price, opt_delta, atr_5m, tight_mode=tight_mode
+                )
+
+                custom_sl = float(pos.get("custom_stop_loss") or 0.0)
+                hard_sl = round(custom_sl, 2) if custom_sl > 0 else round(max(1.0, avg_price - sl_dist), 2)
+                be_fee_pad = 5.0 if is_bank else 3.5
+                be_floor = round(avg_price + be_fee_pad, 2)
+                if pos.get("partial_tp_taken") and custom_sl <= 0:
+                    hard_sl = max(hard_sl, be_floor)
+
+                profit_pts = float(pos["highest_price"]) - avg_price
+                be_trigger_pts = max(10.0, round(avg_price * 0.085, 2))
+                if profit_pts >= be_trigger_pts and not pos.get("manual_override"):
+                    prev_tsl_val = float(pos.get("trailing_sl") or 0.0)
+                    locked_be = max(prev_tsl_val, be_floor)
+                    pos["breakeven_locked"] = True
+                    pos["trailing_sl"] = locked_be
+                    hard_sl = max(hard_sl, locked_be)
+
+                pos["stop_loss"] = hard_sl
+
+                if (hold_time >= 10.0 or custom_sl > 0) and ltp <= hard_sl:
+                    is_be_exit = bool(pos.get("breakeven_locked")) and hard_sl >= avg_price
+                    logger.warning(f"{'BREAKEVEN SL' if is_be_exit else 'HARD SL'} HIT [{self.mode}] for {symbol} @ ₹{ltp} (SL ₹{hard_sl})")
+                    return {
+                        "action": side,
+                        "symbol": symbol,
+                        "qty": abs(qty),
+                        "confidence": 100,
+                        "reason": (
+                            f"Breakeven Cost-Lock SL Hit (₹{ltp} <= ₹{hard_sl})"
+                            if is_be_exit
+                            else f"Hard Protective SL Hit (₹{ltp} <= ₹{hard_sl})"
+                        ),
+                    }
+
+                # Explicit Take-Profit (TP) Target exit (user-configured or AI-set)
+                tp_target = float(pos.get("take_profit") or 0.0)
+                if tp_target > 0 and ltp >= tp_target:
+                    logger.info(f"TARGET PROFIT HIT [{self.mode}] for {symbol} @ ₹{ltp} (TP ₹{tp_target})")
+                    return {
+                        "action": side,
+                        "symbol": symbol,
+                        "qty": abs(qty),
+                        "confidence": 100,
+                        "reason": f"Target Profit (TP) Hit (₹{ltp} >= ₹{tp_target})",
+                    }
+
+                # Partial Profit Scale-Out on multi-lot entries (>= 2 lots)
+                total_lots = abs(qty) // max(1, base_lot)
+                if total_lots >= 2 and not pos.get("partial_tp_taken") and (ltp - avg_price) >= round(tsl_trigger_pts * 1.4, 2):
+                    scale_lots = total_lots // 2
+                    scale_qty = scale_lots * base_lot
+                    pos["partial_tp_taken"] = True
+                    pos["trailing_sl"] = round(avg_price + 3.0, 2)
+                    logger.info(f"PARTIAL TP SCALE-OUT [{self.mode}]: Booking {scale_lots} lot(s) of {symbol} @ ₹{ltp}")
+                    return {
+                        "action": side,
+                        "symbol": symbol,
+                        "qty": scale_qty,
+                        "_exact_exit_qty": scale_qty,
+                        "_partial_tp": True,
+                        "confidence": 100,
+                        "reason": f"Partial Target Scale-Out (+₹{ltp - avg_price:.1f}/pt profit locked)",
+                    }
+
+                if profit_pts >= tsl_trigger_pts:
+                    trail_dist = float(pos.get("custom_trailing_offset") or tsl_trail_pts)
+                    pct_lock = round(avg_price + max(be_fee_pad, profit_pts * 0.48), 2)
+                    trailing_sl = max(be_floor, round(float(pos["highest_price"]) - trail_dist, 2), pct_lock)
+                    prev_tsl = float(pos.get("trailing_sl") or 0.0)
+                    if prev_tsl > 0 and not pos.get("manual_override"):
+                        trailing_sl = max(prev_tsl, trailing_sl)
+                    pos["trailing_sl"] = trailing_sl
+                    pos["stop_loss"] = max(float(pos["stop_loss"]), trailing_sl)
+                    if ltp <= trailing_sl:
+                        logger.info(f"TRAILING SL HIT [{self.mode}] for {symbol} @ ₹{ltp}. Locking in profit!")
+                        return {
+                            "action": side,
+                            "symbol": symbol,
+                            "qty": abs(qty),
+                            "confidence": 100,
+                            "reason": f"Trailing SL Hit (₹{ltp} <= ₹{trailing_sl})",
+                        }
+                elif pos.get("breakeven_locked") and float(pos.get("trailing_sl") or 0.0) > 0:
+                    if ltp <= float(pos["trailing_sl"]):
+                        tsl_v = float(pos["trailing_sl"])
+                        logger.info(f"BREAKEVEN COST-LOCK HIT [{self.mode}] for {symbol} @ ₹{ltp} (floor ₹{tsl_v})")
+                        return {
+                            "action": side,
+                            "symbol": symbol,
+                            "qty": abs(qty),
+                            "confidence": 100,
+                            "reason": f"Breakeven Cost-Lock Hit (₹{ltp} <= ₹{tsl_v})",
+                        }
+
+                # Deterministic 1-Second Thesis-Invalidation Guard (close losers early if trend/orderflow flips!)
+                if hold_time >= 90.0 and not pos.get("manual_override") and full_state:
+                    last_poll = float(((full_state.get("data_sources") or {}).get("last_poll_ts") or 0.0))
+                    fresh_state = last_poll <= 0 or (time.time() - last_poll) <= 60.0
+                    idx_quote = (full_state.get("indices") or {}).get(idx_key) or {}
+                    spot_now = float(idx_quote.get("ltp") or 0.0)
+                    ema9_v = st_block.get("ema9_5m")
+                    mom5_v = float(st_block.get("momentum_5m_pts") or 0.0)
+                    mom15_v = float(st_block.get("momentum_15m_pts") or 0.0)
+                    dcvd_v = int((full_state.get("orderflow") or {}).get("delta_banknifty_cvd_1m" if is_bank else "delta_nifty_cvd_1m") or 0)
+                    sc_idx = 2.5 if is_bank else 1.0
+                    red_or_giveback = (ltp <= avg_price * 0.985) or (ltp < avg_price and (float(pos["highest_price"]) - ltp) >= 8.0)
+                    if fresh_state and red_or_giveback and spot_now > 0 and ema9_v is not None:
+                        sym_u_pos = symbol.upper()
+                        put_flipped = sym_u_pos.endswith("PE") and spot_now > (float(ema9_v) + 2.0 * sc_idx) and mom5_v >= (15.0 * sc_idx) and mom15_v >= (10.0 * sc_idx) and dcvd_v > 2500
+                        call_flipped = sym_u_pos.endswith("CE") and spot_now < (float(ema9_v) - 2.0 * sc_idx) and mom5_v <= (-15.0 * sc_idx) and mom15_v <= (-10.0 * sc_idx) and dcvd_v < -2500
+                        if put_flipped or call_flipped:
+                            logger.warning(
+                                f"THESIS INVALIDATION EXIT [{self.mode}] {symbol} @ ₹{ltp}: "
+                                f"EMA9/5m/15m/CVD flipped (spot={spot_now}, ema9={ema9_v}, 5m={mom5_v}, 15m={mom15_v}, dcvd={dcvd_v})."
+                            )
+                            return {
+                                "action": side,
+                                "symbol": symbol,
+                                "qty": abs(qty),
+                                "confidence": 100,
+                                "reason": f"Thesis Invalidation Exit (EMA9 + 5m/15m Momentum + CVD Reversal @ ₹{ltp})",
+                            }
+
+            # Time-Based Auto-Exit (Theta Protection — only after 15 mins of genuine sideways stagnation)
+            if hold_time > 900.0:
+                range_pts = abs(float(pos["highest_price"]) - float(pos["lowest_price"]))
+                net_move = abs(ltp - avg_price)
+                if range_pts <= 6.0 and net_move <= 4.0:
+                    logger.info(
+                        f"THETA PROTECTION [{self.mode}]: Exiting {symbol}. Stagnant for {int(hold_time)}s (range={range_pts:.1f}pt)."
+                    )
+                    return {
+                        "action": side,
+                        "symbol": symbol,
+                        "qty": abs(qty),
+                        "confidence": 100,
+                        "reason": "Theta Protection Auto-Exit (>15m stagnant option)",
+                    }
+        return None
+
     async def monitor_open_positions(self):
         """
-        1-second Fast Risk Loop monitoring open positions for:
-        0. EOD Auto Square-Off at 15:15+ IST (SQUARE_OFF_ONLY) for BOTH Paper & Live MIS positions
-        1. Hard Stop Loss (-25% or -30 pts below avg entry once held >= 10s)
-        2. Trailing Stop Loss (+15pt activation / -10pt trail from high)
-        3. Time-Based Theta Protection (exit only if held >15 mins in narrow <=6pt stagnation)
+        1-second Fast Risk Loop monitoring BOTH PAPER and LIVE open positions for:
+        EOD Square-Off (15:15+ IST), Hard/Custom SL, Target TP, Partial Scale-Out,
+        Trailing SL (with Groww exchange SL modify sync) & Theta Protection.
         """
-        logger.info("Risk Manager Fast Loop (15:15 EOD Square-Off, Hard SL, TSL & Theta Protection) Started.")
+        logger.info(f"Risk Manager Fast Loop ({self.mode}: 15:15 EOD, Dynamic SL/TP/TSL & Broker Sync) Started.")
 
-        while not self.is_halted:
+        while not self._stopped:
             try:
+                if self._rollover_trade_date_if_needed():
+                    await self.sync_execution_state()
+                if self.is_halted:
+                    await asyncio.sleep(5.0)
+                    continue
+
                 from strategy_engine.state_builder import get_market_session_context
 
                 s_ctx = get_market_session_context()
+                pos_key = self._positions_redis_key()
+                exit_request = None
+                updated_positions = None
 
-                if self.mode == "LIVE":
-                    async with self._exec_lock:
-                        await self._maybe_square_off_live_eod(s_ctx)
-                elif self.mode == "PAPER":
-                    exit_request = None
-                    updated_positions = None
-
-                    async with self._exec_lock:
-                        pos_raw = await redis_db.redis.get("PAPER_POSITIONS")
+                async with self._exec_lock:
+                    if self.mode == "LIVE":
+                        if s_ctx.get("square_off_window"):
+                            await self._maybe_square_off_live_eod(s_ctx)
+                        positions = await self._sync_live_positions_from_broker()
+                    else:
+                        pos_raw = await redis_db.redis.get(pos_key)
                         positions = json.loads(pos_raw) if pos_raw else {}
 
-                        for symbol, pos in list(positions.items()):
-                            qty = int(pos.get("net_qty", 0) or 0)
-                            if qty == 0:
-                                positions.pop(symbol, None)
-                                continue
-
-                            side = "SELL" if qty > 0 else "BUY"
-
-                            # 0. EOD Intraday Square-Off Window (15:15+ IST — before 15:20/15:25 broker RMS & CAS illiquidity)
-                            if self.enforce_market_hours and s_ctx.get("square_off_window"):
-                                logger.warning(
-                                    f"EOD SQUARE-OFF WINDOW ({s_ctx.get('market_time')}): Closing {symbol} ahead of broker RMS cutoff."
-                                )
-                                exit_request = {
-                                    "action": side,
-                                    "symbol": symbol,
-                                    "qty": abs(qty),
-                                    "confidence": 100,
-                                    "reason": f"EOD Auto Square-Off at 15:15+ ({s_ctx.get('market_time')} IST)",
-                                }
-                                break
-
-                            avg_price = float(pos.get("avg_price", 0.0) or 0.0)
-                            if avg_price <= 0:
-                                continue
-
-                            tick = await self.paper_trader.get_live_quote(symbol)
-                            if not tick:
-                                continue
-
-                            ltp = float(tick.get("ltp", 0.0) or 0.0)
-                            if ltp <= 0:
-                                continue
-
-                            pos["current_ltp"] = ltp
-                            pos["unrealized_pnl"] = round((ltp - avg_price) * qty, 2)
-                            pos.setdefault("highest_price", avg_price)
-                            pos.setdefault("lowest_price", avg_price)
-                            pos.setdefault("entry_time", time.time())
-
-                            if ltp > pos["highest_price"]:
-                                pos["highest_price"] = ltp
-                            if ltp < pos["lowest_price"]:
-                                pos["lowest_price"] = ltp
-
-                            hold_time = time.time() - float(pos["entry_time"])
-
-                            # 1. Hard Stop Loss & 2. Trailing Stop Loss (tighter thresholds on 0-DTE expiry / scalp setups)
-                            if qty > 0:
-                                tight_mode = bool(pos.get("is_expiry_dte") or pos.get("is_scalp"))
-                                if not tight_mode:
-                                    tight_mode = await self._is_symbol_expiry_dte(symbol)
-                                sl_pct = 0.80 if tight_mode else 0.75
-                                sl_pts = 25.0 if tight_mode else 30.0
-                                tsl_trigger_pts = 10.0 if tight_mode else 15.0
-                                tsl_trail_pts = 6.0 if tight_mode else 10.0
-
-                                hard_sl = round(max(avg_price * sl_pct, avg_price - sl_pts), 2)
-                                pos["stop_loss"] = hard_sl
-                                if hold_time >= 10.0 and ltp <= hard_sl:
-                                    logger.warning(f"HARD SL HIT for {symbol} @ {ltp} (SL ₹{hard_sl})")
-                                    exit_request = {
-                                        "action": side,
-                                        "symbol": symbol,
-                                        "qty": abs(qty),
-                                        "confidence": 100,
-                                        "reason": f"Hard Protective SL Hit (₹{ltp} <= ₹{hard_sl})",
-                                    }
-                                    break
-
-                                # 2. Trailing Stop Loss (TSL)
-                                profit_pts = float(pos["highest_price"]) - avg_price
-                                if profit_pts >= tsl_trigger_pts:
-                                    trailing_sl = round(float(pos["highest_price"]) - tsl_trail_pts, 2)
-                                    pos["trailing_sl"] = trailing_sl
-                                    if ltp <= trailing_sl:
-                                        logger.info(f"TRAILING SL HIT for {symbol} at {ltp}. Locking in profit!")
-                                        exit_request = {
-                                            "action": side,
-                                            "symbol": symbol,
-                                            "qty": abs(qty),
-                                            "confidence": 100,
-                                            "reason": f"Trailing SL Hit (₹{ltp} <= ₹{trailing_sl})",
-                                        }
-                                        break
-
-                            # 3. Time-Based Auto-Exit (Theta Protection — only after 15 mins of genuine sideways stagnation)
-                            if hold_time > 900.0:
-                                range_pts = abs(float(pos["highest_price"]) - float(pos["lowest_price"]))
-                                net_move = abs(ltp - avg_price)
-                                if range_pts <= 6.0 and net_move <= 4.0:
-                                    logger.info(
-                                        f"THETA PROTECTION: Exiting {symbol}. Stagnant for {int(hold_time)}s (range={range_pts:.1f}pt, move={net_move:.1f}pt)."
-                                    )
-                                    exit_request = {
-                                        "action": side,
-                                        "symbol": symbol,
-                                        "qty": abs(qty),
-                                        "confidence": 100,
-                                        "reason": "Theta Protection Auto-Exit (>15m stagnant option)",
-                                    }
-                                    break
-
+                    if positions:
+                        exit_request = await self._evaluate_position_risk_rules(positions, s_ctx)
                         if exit_request is None and positions:
+                            if self.mode == "LIVE":
+                                for sym_k, p_val in positions.items():
+                                    nq = abs(int((p_val or {}).get("net_qty") or 0))
+                                    eff_sl = max(
+                                        float((p_val or {}).get("stop_loss") or 0.0),
+                                        float((p_val or {}).get("trailing_sl") or 0.0),
+                                    )
+                                    cur_trig = float((p_val or {}).get("broker_sl_trigger") or 0.0)
+                                    cur_ltp = float((p_val or {}).get("current_ltp") or 0.0)
+                                    needs_arm = not (p_val or {}).get("broker_sl_slices")
+                                    moved_up = eff_sl >= (cur_trig + 1.5)
+                                    if nq > 0 and eff_sl > 0 and (needs_arm or moved_up) and (cur_ltp <= 0 or eff_sl < cur_ltp - 1.0):
+                                        await self._sync_broker_sl_order(sym_k, p_val, nq, target_sl=eff_sl)
                             updated_positions = positions
-                            await redis_db.set_json("PAPER_POSITIONS", updated_positions)
+                            await redis_db.set_json(pos_key, updated_positions)
 
-                    # Execute exit OUTSIDE position snapshot write so stale quantities never overwrite Redis!
-                    if exit_request is not None:
-                        await self.process_decision(exit_request)
-                    elif updated_positions is not None:
-                        await self.sync_execution_state()
+                if exit_request is not None:
+                    await self.process_decision(exit_request)
+                elif updated_positions is not None:
+                    await self.sync_execution_state()
 
                 # Keep EXECUTION:STATE:LATEST countdown fresh even when 0 positions are open
                 cooldown_now = 0
@@ -880,7 +1968,13 @@ class RiskManager:
             except Exception as e:
                 logger.error(f"Error in Risk Manager Fast Loop: {e}")
 
-            await asyncio.sleep(1.0)
+            from strategy_engine.state_builder import get_active_market_window_status, get_market_session_context
+
+            is_active_win, secs_to_active = get_active_market_window_status()
+            cur_open = bool(get_market_session_context().get("is_market_open"))
+            has_pos_now = bool(locals().get("positions"))
+            sleep_s = 1.0 if (is_active_win or cur_open or has_pos_now or self._cooldown_was_active) else min(10.0, max(1.0, secs_to_active))
+            await asyncio.sleep(sleep_s)
 
     async def _trigger_kill_switch(self):
         async with self._exec_lock:
@@ -888,6 +1982,7 @@ class RiskManager:
 
     async def _trigger_kill_switch_unlocked(self):
         """Fires emergency liquidation safely without racing or deadlocking `_exec_lock`."""
+        self._manual_kill_switch_halt = True
         self.is_halted = True
         logger.critical("KILL SWITCH INITIATED: Liquidating all open positions at market!")
 
@@ -910,16 +2005,18 @@ class RiskManager:
                 self.is_halted = True
 
         elif self.mode == "LIVE":
+            live_now = await redis_db.get_json("LIVE_POSITIONS") or {}
+            now_t = time.time()
+            for sym_k in live_now:
+                self._recent_local_exits[sym_k] = now_t
             if self.groww_router:
                 await self.groww_router.close_all_positions()
-            if self.dhan_router:
-                await self.dhan_router.close_all_positions()
+            await redis_db.set_json("LIVE_POSITIONS", {})
 
         await self.sync_execution_state()
 
     async def shutdown(self):
+        self._stopped = True
         self.is_halted = True
         if self.groww_router:
             await self.groww_router.shutdown()
-        if self.dhan_router:
-            await self.dhan_router.shutdown()

@@ -53,13 +53,14 @@ class HealthMonitor:
         await self._set_system_status("HALTED")
         
         while self.is_monitoring:
-            time_since_last_tick = time.time() - self.last_tick_time
-            
-            if time_since_last_tick > self.CRITICAL_TIMEOUT_SECONDS:
-                logger.critical(f"DATA TIMEOUT! No ticks received for {time_since_last_tick:.1f}s. Enacting Blindness Rule.")
-                await self._set_system_status("HALTED")
-                
-            await asyncio.sleep(1) # Check health every 1 second
+            from strategy_engine.state_builder import is_market_open
+
+            if is_market_open():
+                time_since_last_tick = time.time() - self.last_tick_time
+                if time_since_last_tick > self.CRITICAL_TIMEOUT_SECONDS:
+                    logger.critical(f"DATA TIMEOUT! No ticks received for {time_since_last_tick:.1f}s. Enacting Blindness Rule.")
+                    await self._set_system_status("HALTED")
+            await asyncio.sleep(1)  # Check health every 1 second
 
     async def stop(self):
         self.is_monitoring = False

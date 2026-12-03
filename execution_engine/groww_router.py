@@ -1,150 +1,1009 @@
 import asyncio
+import csv
+import datetime
+import hashlib
+import io
 import logging
+import re
 import time
+import uuid
+from typing import Any, Dict, List, Optional
+
 import httpx
-from typing import Dict, Any, Optional
+import pytz
+
 from core.config import settings
 
 logger = logging.getLogger(__name__)
+IST = pytz.timezone("Asia/Kolkata")
+
 
 class GrowwRouter:
     """
-    Primary Execution Engine routing trades through Groww API.
-    Utilizes raw REST endpoints with the provided JWT Auth Token.
+    Production Execution Engine for Groww Trade API v1 (`https://api.groww.in`).
+    Supports:
+    - Daily SHA-256 checksum token exchange (`/v1/token/api/access`) OR direct `GROWW_ACCESS_TOKEN`
+    - Official Groww Instruments CSV mapping (`OPT:NIFTY:25900PE` <-> `NIFTY03DEC2625900PE`)
+    - Mandatory `X-API-VERSION: 1.0` headers, NSE F&O freeze-qty slicing, order fill verification
+      (`/v1/order/detail/{groww_order_id}`), live positions (`/v1/positions/user`), and margins (`/v1/margins/detail/user`).
     """
+
+    INSTRUMENT_CSV_URL = "https://growwapi-assets.groww.in/instruments/instrument.csv"
+    TERMINAL_FILLED_STATUSES = {"EXECUTED", "COMPLETED", "COMPLETE", "FILLED", "TRADED"}
+    TERMINAL_FAILED_STATUSES = {"REJECTED", "CANCELLED", "CANCELED", "FAILED", "EXPIRED"}
+    FAILED_API_STATUSES = {"ERROR", "FAILURE"}
+
     def __init__(self):
-        self.client_id = getattr(settings, "GROWW_CLIENT_ID", "")
-        self.password = getattr(settings, "GROWW_PASSWORD", "")
-        self.totp_secret = getattr(settings, "GROWW_TOTP_SECRET", "")
-        self.api_key = getattr(settings, "GROWW_API_KEY", "")
-        self.api_secret = getattr(settings, "GROWW_API_SECRET", "")
-        self.access_token = getattr(settings, "GROWW_ACCESS_TOKEN", "") or self.api_key
+        self.api_key = (getattr(settings, "GROWW_API_KEY", "") or "").strip()
+        self.api_secret = (getattr(settings, "GROWW_API_SECRET", "") or "").strip()
+        self.access_token = (getattr(settings, "GROWW_ACCESS_TOKEN", "") or "").strip()
+        self.base_url = (getattr(settings, "GROWW_BASE_URL", "https://api.groww.in") or "https://api.groww.in").strip().rstrip("/")
 
-        self.base_url = "https://api.groww.in"
+        self.session_token: Optional[str] = self.access_token or None
+        self._env_snapshot = (self.api_key, self.api_secret, self.access_token)
+        self._token_date: str = ""
+        self._auth_lock = asyncio.Lock()
+        self._instruments_lock = asyncio.Lock()
+        self._instruments_date: str = ""
+        self._internal_to_meta: Dict[str, Dict[str, Any]] = {}
+        self._trading_to_internal: Dict[str, str] = {}
+        self.last_order_meta: Dict[str, Dict[str, Any]] = {}
+        self.recently_cancelled_ids: Dict[str, float] = {}
 
-        # Headers for authenticated requests
-        self.headers = {
-            "Authorization": f"Bearer {self.access_token}",
+        self.client = httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=httpx.Timeout(10.0, connect=5.0),
+        )
+
+    def sync_credentials_from_env(self) -> None:
+        """Picks up freshly saved Groww API keys from `.env` while keeping test overrides untouched."""
+        if hasattr(settings, "reload_groww_env"):
+            settings.reload_groww_env()
+        latest = (
+            (getattr(settings, "GROWW_API_KEY", "") or "").strip(),
+            (getattr(settings, "GROWW_API_SECRET", "") or "").strip(),
+            (getattr(settings, "GROWW_ACCESS_TOKEN", "") or "").strip(),
+        )
+        if latest != self._env_snapshot and (latest[0] or latest[2]):
+            self.api_key, self.api_secret, self.access_token = latest
+            self._env_snapshot = latest
+            if self.access_token and not (self.api_key and self.api_secret):
+                self.session_token = self.access_token
+
+    @staticmethod
+    def _current_session_day() -> str:
+        """Groww API keys/tokens reset daily at 06:00 AM IST."""
+        now_ist = datetime.datetime.now(IST)
+        if now_ist.hour < 6:
+            now_ist = now_ist - datetime.timedelta(days=1)
+        return now_ist.date().isoformat()
+
+    @staticmethod
+    def _round_to_tick(price: float, tick_size: float = 0.05) -> float:
+        t = tick_size if tick_size and tick_size > 0 else 0.05
+        return round(max(t, round(float(price) / t) * t), 2)
+
+    async def _refresh_token_locked(self) -> Optional[str]:
+        async with self._auth_lock:
+            self.sync_credentials_from_env()
+            tok = await self._exchange_key_secret_token()
+            if tok:
+                self.session_token = tok
+                self.access_token = tok
+                self._token_date = self._current_session_day()
+            return tok
+
+    async def _ensure_valid_token(self) -> bool:
+        cur_day = self._current_session_day()
+        if self.session_token and self._token_date == cur_day:
+            return True
+        if self.api_key and self.api_secret and self._token_date and self._token_date != cur_day:
+            refreshed = await self._refresh_token_locked()
+            if refreshed:
+                return True
+        return bool(self.session_token)
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+    ) -> Optional[httpx.Response]:
+        """Executes a Groww v1 request with automatic 06:00 AM IST rotation and single 401/403 re-auth retry."""
+        await self._ensure_valid_token()
+        try:
+            resp = await self.client.request(
+                method,
+                path,
+                params=params,
+                json=json_body,
+                headers=self._auth_headers(),
+            )
+            if resp.status_code in (401, 403) and self.api_key and self.api_secret:
+                logger.warning(f"Groww HTTP {resp.status_code} on {path}; refreshing session token...")
+                refreshed = await self._refresh_token_locked()
+                if refreshed:
+                    resp = await self.client.request(
+                        method,
+                        path,
+                        params=params,
+                        json=json_body,
+                        headers=self._auth_headers(refreshed),
+                    )
+            return resp
+        except Exception as e:
+            logger.debug(f"Groww HTTP request exception ({method} {path}): {e}")
+            return None
+
+    def _auth_headers(self, token: Optional[str] = None) -> Dict[str, str]:
+        tok = token or self.session_token or self.access_token or self.api_key
+        return {
+            "Authorization": f"Bearer {tok}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-API-VERSION": "1.0",
+        }
+
+    @staticmethod
+    def generate_checksum(api_secret: str, timestamp_sec: str) -> str:
+        """Generates official Groww SHA-256 hex digest of `api_secret + timestamp`."""
+        return hashlib.sha256(f"{api_secret}{timestamp_sec}".encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _is_fno_symbol(symbol: str) -> bool:
+        sym = (symbol or "").strip().upper()
+        return (
+            sym.startswith(("OPT:", "FUT:"))
+            or bool(re.search(r"\d+(CE|PE)$", sym))
+            or sym.endswith("FUT")
+        )
+
+    async def _exchange_key_secret_token(self) -> Optional[str]:
+        """Exchanges Groww API Key + Secret checksum at POST /v1/token/api/access for a trading JWT."""
+        if not (self.api_key and self.api_secret):
+            return None
+        ts = str(int(time.time()))
+        checksum = self.generate_checksum(self.api_secret, ts)
+        payload = {
+            "key_type": "approval",
+            "timestamp": ts,
+            "checksum": checksum,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "X-API-VERSION": "1.0",
         }
-        self.client = httpx.AsyncClient(base_url=self.base_url, headers=self.headers, timeout=5.0)
-        self.session_token = None
+        try:
+            resp = await self.client.post("/v1/token/api/access", headers=headers, json=payload)
+            if resp.status_code == 200:
+                body = resp.json() or {}
+                pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+                tok = (pl or {}).get("token") or (pl or {}).get("access_token")
+                if tok:
+                    logger.info("Groww daily trading access token acquired via API Key + Secret checksum.")
+                    return str(tok).strip()
+                logger.error(f"Groww token exchange returned 200 without token payload: {body}")
+            else:
+                logger.error(f"Groww token exchange failed ({resp.status_code}): {resp.text[:240]}")
+        except Exception as e:
+            logger.error(f"Groww token exchange error: {e}")
+        return None
+
+    async def _verify_token_live(self, token: str) -> bool:
+        """Verifies bearer token against Groww GET /v1/margins/detail/user."""
+        if not token:
+            return False
+        try:
+            resp = await self.client.get("/v1/margins/detail/user", headers=self._auth_headers(token))
+            if resp.status_code == 200:
+                data = resp.json() or {}
+                st = str(data.get("status", "")).upper()
+                if st in self.FAILED_API_STATUSES:
+                    return False
+                if st in ("SUCCESS", "OK") or (isinstance(data.get("payload"), dict) and data.get("payload")):
+                    return True
+            logger.warning(f"Groww token check failed ({resp.status_code}): {resp.text[:200]}")
+        except Exception as e:
+            logger.error(f"Groww live verification request error: {e}")
+        return False
 
     async def login(self) -> bool:
         """
-        Validates the provided Groww API Key / JWT Access Token.
+        Authenticates and verifies live session with Groww Trade API v1.
+        Prefers Key+Secret checksum exchange when both are configured, falling back to direct JWT,
+        and awaits NSE FNO/CASH instrument CSV hydration before returning True.
         """
         try:
-            logger.info("Validating Groww API credentials...")
-            token = self.access_token or self.api_key
-            if token and len(token) > 50:
-                self.session_token = token
-                logger.info("Groww API Token Validated. Execution Engine Armed.")
-                return True
-            else:
-                logger.error("Groww API Key/Token missing or invalid.")
-                return False
-                
+            self.sync_credentials_from_env()
+            logger.info("Authenticating & verifying session with Groww Trade API v1...")
+            candidates: List[str] = []
+            if self.api_key and self.api_secret:
+                exchanged = await self._exchange_key_secret_token()
+                if exchanged:
+                    candidates.append(exchanged)
+            if self.access_token and self.access_token not in candidates:
+                candidates.append(self.access_token)
+            if self.api_key and len(self.api_key) > 50 and self.api_key not in candidates:
+                candidates.append(self.api_key)
+
+            for tok in candidates:
+                if await self._verify_token_live(tok):
+                    self.session_token = tok
+                    self.access_token = tok
+                    self._token_date = self._current_session_day()
+                    await self.load_instruments()
+                    logger.info("Groww Trade API v1 verified & armed.")
+                    return True
+
+            logger.error("Groww Authentication FAILED: verify API Key / Secret / Access Token & Static IP whitelist.")
+            return False
         except Exception as e:
             logger.critical(f"Groww Authentication Exception: {e}")
             return False
 
+    async def load_instruments(self, force: bool = False) -> int:
+        """Downloads and indexes NSE Equities + NIFTY/BANKNIFTY F&O contracts from Groww Instruments CSV."""
+        today_str = datetime.datetime.now(IST).date().isoformat()
+        if not force and self._instruments_date == today_str and self._internal_to_meta:
+            return len(self._internal_to_meta)
+
+        async with self._instruments_lock:
+            if not force and self._instruments_date == today_str and self._internal_to_meta:
+                return len(self._internal_to_meta)
+            try:
+                async with httpx.AsyncClient(timeout=20.0) as dl_client:
+                    resp = await dl_client.get(self.INSTRUMENT_CSV_URL)
+                if resp.status_code != 200 or "trading_symbol" not in resp.text[:300]:
+                    logger.warning(f"Groww instruments CSV unavailable ({resp.status_code}); using expiry fallback mapper.")
+                    return 0
+
+                internal_map: Dict[str, Dict[str, Any]] = {}
+                reverse_map: Dict[str, str] = {}
+                opt_candidates: Dict[tuple[str, int, str], List[tuple[str, Dict[str, Any]]]] = {}
+                fut_candidates: Dict[str, List[tuple[str, Dict[str, Any]]]] = {}
+
+                reader = csv.DictReader(io.StringIO(resp.text))
+                for row in reader:
+                    exch = str(row.get("exchange") or "").strip().upper()
+                    seg = str(row.get("segment") or "").strip().upper()
+                    tsym = str(row.get("trading_symbol") or "").strip()
+                    if exch != "NSE" or not tsym:
+                        continue
+
+                    buy_ok = str(row.get("buy_allowed") if row.get("buy_allowed") not in (None, "") else "1").strip() == "1"
+                    sell_ok = str(row.get("sell_allowed") if row.get("sell_allowed") not in (None, "") else "1").strip() == "1"
+
+                    if seg == "CASH":
+                        series = str(row.get("series") or "EQ").strip().upper()
+                        eq_key = f"EQ:{tsym.upper()}"
+                        if eq_key in internal_map and series != "EQ":
+                            continue
+                        meta = {
+                            "exchange": "NSE",
+                            "segment": "CASH",
+                            "trading_symbol": tsym,
+                            "lot_size": 1,
+                            "freeze_quantity": 100000,
+                            "tick_size": float(row.get("tick_size") or 0.05),
+                            "buy_allowed": buy_ok,
+                            "sell_allowed": sell_ok,
+                            "internal_symbol": eq_key,
+                        }
+                        internal_map[eq_key] = meta
+                        reverse_map[tsym.upper()] = eq_key
+                        continue
+
+                    if seg != "FNO":
+                        continue
+
+                    und = str(row.get("underlying_symbol") or row.get("name") or "").strip().upper()
+                    if und not in ("NIFTY", "BANKNIFTY"):
+                        continue
+                    exp = str(row.get("expiry_date") or "").strip()[:10]
+                    if not exp or exp < today_str:
+                        continue
+                    itype = str(row.get("instrument_type") or "").strip().upper()
+                    lot_sz = int(float(row.get("lot_size") or (65 if und == "NIFTY" else 30)))
+                    freeze_q = int(float(row.get("freeze_quantity") or (1801 if und == "NIFTY" else 601)))
+                    tick_sz = float(row.get("tick_size") or 0.05)
+
+                    meta = {
+                        "exchange": "NSE",
+                        "segment": "FNO",
+                        "trading_symbol": tsym,
+                        "lot_size": lot_sz,
+                        "freeze_quantity": freeze_q,
+                        "tick_size": tick_sz,
+                        "expiry_date": exp,
+                        "buy_allowed": buy_ok,
+                        "sell_allowed": sell_ok,
+                    }
+                    if itype in ("CE", "PE"):
+                        try:
+                            strike = int(round(float(row.get("strike_price") or 0)))
+                        except Exception:
+                            continue
+                        internal_sym = f"OPT:{und}:{strike}{itype}"
+                        meta["internal_symbol"] = internal_sym
+                        opt_candidates.setdefault((und, strike, itype), []).append((exp, meta))
+                    elif itype == "FUT":
+                        internal_sym = f"FUT:{und}:CURR"
+                        meta["internal_symbol"] = internal_sym
+                        fut_candidates.setdefault(und, []).append((exp, meta))
+
+                for _key_tup, items in opt_candidates.items():
+                    items.sort(key=lambda x: x[0])
+                    nearest_meta = items[0][1]
+                    internal_sym = nearest_meta["internal_symbol"]
+                    internal_map[internal_sym] = nearest_meta
+                    for _exp, m in items:
+                        reverse_map[m["trading_symbol"].upper()] = internal_sym
+
+                for und, items in fut_candidates.items():
+                    items.sort(key=lambda x: x[0])
+                    nearest_meta = items[0][1]
+                    internal_map[f"FUT:{und}:CURR"] = nearest_meta
+                    for _exp, m in items:
+                        reverse_map[m["trading_symbol"].upper()] = f"FUT:{und}:CURR"
+
+                self._internal_to_meta = internal_map
+                self._trading_to_internal = reverse_map
+                self._instruments_date = today_str
+                logger.info(f"Indexed {len(internal_map)} Groww NSE Cash/FNO instruments.")
+                return len(internal_map)
+            except Exception as e:
+                logger.warning(f"Groww instruments CSV load skipped: {e}")
+                return 0
+
     @staticmethod
-    def _to_broker_symbol(symbol: str) -> str:
-        """Converts internal symbols like OPT:NIFTY:25900PE to exchange-safe format when needed."""
-        sym = (symbol or "").strip()
-        if sym.startswith("OPT:"):
-            parts = sym.split(":")
-            if len(parts) == 3:
-                return f"{parts[1]}{parts[2]}"
+    def _normalize_internal_symbol(symbol: str) -> str:
+        sym = (symbol or "").strip().upper()
+        if sym.startswith("LTP:"):
+            sym = sym[4:]
+        if not sym.startswith(("OPT:", "FUT:", "EQ:")):
+            m = re.match(r"^(BANKNIFTY|NIFTY)(\d+(?:CE|PE))$", sym)
+            if m:
+                return f"OPT:{m.group(1)}:{m.group(2)}"
         return sym
 
-    async def place_order(self, symbol: str, qty: int, side: str, order_type: str = "MKT", price: float = 0.0) -> Optional[str]:
-        """
-        Places a live order to the exchange via Groww REST API.
-        """
-        broker_sym = self._to_broker_symbol(symbol)
-        logger.info(f"PLACING ORDER VIA GROWW: {side} {qty}x {broker_sym} ({symbol}) | Type: {order_type}")
-        
+    async def resolve_instrument(self, symbol: str) -> Dict[str, Any]:
+        """Maps internal or raw symbol to exact Groww trading_symbol, segment, lot_size & freeze_quantity."""
+        norm = self._normalize_internal_symbol(symbol)
+        if not self._internal_to_meta:
+            await self.load_instruments()
+
+        if norm in self._internal_to_meta:
+            return dict(self._internal_to_meta[norm])
+
+        # Exact broker symbol already supplied (e.g. from open broker position close)
+        upper_raw = (symbol or "").strip().upper()
+        if upper_raw in self._trading_to_internal:
+            mapped_internal = self._trading_to_internal[upper_raw]
+            meta = dict(self._internal_to_meta[mapped_internal])
+            meta["trading_symbol"] = upper_raw
+            return meta
+
+        is_fno = self._is_fno_symbol(norm)
+        trading_sym = norm
+        default_lot = 65
+        default_freeze = 1801
+
+        if norm.startswith("OPT:"):
+            parts = norm.split(":")
+            if len(parts) == 3:
+                und, strike_side = parts[1], parts[2]
+                default_lot = 30 if und == "BANKNIFTY" else 65
+                default_freeze = 601 if und == "BANKNIFTY" else 1801
+                # Fallback NSE compact trading_symbol (`NIFTY26D08...` weekly or `NIFTY26DEC...` monthly) when CSV offline
+                try:
+                    from core.redis_client import redis_db
+
+                    exp_doc = await redis_db.get_json(f"SYSTEM:EXPIRY:{und}") or {}
+                    exp_str = str(exp_doc.get("expiry_date") or "").strip()
+                    exp_dt = None
+                    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y"):
+                        try:
+                            exp_dt = datetime.datetime.strptime(exp_str[:11], fmt)
+                            break
+                        except Exception:
+                            continue
+                    if exp_dt:
+                        is_monthly = (exp_dt + datetime.timedelta(days=7)).month != exp_dt.month
+                        if is_monthly:
+                            exp_tok = exp_dt.strftime("%y%b").upper()
+                        else:
+                            mon_codes = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"}
+                            exp_tok = f"{exp_dt.strftime('%y')}{mon_codes[exp_dt.month]}{exp_dt.strftime('%d')}"
+                        trading_sym = f"{und}{exp_tok}{strike_side}"
+                    else:
+                        trading_sym = f"{und}{strike_side}"
+                except Exception:
+                    trading_sym = f"{und}{strike_side}"
+        elif norm.startswith("EQ:"):
+            trading_sym = norm.split(":", 1)[1]
+            default_lot = 1
+            default_freeze = 100000
+
+        return {
+            "exchange": "NSE",
+            "segment": "FNO" if is_fno else "CASH",
+            "trading_symbol": trading_sym,
+            "lot_size": default_lot,
+            "freeze_quantity": default_freeze,
+            "tick_size": 0.05,
+            "internal_symbol": norm,
+        }
+
+    def map_broker_to_internal(self, trading_symbol: str) -> str:
+        """Maps a Groww trading_symbol back to internal OPT:INDEX:STRIKE[CE|PE] key."""
+        ts = (trading_symbol or "").strip().upper()
+        if ts in self._trading_to_internal:
+            return self._trading_to_internal[ts]
+        m = re.match(r"^(BANKNIFTY|NIFTY).*?(\d{4,6})(CE|PE)$", ts)
+        if m:
+            return f"OPT:{m.group(1)}:{m.group(2)}{m.group(3)}"
+        return ts
+
+    async def get_order_detail(self, groww_order_id: str, segment: str = "FNO") -> Dict[str, Any]:
+        """Queries GET /v1/order/detail/{groww_order_id}?segment=... for verified fill status & average_fill_price."""
+        resp = await self._request("GET", f"/v1/order/detail/{groww_order_id}", params={"segment": segment})
+        if resp is not None and resp.status_code == 200:
+            try:
+                data = resp.json() or {}
+                pl = data.get("payload") if isinstance(data.get("payload"), dict) else data
+                return pl or {}
+            except Exception as e:
+                logger.debug(f"Groww order detail parse error ({groww_order_id}): {e}")
+        return {}
+
+    async def get_orders(self, segment: str = "FNO") -> Optional[List[Dict[str, Any]]]:
+        """Lists today's orders via GET /v1/order/list?segment=... Returning None on API/network failure."""
+        if not self.session_token:
+            return None
+        resp = await self._request("GET", "/v1/order/list", params={"segment": segment, "page": 0, "page_size": 100})
+        if resp is None or resp.status_code != 200:
+            return None
         try:
-            start_time = time.time()
-            
-            payload = {
-                "transaction_type": side.upper(),
-                "quantity": qty,
-                "order_type": order_type.upper(),
-                "trading_symbol": broker_sym,
-                "product_type": "MIS", # Intraday
-                "price": price
-            }
-            
-            # Using standard REST endpoint pattern for brokers. 
-            # (Replace with exact Groww endpoint if different)
-            response = await self.client.post("/v1/api/orders", json=payload)
-            
-            if response.status_code in [200, 201]:
-                data = response.json()
-                order_id = data.get("order_id", f"GRW_{int(time.time()*1000)}")
-                
-                latency = (time.time() - start_time) * 1000
-                logger.info(f"ORDER SUCCESS [Groww]: {order_id} (Latency: {latency:.2f} ms)")
-                return order_id
-            else:
-                logger.error(f"GROWW ORDER FAILED: {response.text}")
+            body = resp.json() or {}
+            if str(body.get("status", "")).upper() in self.FAILED_API_STATUSES:
                 return None
-                
+            pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+            raw_list = (pl or {}).get("order_list") or (pl or {}).get("orders") or []
+            out: List[Dict[str, Any]] = []
+            for o in raw_list:
+                tsym = str(o.get("trading_symbol") or "").strip()
+                out.append({
+                    "groww_order_id": str(o.get("groww_order_id") or o.get("order_id") or ""),
+                    "trading_symbol": tsym,
+                    "internal_symbol": self.map_broker_to_internal(tsym),
+                    "order_status": str(o.get("order_status") or "").upper(),
+                    "order_type": str(o.get("order_type") or "").upper(),
+                    "transaction_type": str(o.get("transaction_type") or "").upper(),
+                    "quantity": int(float(o.get("quantity") or 0)),
+                    "filled_quantity": int(float(o.get("filled_quantity") or 0)),
+                    "remaining_quantity": int(float(o.get("remaining_quantity") or 0)),
+                    "price": float(o.get("price") or 0.0),
+                    "trigger_price": float(o.get("trigger_price") or 0.0),
+                    "average_fill_price": float(o.get("average_fill_price") or 0.0),
+                    "remark": str(o.get("remark") or ""),
+                    "created_at": str(o.get("created_at") or o.get("exchange_time") or ""),
+                })
+            return out
+        except Exception as e:
+            logger.debug(f"Groww get_orders parse error: {e}")
+            return None
+
+    async def get_open_orders(self, segment: str = "FNO") -> Optional[List[Dict[str, Any]]]:
+        """Returns only pending/open/trigger-pending orders from Groww."""
+        orders = await self.get_orders(segment=segment)
+        if orders is None:
+            return None
+        terminal = self.TERMINAL_FILLED_STATUSES | self.TERMINAL_FAILED_STATUSES
+        return [o for o in orders if o.get("order_status") not in terminal]
+
+    async def _poll_order_fill(self, groww_order_id: str, segment: str, timeout_sec: float = 2.5) -> Dict[str, Any]:
+        deadline = time.time() + timeout_sec
+        latest: Dict[str, Any] = {}
+        while time.time() < deadline:
+            detail = await self.get_order_detail(groww_order_id, segment=segment)
+            if detail:
+                latest = detail
+                st = str(detail.get("order_status") or "").upper()
+                if st in self.TERMINAL_FILLED_STATUSES or st in self.TERMINAL_FAILED_STATUSES:
+                    return detail
+            await asyncio.sleep(0.25)
+        return latest
+
+    async def _place_single_slice(
+        self,
+        meta: Dict[str, Any],
+        qty: int,
+        side: str,
+        order_type: str,
+        price: float,
+        product: str,
+        trigger_price: float = 0.0,
+        wait_for_fill: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        req_type = order_type.upper()
+        is_mkt_lmt = req_type == "MKT_LMT" and float(price or 0.0) > 0
+        ord_type = {
+            "MKT": "MARKET",
+            "MARKET": "MARKET",
+            "LMT": "LIMIT",
+            "LIMIT": "LIMIT",
+            "MKT_LMT": "LIMIT" if is_mkt_lmt else "MARKET",
+            "SL": "SL",
+            "SL-M": "SL_M",
+            "SL_M": "SL_M",
+        }.get(req_type, "MARKET")
+
+        tick_sz = float(meta.get("tick_size") or 0.05)
+        seg = meta["segment"]
+        trig_val = self._round_to_tick(trigger_price, tick_sz) if (ord_type in ("SL", "SL_M") and trigger_price > 0) else 0
+        if ord_type == "LIMIT":
+            limit_val = self._round_to_tick(price, tick_sz) if price > 0 else 0
+        elif ord_type == "SL":
+            if price > 0:
+                limit_val = self._round_to_tick(price, tick_sz)
+            elif trig_val > 0:
+                buf_gap = min(trig_val * 0.15, max(2.0, trig_val * 0.05))
+                buf = (trig_val - buf_gap) if side.upper() == "SELL" else (trig_val + buf_gap)
+                limit_val = self._round_to_tick(max(tick_sz, buf), tick_sz)
+            else:
+                limit_val = 0
+            if trig_val > 0 and limit_val > 0:
+                limit_val = min(limit_val, trig_val) if side.upper() == "SELL" else max(limit_val, trig_val)
+        else:
+            limit_val = 0
+
+        ref_id = f"JINI-{uuid.uuid4().hex[:10].upper()}"
+        payload = {
+            "trading_symbol": meta["trading_symbol"],
+            "quantity": int(qty),
+            "price": limit_val,
+            "trigger_price": trig_val,
+            "validity": "DAY",
+            "exchange": meta["exchange"],
+            "segment": seg,
+            "product": product if seg == "FNO" else "MIS",
+            "order_type": ord_type,
+            "transaction_type": side.upper(),
+            "order_reference_id": ref_id,
+        }
+
+        resp = await self._request("POST", "/v1/order/create", json_body=payload)
+        if resp is None or resp.status_code not in (200, 201):
+            code = resp.status_code if resp is not None else "NO_RESPONSE"
+            txt = resp.text[:300] if resp is not None else ""
+            logger.error(f"GROWW ORDER REJECTED ({code}): {txt}")
+            return None
+
+        body = resp.json() or {}
+        if str(body.get("status", "")).upper() in self.FAILED_API_STATUSES:
+            logger.error(f"GROWW API FAILURE: {body}")
+            return None
+
+        pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+        ord_id = str((pl or {}).get("groww_order_id") or (pl or {}).get("order_id") or "")
+        if not ord_id:
+            logger.error(f"GROWW ORDER RESPONSE MISSING ORDER ID: {body}")
+            return None
+
+        if not wait_for_fill:
+            init_status = str((pl or {}).get("order_status") or "OPEN").upper()
+            if init_status in self.TERMINAL_FAILED_STATUSES:
+                logger.error(f"GROWW SL ORDER {ord_id} REJECTED: {pl}")
+                return None
+            return {
+                "order_id": ord_id,
+                "status": init_status,
+                "fill_price": 0.0,
+                "filled_qty": 0,
+                "qty": int(qty),
+                "trigger_price": trig_val,
+                "price": limit_val,
+                "trading_symbol": meta["trading_symbol"],
+                "segment": seg,
+            }
+
+        detail = await self._poll_order_fill(ord_id, segment=seg, timeout_sec=1.5 if is_mkt_lmt else 2.5)
+        status = str(detail.get("order_status") or (pl or {}).get("order_status") or "OPEN").upper()
+
+        # Marketable limit spike protection: never leave unfilled residual buy orders resting open
+        if is_mkt_lmt and status not in (self.TERMINAL_FILLED_STATUSES | self.TERMINAL_FAILED_STATUSES):
+            await self.cancel_order(ord_id, segment=seg)
+            latest_detail = await self.get_order_detail(ord_id, segment=seg)
+            if latest_detail:
+                detail = latest_detail
+                status = str(detail.get("order_status") or status).upper()
+
+        raw_filled = detail.get("filled_quantity")
+        if raw_filled is not None:
+            filled_qty = int(float(raw_filled))
+        elif status in self.TERMINAL_FILLED_STATUSES:
+            filled_qty = int(qty)
+        elif ord_type == "MARKET" and status not in self.TERMINAL_FAILED_STATUSES:
+            filled_qty = int(qty)
+        else:
+            filled_qty = 0
+
+        if status in self.TERMINAL_FAILED_STATUSES and filled_qty <= 0:
+            logger.error(f"GROWW ORDER {ord_id} {status}: {detail.get('remark') or detail}")
+            return None
+        if is_mkt_lmt and filled_qty <= 0:
+            logger.warning(f"GROWW MARKETABLE-LIMIT ORDER {ord_id} UNFILLED & CANCELLED (price slipped above cap ₹{limit_val}).")
+            return None
+
+        avg_fill = float(detail.get("average_fill_price") or detail.get("price") or price or 0.0)
+        return {
+            "order_id": ord_id,
+            "status": status,
+            "fill_price": round(avg_fill, 2) if avg_fill > 0 else 0.0,
+            "filled_qty": filled_qty,
+            "trading_symbol": meta["trading_symbol"],
+            "segment": seg,
+        }
+
+    @staticmethod
+    def _max_legal_slice_qty(meta: Dict[str, Any]) -> int:
+        """
+        Groww CSV stores freeze_quantity as exclusive cap + 1 (e.g. NIFTY=1801, BANKNIFTY=601).
+        Ensures every slice stays strictly <= legal exchange freeze AND an exact multiple of lot_size.
+        """
+        lot_sz = max(1, int(meta.get("lot_size") or 1))
+        raw_freeze = int(meta.get("freeze_quantity") or (1801 if lot_sz == 65 else (601 if lot_sz == 30 else 1800)))
+        legal_cap = (raw_freeze - 1) if (raw_freeze > lot_sz and raw_freeze % lot_sz != 0) else raw_freeze
+        if lot_sz <= 1:
+            return max(1, legal_cap)
+        aligned = (legal_cap // lot_sz) * lot_sz
+        return max(lot_sz, aligned)
+
+    async def place_order(
+        self,
+        symbol: str,
+        qty: int,
+        side: str,
+        order_type: str = "MKT",
+        price: float = 0.0,
+        product: str = "MIS",
+        trigger_price: float = 0.0,
+    ) -> Optional[str]:
+        """Places a live order via Groww /v1/order/create, slicing within NSE freeze & lot multiples."""
+        if not self.session_token and not await self.login():
+            logger.error("GROWW PLACE ORDER ABORTED: Not authenticated.")
+            return None
+
+        meta = await self.resolve_instrument(symbol)
+        side_u = side.upper()
+        if side_u == "BUY" and meta.get("buy_allowed") is False:
+            logger.error(f"GROWW PLACE ORDER ABORTED: {meta['trading_symbol']} has buy_allowed=0 in instrument master.")
+            return None
+        freeze_q = self._max_legal_slice_qty(meta)
+        lot_sz = max(1, int(meta.get("lot_size") or 1))
+        total_qty = int(qty)
+        if meta.get("segment") == "FNO" and lot_sz > 1 and total_qty > lot_sz and (total_qty % lot_sz != 0):
+            total_qty = (total_qty // lot_sz) * lot_sz
+        logger.info(
+            f"PLACING LIVE ORDER VIA GROWW: {side_u} {total_qty}x {meta['trading_symbol']} ({symbol}) | Seg={meta['segment']} Type={order_type}"
+        )
+
+        try:
+            t0 = time.time()
+            remaining = total_qty
+            slice_results: List[Dict[str, Any]] = []
+            while remaining > 0:
+                slice_qty = min(remaining, freeze_q)
+                res = await self._place_single_slice(
+                    meta, slice_qty, side_u, order_type, price, product, trigger_price=trigger_price, wait_for_fill=True
+                )
+                if not res:
+                    break
+                slice_results.append(res)
+                remaining -= slice_qty
+                # Do not chase subsequent limit slices if an earlier MKT_LMT slice only filled partially
+                if order_type.upper() == "MKT_LMT" and int(res.get("filled_qty") or 0) < slice_qty:
+                    break
+                if remaining > 0:
+                    await asyncio.sleep(0.12)
+
+            if not slice_results:
+                return None
+
+            primary_id = slice_results[0]["order_id"]
+            total_filled = sum(r["filled_qty"] for r in slice_results)
+            if total_filled <= 0:
+                return None
+            weighted_px = 0.0
+            px_slices = [r for r in slice_results if r["fill_price"] > 0 and r["filled_qty"] > 0]
+            if px_slices:
+                weighted_px = round(
+                    sum(r["fill_price"] * r["filled_qty"] for r in px_slices)
+                    / sum(r["filled_qty"] for r in px_slices),
+                    2,
+                )
+
+            self.last_order_meta[primary_id] = {
+                "order_id": primary_id,
+                "order_ids": [r["order_id"] for r in slice_results],
+                "fill_price": weighted_px,
+                "filled_qty": total_filled,
+                "status": slice_results[-1]["status"],
+                "trading_symbol": meta["trading_symbol"],
+                "segment": meta["segment"],
+                "latency_ms": round((time.time() - t0) * 1000, 1),
+            }
+            logger.info(
+                f"ORDER SUCCESS [Groww]: {primary_id} | {total_filled} qty @ ₹{weighted_px} ({self.last_order_meta[primary_id]['latency_ms']} ms)"
+            )
+            return primary_id
         except Exception as e:
             logger.error(f"GROWW ORDER FAILED: {e}")
             return None
 
-    async def cancel_order(self, order_id: str) -> bool:
-        """Cancels a pending limit order via Groww."""
-        logger.info(f"CANCELLING ORDER VIA GROWW: {order_id}")
-        
-        try:
-            response = await self.client.delete(f"/v1/api/orders/{order_id}")
-            if response.status_code in [200, 202]:
-                logger.info(f"ORDER {order_id} CANCELLED SUCCESSFULLY ON GROWW.")
-                return True
-            else:
-                logger.error(f"GROWW ORDER CANCEL FAILED: {response.text}")
-                return False
-        except Exception as e:
-            logger.error(f"GROWW ORDER CANCEL FAILED: {e}")
+    async def place_sl_order(
+        self,
+        symbol: str,
+        qty: int,
+        trigger_price: float,
+        limit_price: float = 0.0,
+        side: str = "SELL",
+        product: str = "MIS",
+    ) -> List[Dict[str, Any]]:
+        """Places resting exchange Stop-Loss (SL Limit) protection on Groww across freeze-qty slices."""
+        if qty <= 0 or trigger_price <= 0:
+            return []
+        if not self.session_token and not await self.login():
+            return []
+
+        meta = await self.resolve_instrument(symbol)
+        freeze_q = self._max_legal_slice_qty(meta)
+        tick_sz = float(meta.get("tick_size") or 0.05)
+        trig_val = self._round_to_tick(trigger_price, tick_sz)
+        if limit_price <= 0:
+            buf_gap = min(trig_val * 0.15, max(2.0, trig_val * 0.05))
+            buf = (trig_val - buf_gap) if side.upper() == "SELL" else (trig_val + buf_gap)
+            limit_price = self._round_to_tick(max(tick_sz, buf), tick_sz)
+
+        placed: List[Dict[str, Any]] = []
+        remaining = int(qty)
+        while remaining > 0:
+            slice_qty = min(remaining, freeze_q)
+            res = await self._place_single_slice(
+                meta, slice_qty, side, "SL", limit_price, product, trigger_price=trig_val, wait_for_fill=False
+            )
+            if not res:
+                break
+            placed.append(res)
+            remaining -= slice_qty
+            if remaining > 0:
+                await asyncio.sleep(0.12)
+
+        if placed:
+            logger.info(
+                f"GROWW EXCHANGE SL ARMED: {side} {sum(p['qty'] for p in placed)}x {meta['trading_symbol']} @ trig=₹{trig_val}, lmt=₹{limit_price}"
+            )
+        return placed
+
+    async def modify_order(
+        self,
+        groww_order_id: str,
+        segment: str = "FNO",
+        quantity: int = 0,
+        trigger_price: float = 0.0,
+        price: float = 0.0,
+        order_type: str = "SL",
+        tick_size: float = 0.05,
+        side: str = "SELL",
+    ) -> bool:
+        """Modifies a pending SL/SL_M/LIMIT order per official Groww POST /v1/order/modify schema."""
+        if not groww_order_id or not self.session_token:
             return False
+        ord_u = order_type.upper()
+        side_u = side.upper()
+        trig_val = self._round_to_tick(trigger_price, tick_size) if trigger_price > 0 else 0.0
+        if price > 0:
+            limit_val = self._round_to_tick(price, tick_size)
+        elif ord_u == "SL" and trig_val > 0:
+            buf_gap = min(trig_val * 0.15, max(2.0, trig_val * 0.05))
+            buf = (trig_val - buf_gap) if side_u == "SELL" else (trig_val + buf_gap)
+            limit_val = self._round_to_tick(max(tick_size, buf), tick_size)
+        else:
+            limit_val = 0.0
+        if ord_u == "SL" and trig_val > 0 and limit_val > 0:
+            limit_val = min(limit_val, trig_val) if side_u == "SELL" else max(limit_val, trig_val)
+
+        payload: Dict[str, Any] = {
+            "groww_order_id": groww_order_id,
+            "segment": segment,
+            "order_type": ord_u,
+        }
+        if quantity > 0:
+            payload["quantity"] = int(quantity)
+        if trig_val > 0:
+            payload["trigger_price"] = trig_val
+        if ord_u in ("SL", "LIMIT") and limit_val > 0:
+            payload["price"] = limit_val
+
+        resp = await self._request("POST", "/v1/order/modify", json_body=payload)
+        if resp is not None and resp.status_code in (200, 201):
+            body = resp.json() or {}
+            if str(body.get("status", "")).upper() not in self.FAILED_API_STATUSES:
+                logger.info(f"GROWW SL/ORDER MODIFIED: {groww_order_id} -> trig=₹{trig_val}, qty={quantity}")
+                return True
+            logger.warning(f"GROWW MODIFY REJECTED ({groww_order_id}): {body}")
+        else:
+            code = resp.status_code if resp is not None else "NO_RESPONSE"
+            logger.warning(f"GROWW MODIFY FAILED ({groww_order_id}, {code})")
+        return False
+
+    async def get_positions(self, segment: str = "FNO") -> Optional[Dict[str, Dict[str, Any]]]:
+        """Fetches active Groww broker positions via GET /v1/positions/user; returns None on API error."""
+        if not self.session_token:
+            return None
+        resp = await self._request("GET", "/v1/positions/user", params={"segment": segment})
+        if resp is None or resp.status_code != 200:
+            if resp is not None:
+                logger.debug(f"Groww get_positions HTTP {resp.status_code}: {resp.text[:160]}")
+            return None
+        try:
+            body = resp.json() or {}
+            if str(body.get("status", "")).upper() in self.FAILED_API_STATUSES:
+                return None
+            pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+            raw_list = (pl or {}).get("positions", [])
+            out: Dict[str, Dict[str, Any]] = {}
+            for pos in raw_list:
+                net_qty = int(float(pos.get("quantity") if pos.get("quantity") is not None else pos.get("net_quantity") or 0))
+                if net_qty == 0:
+                    continue
+                tsym = str(pos.get("trading_symbol") or "").strip()
+                internal_sym = self.map_broker_to_internal(tsym)
+                avg_px = float(
+                    pos.get("net_price")
+                    or (pos.get("credit_price") if net_qty > 0 else pos.get("debit_price"))
+                    or 0.0
+                )
+                out[internal_sym] = {
+                    "symbol": internal_sym,
+                    "broker_symbol": tsym,
+                    "net_qty": net_qty,
+                    "avg_price": round(avg_px, 2),
+                    "realised_pnl": round(float(pos.get("realised_pnl") or 0.0), 2),
+                    "product": str(pos.get("product") or "MIS"),
+                    "segment": str(pos.get("segment") or segment),
+                }
+            return out
+        except Exception as e:
+            logger.debug(f"Groww get_positions failed: {e}")
+            return None
+
+    async def get_margins(self) -> Dict[str, Any]:
+        """Fetches real-time Groww available cash & FNO option-buying balance via GET /v1/margins/detail/user."""
+        if not self.session_token:
+            return {}
+        resp = await self._request("GET", "/v1/margins/detail/user")
+        if resp is None or resp.status_code != 200:
+            return {}
+        try:
+            body = resp.json() or {}
+            pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+            fno = (pl or {}).get("fno_margin_details") or {}
+            opt_avail = float(fno.get("option_buy_balance_available") or 0.0)
+            clear_cash = float((pl or {}).get("clear_cash") or 0.0)
+            return {
+                "option_buy_balance_available": round(opt_avail if opt_avail > 0 else clear_cash, 2),
+                "clear_cash": round(clear_cash, 2),
+                "net_margin_used": round(float((pl or {}).get("net_margin_used") or 0.0), 2),
+            }
+        except Exception as e:
+            logger.debug(f"Groww get_margins failed: {e}")
+            return {}
+
+    async def cancel_order(self, order_id: str, segment: str = "FNO") -> bool:
+        """Cancels a pending order via POST /v1/order/cancel."""
+        logger.info(f"CANCELLING ORDER VIA GROWW: {order_id} ({segment})")
+        resp = await self._request(
+            "POST",
+            "/v1/order/cancel",
+            json_body={"groww_order_id": order_id, "segment": segment},
+        )
+        if resp is not None and resp.status_code in (200, 202):
+            try:
+                body = resp.json() or {}
+                if str(body.get("status", "")).upper() in self.FAILED_API_STATUSES:
+                    logger.error(f"GROWW ORDER CANCEL REJECTED ({order_id}): {body}")
+                    return False
+            except Exception:
+                pass
+            logger.info(f"ORDER {order_id} CANCELLED SUCCESSFULLY ON GROWW.")
+            return True
+        code = resp.status_code if resp is not None else "NO_RESPONSE"
+        txt = resp.text[:200] if resp is not None else ""
+        logger.error(f"GROWW ORDER CANCEL FAILED ({code}): {txt}")
+        return False
+
+    async def cancel_symbol_exit_orders(
+        self,
+        symbol: str,
+        segment: str = "FNO",
+        known_order_ids: Optional[List[str]] = None,
+    ) -> int:
+        """Cancels resting SL/TP/SELL exit orders for `symbol` so a market exit never double-sells."""
+        target_norm = self._normalize_internal_symbol(symbol)
+        ids_to_cancel: set[str] = {oid for oid in (known_order_ids or []) if oid}
+        open_orders = await self.get_open_orders(segment=segment)
+        if open_orders:
+            for ord_row in open_orders:
+                same_sym = (
+                    ord_row.get("internal_symbol") == target_norm
+                    or ord_row.get("trading_symbol", "").upper() == symbol.strip().upper()
+                )
+                if same_sym and ord_row.get("transaction_type") == "SELL" and ord_row.get("groww_order_id"):
+                    ids_to_cancel.add(str(ord_row["groww_order_id"]))
+
+        cancelled = 0
+        now_c = time.time()
+        for idx_c, oid in enumerate(ids_to_cancel):
+            if idx_c > 0:
+                await asyncio.sleep(0.11)
+            if await self.cancel_order(oid, segment=segment):
+                self.recently_cancelled_ids[oid] = now_c
+                cancelled += 1
+        return cancelled
+
+    async def close_position(self, symbol: str) -> Optional[str]:
+        """Squares off ONLY the matching open Groww position for `symbol`."""
+        positions = await self.get_positions("FNO")
+        if positions is None:
+            return None
+        norm = self._normalize_internal_symbol(symbol)
+        pos = positions.get(norm) or positions.get(symbol)
+        if not pos:
+            for p_val in positions.values():
+                if p_val.get("broker_symbol") == symbol:
+                    pos = p_val
+                    break
+        if not pos or int(pos.get("net_qty") or 0) == 0:
+            return None
+        await self.cancel_symbol_exit_orders(pos["symbol"], segment=pos.get("segment", "FNO"))
+        nq = int(pos["net_qty"])
+        side = "SELL" if nq > 0 else "BUY"
+        return await self.place_order(pos["symbol"], abs(nq), side, "MKT", product=pos.get("product", "MIS"))
 
     async def close_all_positions(self) -> bool:
-        """
-        PHYSICAL KILL SWITCH TRIGGER.
-        Instantly fetches all open positions from Groww and fires Market orders to close them.
-        """
+        """PHYSICAL KILL SWITCH TRIGGER: Cancels pending FNO exits and liquidates all open Groww positions at MARKET."""
         logger.critical("KILL SWITCH TRIGGERED: CLOSING ALL OPEN POSITIONS VIA GROWW!")
-        
         try:
-            response = await self.client.get("/v1/api/portfolio/positions")
-            if response.status_code == 200:
-                positions = response.json().get("positions", [])
-            else:
-                positions = []
-            
+            open_orders = await self.get_open_orders("FNO")
+            if open_orders:
+                for ord_row in open_orders:
+                    if ord_row.get("groww_order_id"):
+                        await self.cancel_order(ord_row["groww_order_id"], segment="FNO")
+            positions = await self.get_positions("FNO")
+            if positions is None:
+                logger.error("Groww kill switch could not read positions cleanly.")
+                return False
             tasks = []
-            for pos in positions:
-                net_qty = int(pos.get("net_quantity", 0))
-                if net_qty != 0:
-                    symbol = pos.get("trading_symbol")
-                    side = "SELL" if net_qty > 0 else "BUY"
-                    tasks.append(self.place_order(symbol, abs(net_qty), side, "MKT"))
-            
+            for pos in positions.values():
+                nq = int(pos.get("net_qty") or 0)
+                if nq != 0:
+                    side = "SELL" if nq > 0 else "BUY"
+                    tasks.append(
+                        self.place_order(pos["symbol"], abs(nq), side, "MKT", product=pos.get("product", "MIS"))
+                    )
             if tasks:
                 results = await asyncio.gather(*tasks)
                 logger.critical(f"KILLED {len([r for r in results if r])} POSITIONS VIA GROWW.")
             else:
                 logger.info("No open positions to kill on Groww.")
             return True
-            
         except Exception as e:
-            logger.error(f"Failed to fetch positions for Kill Switch (Groww): {e}")
+            logger.error(f"Failed to kill open positions on Groww: {e}")
             return False
 
     async def shutdown(self):

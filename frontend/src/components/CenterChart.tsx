@@ -7,6 +7,7 @@ import {
   CandlestickSeries,
   AreaSeries,
   HistogramSeries,
+  LineSeries,
   ColorType,
   CrosshairMode,
   LineStyle,
@@ -90,6 +91,19 @@ const FMT_DAY_MONTH = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata
 const FMT_TIME = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
 const FMT_LONG_DT = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "2-digit" });
 const FMT_SHORT_DT = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+const FMT_IST_DATE = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" });
+const FMT_IST_HM = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
+
+function getIstDateKey(unixSec: number): string {
+  return FMT_IST_DATE.format(new Date(unixSec * 1000));
+}
+
+function getIstMinutesOfDay(unixSec: number): number {
+  const parts = FMT_IST_HM.formatToParts(new Date(unixSec * 1000));
+  const h = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
+  const m = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+  return h * 60 + m;
+}
 
 function formatIstAxisTick(time: Time, tickMarkType: TickMarkType): string {
   if (typeof time !== "number") return String(time);
@@ -132,6 +146,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
 
   const [candles, setCandles] = useState<Candle[]>([]);
   const [hovered, setHovered] = useState<CrosshairLegend | null>(null);
+  const [liveLegendBar, setLiveLegendBar] = useState<{ key: string; bar: Candle } | null>(null);
   const [loading, setLoading] = useState(false);
   const [feedSource, setFeedSource] = useState<string>("EXCHANGE");
 
@@ -139,9 +154,11 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
   const chartRef = useRef<IChartApi | null>(null);
   const mainSeriesRef = useRef<ISeriesApi<"Candlestick"> | ISeriesApi<"Area"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const vwapSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const shouldFitNextDataRef = useRef(true);
   const lastViewKeyRef = useRef("");
+  const lastSessionDateRef = useRef("");
   const candlesCacheRef = useRef<Map<string, { candles: Candle[]; source: string; fetchedAt: number }>>(new Map());
   const abortRef = useRef<AbortController | null>(null);
   const isLongTermRef = useRef(false);
@@ -166,6 +183,85 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
   }, [activeTab, nifty?.ltp, bank?.ltp, vix?.ltp]);
 
   const currentVWAP = activeTab === "NIFTY50" ? (nifty?.vwap ?? 0) : activeTab === "BANKNIFTY" ? (bank?.vwap ?? 0) : 0;
+  const futuresPremium = useMemo(() => {
+    if (activeTab === "NIFTY50") {
+      if (typeof nifty?.futures_premium === "number") return nifty.futures_premium;
+      if ((nifty?.futures_ltp ?? 0) > 0 && (nifty?.ltp ?? 0) > 0) return (nifty?.futures_ltp ?? 0) - (nifty?.ltp ?? 0);
+    } else if (activeTab === "BANKNIFTY") {
+      if (typeof bank?.futures_premium === "number") return bank.futures_premium;
+      if ((bank?.futures_ltp ?? 0) > 0 && (bank?.ltp ?? 0) > 0) return (bank?.futures_ltp ?? 0) - (bank?.ltp ?? 0);
+    }
+    return 0;
+  }, [activeTab, nifty?.futures_premium, nifty?.futures_ltp, nifty?.ltp, bank?.futures_premium, bank?.futures_ltp, bank?.ltp]);
+  // Futures VWAP sits ~futures_premium above Spot; project Spot-equivalent VWAP when plotting onto Spot candles
+  const spotEquivalentVWAP = useMemo(() => {
+    if (currentVWAP <= 0 || currentLTP <= 0) return currentVWAP;
+    if (Math.abs(futuresPremium) > 5) {
+      const shifted = currentVWAP - futuresPremium;
+      if (shifted > 0 && Math.abs(shifted - currentLTP) < currentLTP * 0.08) {
+        return shifted;
+      }
+    }
+    return currentVWAP;
+  }, [currentVWAP, futuresPremium, currentLTP]);
+
+  // Scope 1D strictly to active/latest regular session once >=2 intraday bars exist so yesterday's close spike/gap never distorts 1D scale
+  const displayedCandles = useMemo(() => {
+    if (candles.length === 0) return candles;
+    const regularBars = isLongTerm
+      ? candles
+      : candles.filter((c) => {
+          const m = getIstMinutesOfDay(c.timestamp);
+          return m >= 9 * 60 + 15 && m <= 15 * 60 + 30;
+        });
+    const base = regularBars.length > 0 ? regularBars : candles;
+    if (range !== "1D" || isLongTerm) return base;
+
+    const datesInOrder: string[] = [];
+    for (const bar of base) {
+      const d = getIstDateKey(bar.timestamp);
+      if (datesInOrder[datesInOrder.length - 1] !== d) datesInOrder.push(d);
+    }
+    if (datesInOrder.length <= 1) return base;
+
+    const latestDate = datesInOrder[datesInOrder.length - 1];
+    const latestBars = base.filter((b) => getIstDateKey(b.timestamp) === latestDate);
+    if (latestBars.length >= 2) return latestBars;
+
+    const prevDate = datesInOrder[datesInOrder.length - 2];
+    const prevBars = base.filter((b) => getIstDateKey(b.timestamp) === prevDate);
+    return prevBars.length > 0 ? prevBars : latestBars;
+  }, [candles, range, isLongTerm]);
+
+  // Compute continuous intraday VWAP curve (real volume-weighted when vol>0, or session-reset TWAP proxy for 0-volume NSE spot indices)
+  const vwapSeriesData = useMemo(() => {
+    if (isLongTerm || activeTab === "INDIAVIX" || displayedCandles.length === 0) return [];
+    let activeDate = "";
+    let cumTPV = 0;
+    let cumVol = 0;
+    let cumTP = 0;
+    let count = 0;
+    const points: Array<{ time: UTCTimestamp; value: number }> = [];
+    for (const c of displayedCandles) {
+      const d = getIstDateKey(c.timestamp);
+      if (d !== activeDate) {
+        activeDate = d;
+        cumTPV = 0;
+        cumVol = 0;
+        cumTP = 0;
+        count = 0;
+      }
+      const tp = (c.high + c.low + c.close) / 3;
+      const v = c.volume > 0 ? c.volume : 0;
+      cumTPV += tp * v;
+      cumVol += v;
+      cumTP += tp;
+      count += 1;
+      const val = cumVol > 0 ? cumTPV / cumVol : cumTP / count;
+      points.push({ time: c.timestamp as UTCTimestamp, value: Number(val.toFixed(2)) });
+    }
+    return points;
+  }, [displayedCandles, isLongTerm, activeTab]);
   const pdh = activeTab === "NIFTY50"
     ? (prevOHLC?.NIFTY50?.pdh ?? prevOHLC?.NIFTY50?.high ?? 0)
     : activeTab === "BANKNIFTY"
@@ -189,9 +285,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       if (!forceRefresh && (Date.now() - cached.fetchedAt) < staleMs) {
         return;
       }
-    } else if (forceRefresh) {
-      setLoading(true);
     } else {
+      setCandles([]);
       setLoading(true);
     }
 
@@ -201,6 +296,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
 
     try {
       const res = await fetch(`${API_CONFIG.BASE_URL}/api/candles/${sym}?interval=${tf}&range=${rng}`, {
+        headers: { ...API_CONFIG.authHeaders() },
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
@@ -210,9 +306,9 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
         const srcLabel = (json.source || "EXCHANGE").toUpperCase();
         if (cleaned.length > 0) {
           candlesCacheRef.current.set(key, { candles: cleaned, source: srcLabel, fetchedAt: Date.now() });
+          setCandles(cleaned);
+          setFeedSource(srcLabel);
         }
-        setCandles(cleaned);
-        setFeedSource(srcLabel);
       }
     } catch {
       // Preserve last rendered / cached series on abort or transient reconnect
@@ -328,9 +424,19 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       scaleMargins: { top: 0.84, bottom: 0 },
     });
 
+    const vwapSeries = chart.addSeries(LineSeries, {
+      color: "#D97706",
+      lineWidth: 2,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      title: "VWAP",
+    });
+
     chartRef.current = chart;
     mainSeriesRef.current = mainSeries;
     volumeSeriesRef.current = volSeries;
+    vwapSeriesRef.current = vwapSeries;
     shouldFitNextDataRef.current = true;
 
     const resizeObserver = new ResizeObserver((entries) => {
@@ -349,6 +455,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       chartRef.current = null;
       mainSeriesRef.current = null;
       volumeSeriesRef.current = null;
+      vwapSeriesRef.current = null;
     };
   }, [chartType]);
 
@@ -362,16 +469,23 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     });
   }, [isLongTerm]);
 
-  // Populate historical/intraday candle + volume data whenever fetched candles change
+  // Populate historical/intraday candle + volume + VWAP curve whenever displayed candles change
   useEffect(() => {
     const mainSeries = mainSeriesRef.current;
     const volSeries = volumeSeriesRef.current;
+    const vwapSeries = vwapSeriesRef.current;
     const chart = chartRef.current;
-    if (!mainSeries || !volSeries || !chart || candles.length === 0) return;
+    if (!mainSeries || !volSeries || !chart || displayedCandles.length === 0) return;
+
+    const activeDate = getIstDateKey(displayedCandles[displayedCandles.length - 1].timestamp);
+    if (lastSessionDateRef.current !== `${activeTab}|${timeframe}|${range}|${activeDate}`) {
+      lastSessionDateRef.current = `${activeTab}|${timeframe}|${range}|${activeDate}`;
+      shouldFitNextDataRef.current = true;
+    }
 
     if (chartType === "candle") {
       (mainSeries as ISeriesApi<"Candlestick">).setData(
-        candles.map((c) => ({
+        displayedCandles.map((c) => ({
           time: c.timestamp as UTCTimestamp,
           open: c.open,
           high: c.high,
@@ -381,7 +495,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       );
     } else {
       (mainSeries as ISeriesApi<"Area">).setData(
-        candles.map((c) => ({
+        displayedCandles.map((c) => ({
           time: c.timestamp as UTCTimestamp,
           value: c.close,
         }))
@@ -389,22 +503,28 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     }
 
     volSeries.setData(
-      candles.map((c) => ({
+      displayedCandles.map((c) => ({
         time: c.timestamp as UTCTimestamp,
         value: c.volume || 0,
         color: c.close >= c.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
       }))
     );
 
+    if (vwapSeries) {
+      const showCurve = showVWAP && !isLongTerm && activeTab !== "INDIAVIX" && vwapSeriesData.length > 0;
+      vwapSeries.applyOptions({ visible: showCurve });
+      vwapSeries.setData(showCurve ? vwapSeriesData : []);
+    }
+
     if (shouldFitNextDataRef.current) {
       chart.timeScale().fitContent();
       shouldFitNextDataRef.current = false;
     }
     liveBarRef.current = null;
-    lastPlottedTsRef.current = candles[candles.length - 1].timestamp;
+    lastPlottedTsRef.current = displayedCandles[displayedCandles.length - 1].timestamp;
 
     const barMap = new Map<number, Candle>();
-    candles.forEach((c) => barMap.set(c.timestamp, c));
+    displayedCandles.forEach((c) => barMap.set(c.timestamp, c));
 
     const handleCrosshairMove = (param: { time?: Time }) => {
       if (!param.time || typeof param.time !== "number") {
@@ -432,13 +552,13 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     return () => {
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
     };
-  }, [candles, chartType, isLongTerm]);
+  }, [displayedCandles, vwapSeriesData, showVWAP, activeTab, timeframe, range, chartType, isLongTerm]);
 
   // Live tick overlay onto active candle bar with 1s intra-session bar rollover
   useEffect(() => {
     const mainSeries = mainSeriesRef.current;
-    if (!mainSeries || candles.length === 0 || currentLTP <= 0) return;
-    const latest = candles[candles.length - 1];
+    if (!mainSeries || displayedCandles.length === 0 || currentLTP <= 0) return;
+    const latest = displayedCandles[displayedCandles.length - 1];
     const tfSec = TF_SECONDS[timeframe];
     let targetTs = latest.timestamp;
     let barOpen = latest.open;
@@ -467,6 +587,20 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     if (targetTs < lastPlottedTsRef.current) return;
     lastPlottedTsRef.current = targetTs;
 
+    const updatedBar: Candle = {
+      timestamp: targetTs,
+      time: latest.time,
+      open: barOpen,
+      high: barHigh,
+      low: barLow,
+      close: currentLTP,
+      volume: latest.volume,
+    };
+    const activeViewKey = `${activeTab}|${timeframe}|${range}`;
+    const legendTimer = setTimeout(() => {
+      setLiveLegendBar({ key: activeViewKey, bar: updatedBar });
+    }, 0);
+
     const t = targetTs as UTCTimestamp;
     if (chartType === "candle") {
       (mainSeries as ISeriesApi<"Candlestick">).update({
@@ -482,9 +616,10 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
         value: currentLTP,
       });
     }
-  }, [candles, currentLTP, chartType, timeframe, activeTab, range, marketState?.is_market_open]);
+    return () => clearTimeout(legendTimer);
+  }, [displayedCandles, currentLTP, chartType, timeframe, activeTab, range, marketState?.is_market_open]);
 
-  // Draw VWAP, PDH, and PDL dashed overlays cleanly
+  // Draw Spot-Equivalent VWAP, PDH, and PDL dashed/dotted overlays cleanly within Spot price scale
   useEffect(() => {
     const mainSeries = mainSeriesRef.current;
     if (!mainSeries) return;
@@ -498,15 +633,15 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     });
     priceLinesRef.current = [];
 
-    if (showVWAP && !isLongTerm && currentVWAP > 0) {
+    if (showVWAP && !isLongTerm && activeTab !== "INDIAVIX" && spotEquivalentVWAP > 0) {
       priceLinesRef.current.push(
         mainSeries.createPriceLine({
-          price: currentVWAP,
-          color: "#D97706",
+          price: spotEquivalentVWAP,
+          color: "#B45309",
           lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
+          lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
-          title: "VWAP",
+          title: Math.abs(futuresPremium) > 5 ? "VWAP Eq" : "VWAP",
         })
       );
     }
@@ -534,7 +669,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
         })
       );
     }
-  }, [showVWAP, showLevels, isLongTerm, currentVWAP, pdh, pdl, chartType]);
+  }, [showVWAP, showLevels, isLongTerm, activeTab, spotEquivalentVWAP, futuresPremium, pdh, pdl, chartType]);
 
   const handleSelectTimeframe = (tf: TimeframeKey) => {
     setTimeframe(tf);
@@ -553,17 +688,30 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     }
   };
 
-  const latestBar = candles.length > 0 ? candles[candles.length - 1] : null;
-  const displayLegend = hovered || (latestBar
-    ? {
-        timeLabel: formatIstTime(latestBar.timestamp, isLongTerm),
-        open: latestBar.open,
-        high: latestBar.high,
-        low: latestBar.low,
-        close: currentLTP > 0 ? currentLTP : latestBar.close,
-        volume: latestBar.volume,
-        changePct: latestBar.open > 0 ? (((currentLTP > 0 ? currentLTP : latestBar.close) - latestBar.open) / latestBar.open) * 100 : 0,
-      }
+  const currentViewKey = `${activeTab}|${timeframe}|${range}`;
+  const latestDisplayBar = displayedCandles.length > 0 ? displayedCandles[displayedCandles.length - 1] : null;
+  const activeLatestBar =
+    liveLegendBar &&
+    liveLegendBar.key === currentViewKey &&
+    latestDisplayBar &&
+    liveLegendBar.bar.timestamp >= latestDisplayBar.timestamp
+      ? liveLegendBar.bar
+      : latestDisplayBar;
+  const displayLegend = hovered || (activeLatestBar
+    ? (() => {
+        const effClose = currentLTP > 0 ? currentLTP : activeLatestBar.close;
+        const effHigh = Math.max(activeLatestBar.high, effClose);
+        const effLow = Math.min(activeLatestBar.low, effClose);
+        return {
+          timeLabel: formatIstTime(activeLatestBar.timestamp, isLongTerm),
+          open: activeLatestBar.open,
+          high: effHigh,
+          low: effLow,
+          close: effClose,
+          volume: activeLatestBar.volume,
+          changePct: activeLatestBar.open > 0 ? ((effClose - activeLatestBar.open) / activeLatestBar.open) * 100 : 0,
+        };
+      })()
     : null);
 
   const isAboveVwap = currentLTP > 0 && currentVWAP > 0 && currentLTP >= currentVWAP;
@@ -735,7 +883,14 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
 
         {activeTab !== "INDIAVIX" && currentVWAP > 0 && !isLongTerm && (
           <div className="flex items-center gap-2">
-            <span className="text-amber-700 font-semibold">VWAP: {currentVWAP.toFixed(2)}</span>
+            <span className="text-amber-700 font-semibold">
+              {Math.abs(futuresPremium) > 5 ? `FUT VWAP: ${currentVWAP.toFixed(1)}` : `VWAP: ${currentVWAP.toFixed(2)}`}
+            </span>
+            {Math.abs(futuresPremium) > 5 && spotEquivalentVWAP > 0 && (
+              <span className="text-amber-600 font-medium">
+                (Spot Eq: {spotEquivalentVWAP.toFixed(1)})
+              </span>
+            )}
             <span className={`font-bold ${isAboveVwap ? "text-emerald-700" : "text-rose-600"}`}>
               ({isAboveVwap ? "+" : ""}{(currentLTP - currentVWAP).toFixed(1)} pts)
             </span>
@@ -746,7 +901,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       {/* Lightweight Charts Canvas Container */}
       <div className="relative flex-1 w-full min-h-[140px] overflow-hidden bg-white">
         <div ref={containerRef} className="w-full h-full" />
-        {(candles.length === 0 || loading) && (
+        {(displayedCandles.length === 0 || (loading && displayedCandles.length === 0)) && (
           <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-slate-600 text-xs pointer-events-none">
             {loading ? `Loading ${activeTab} ${timeframe.toUpperCase()} (${range}) real exchange bars...` : `Waiting for ${activeTab} candles...`}
           </div>
@@ -757,7 +912,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       <div className="h-6 px-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-[10px] text-slate-600 shrink-0">
         <div className="flex items-center gap-3">
           <span>
-            SOURCE: <span className="text-emerald-700 font-bold">{feedSource} ({candles.length} BARS • {timeframe.toUpperCase()} / {range})</span>
+            SOURCE: <span className="text-emerald-700 font-bold">{feedSource} ({displayedCandles.length} BARS • {timeframe.toUpperCase()} / {range})</span>
           </span>
           {pdh > 0 && <span>PDH: <span className="text-slate-900 font-semibold">{pdh.toFixed(1)}</span></span>}
           {pdl > 0 && <span>PDL: <span className="text-slate-900 font-semibold">{pdl.toFixed(1)}</span></span>}

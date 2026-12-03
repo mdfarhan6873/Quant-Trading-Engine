@@ -1,9 +1,13 @@
 import asyncio
+import hashlib
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
+
+import httpx
 
 sys.path.insert(0, ".")
 
@@ -22,6 +26,7 @@ from strategy_engine.llm_client import LLMClient
 from strategy_engine.risk_manager import RiskManager
 from strategy_engine.state_builder import (
     StateBuilder,
+    compute_32_factor_audit,
     compute_institutional_quant_intel,
     compute_short_term_technicals,
 )
@@ -157,7 +162,7 @@ def run_offline_unit_checks():
         assert "Breakdown" in rag_res["matched_archetype"] or "Liquidation" in rag_res["matched_archetype"], f"RAG misclassified trend-down day: {rag_res}"
         print(f"  Quant RAG trend recognition verified -> {rag_res['matched_archetype']} ({rag_res['similarity_score']}%)")
 
-        # LLMClient Contract 1 verification (blocks UNAVAILABLE/low-conf, authorizes clean >=78% Paper trend entry)
+        # LLMClient Contract 1 verification (blocks UNAVAILABLE/low-conf, authorizes clean >=90% Sniper Paper/Live trend entry)
         lc = LLMClient()
         low_conf = lc._enforce_contract1({
             "action": "ENTER_CALL",
@@ -176,11 +181,25 @@ def run_offline_unit_checks():
         assert low_conf["factor_audit"]["summary_metrics"]["critical_failures"] == 1
         assert len(low_conf["reason"]) > 20, "Reason should be preserved with audit note!"
 
+        sniper_low = lc._enforce_contract1({
+            "action": "ENTER_PUT",
+            "symbol": "OPT:NIFTY:25600PE",
+            "lots": 1,
+            "confidence": 85,
+            "reason": "Sub-90 confidence attempt rejected under unified Sniper floor",
+            "factor_audit": {
+                "factors": [
+                    {"id": 1, "name": "Nifty Spot", "status": "AVAILABLE", "evidence": "BEARISH", "critical": True},
+                ]
+            },
+        })
+        assert sniper_low["action"] == "OBSERVE" and any("LOW_ENTRY_CONFIDENCE" in b for b in sniper_low["risk_controls"]["block_reasons"]), f"Expected <90 block: {sniper_low}"
+
         trend_ok = lc._enforce_contract1({
             "action": "ENTER_PUT",
             "symbol": "OPT:NIFTY:25600PE",
             "lots": 1,
-            "confidence": 84,
+            "confidence": 91,
             "reason": "Clean -1.05% breakdown below VWAP & PDL",
             "factor_audit": {
                 "factors": [
@@ -431,6 +450,7 @@ def run_offline_unit_checks():
         # Production RiskManager & PaperTrader restart-hydration / non-looping exit check (isolated temp SQLite)
         import core.database as db_mod
         import strategy_engine.episodic_memory as em_mod
+        import strategy_engine.multi_day_memory as md_mod
         import strategy_engine.risk_manager as rm_mod
 
         orig_db = db_mod.DB_PATH
@@ -440,6 +460,7 @@ def run_offline_unit_checks():
             db_mod.DB_PATH = tmp_db
             rm_mod.DB_PATH = tmp_db
             em_mod.DB_PATH = tmp_db
+            md_mod.DB_PATH = tmp_db
             db_mod.init_db()
 
             await redis_db.set_json(
@@ -477,10 +498,10 @@ def run_offline_unit_checks():
                 "action": "ENTER_PUT",
                 "symbol": "OPT:NIFTY:25600PE",
                 "lots": 1,
-                "confidence": 86,
-                "direction_confidence": 88,
-                "setup_confidence": 85,
-                "entry_confidence": 86,
+                "confidence": 91,
+                "direction_confidence": 92,
+                "setup_confidence": 91,
+                "entry_confidence": 91,
                 "_session_ctx": wed_morning,
                 "_data_age_seconds": 2.0,
                 "factor_audit": scorecard,
@@ -504,16 +525,95 @@ def run_offline_unit_checks():
             assert len(called_close) == 1
             assert await live_rm._maybe_square_off_live_eod(wed_sqoff) is False  # Idempotent per day!
 
-            # Cooldown countdown & expiry regression test (no frozen 1199s in Redis when flat!)
+            # LLM-Driven Situational Cooldown & Max 5 Daily Trades regression tests
             import time as _t
-            rm.last_trade_closed_time = _t.time() - 300.0
+            assert rm.max_daily_trades == 5, f"Expected max_daily_trades=5, got {rm.max_daily_trades}"
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await rm.paper_trader.hydrate_from_redis()
+            rm.last_trade_closed_time = _t.time() - 60.0
+            rm.post_trade_cooldown_seconds = 300.0
             es_active = await rm.sync_execution_state()
-            assert 885 <= es_active["cooldown_remaining_seconds"] <= 901, f"Bad active cooldown: {es_active}"
-            obs_during = {"action": "OBSERVE", "symbol": "", "confidence": 65, "_session_ctx": wed_morning}
+            assert 235 <= es_active["cooldown_remaining_seconds"] <= 241, f"Bad default buffer cooldown: {es_active}"
+
+            # 1) LLM lengthening cooldown in chop via OBSERVE + cooldown_seconds=900
+            obs_during = {
+                "action": "OBSERVE",
+                "symbol": "",
+                "confidence": 65,
+                "cooldown_seconds": 900,
+                "_session_ctx": wed_morning,
+            }
             await rm.process_decision(obs_during)
+            assert rm.post_trade_cooldown_seconds == 900.0, f"LLM cooldown override failed: {rm.post_trade_cooldown_seconds}"
             assert any("COOLDOWN_ACTIVE:" in b for b in obs_during["risk_controls"]["block_reasons"])
 
-            rm.last_trade_closed_time = _t.time() - 1250.0  # > 20 mins elapsed
+            # 2) Sub-minute anti-double-fill safety floor (<60s elapsed stays protected even if cooldown_seconds=0)
+            rm.last_trade_closed_time = _t.time() - 15.0
+            early_waive = {
+                "action": "ENTER_PUT",
+                "symbol": "OPT:NIFTY:25600PE",
+                "lots": 1,
+                "confidence": 91,
+                "direction_confidence": 91,
+                "setup_confidence": 91,
+                "entry_confidence": 91,
+                "cooldown_seconds": 0,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 1.0,
+                "factor_audit": scorecard,
+            }
+            await rm.process_decision(early_waive)
+            assert early_waive["risk_controls"]["execution_authorized"] is False
+            assert any("COOLDOWN_ACTIVE:" in b for b in early_waive["risk_controls"]["block_reasons"])
+
+            # 3) LLM situational cooldown waiver once >=60s elapsed AND trade #4 of 5 allowed
+            rm.last_trade_closed_time = _t.time() - 90.0
+            rm.daily_trades_count = 3
+            waive_entry = {
+                "action": "ENTER_PUT",
+                "symbol": "OPT:NIFTY:25600PE",
+                "lots": 1,
+                "confidence": 91,
+                "direction_confidence": 91,
+                "setup_confidence": 91,
+                "entry_confidence": 91,
+                "cooldown_seconds": 0,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 1.0,
+                "_short_term": {
+                    "late_put_chase": False,
+                    "late_call_chase": False,
+                    "runway_to_vwap_pts": -10.0,
+                    "momentum_5m_pts": -25.0,
+                    "momentum_15m_pts": -30.0,
+                },
+                "_quant_intel": {
+                    "gap_type": "FLAT",
+                    "gamma_regime": "SHORT_GAMMA_ACCELERATOR",
+                    "pin_risk": "LOW",
+                    "orb_state": "BELOW_ORB_LOW",
+                },
+                "_orderflow": {"delta_nifty_cvd_1m": -5000},
+                "factor_audit": scorecard,
+            }
+            assert await rm.process_decision(waive_entry) is True
+            assert rm.daily_trades_count == 4, f"Expected 4th daily trade permitted, got {rm.daily_trades_count}"
+
+            # 4) Verify 5th cap enforced at 5/5 (not 3/3)
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await rm.paper_trader.hydrate_from_redis()
+            rm.daily_trades_count = 5
+            rm.last_trade_closed_time = 0.0
+            cap_blocked = dict(waive_entry)
+            cap_blocked["risk_controls"] = {}
+            await rm.process_decision(cap_blocked)
+            assert cap_blocked["risk_controls"]["execution_authorized"] is False
+            assert "MAX_DAILY_TRADES:5/5" in cap_blocked["risk_controls"]["block_reasons"]
+            rm.daily_trades_count = 1
+
+            # 5) Elapsed expiry clears stale COOLDOWN_ACTIVE badge
+            rm.post_trade_cooldown_seconds = 600.0
+            rm.last_trade_closed_time = _t.time() - 650.0
             es_expired = await rm.sync_execution_state()
             assert es_expired["cooldown_remaining_seconds"] == 0, f"Cooldown did not expire: {es_expired}"
             obs_after = {
@@ -550,10 +650,10 @@ def run_offline_unit_checks():
                 "action": "ENTER_PUT",
                 "symbol": "OPT:NIFTY:25600PE",
                 "lots": 1,
-                "confidence": 86,
-                "direction_confidence": 86,
-                "setup_confidence": 86,
-                "entry_confidence": 86,
+                "confidence": 91,
+                "direction_confidence": 91,
+                "setup_confidence": 91,
+                "entry_confidence": 91,
                 "_session_ctx": wed_morning,
                 "_data_age_seconds": 1.0,
                 "_short_term": {"late_put_chase": True, "late_call_chase": False},
@@ -566,40 +666,1114 @@ def run_offline_unit_checks():
             await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25950.0})
             await redis_db.set_json("LTP:OPT:NIFTY:25950CE", {"ltp": 65.0, "bid": 64.8, "ask": 65.2})
             await redis_db.set_json("LTP:OPT:NIFTY:25900CE", {"ltp": 115.0, "bid": 114.6, "ask": 115.0})
+            await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 155.0, "bid": 154.6, "ask": 155.0})
+            bullish_scorecard = {"summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 85.0, "dominant_bias": "BULLISH", "critical_failures": 0}}
             dte_scalp_entry = {
                 "action": "ENTER_CALL",
                 "setup": "SCALP_BOUNCE_CALL",
                 "symbol": "OPT:NIFTY:25950CE",
                 "lots": 1,
-                "confidence": 86,
-                "direction_confidence": 86,
-                "setup_confidence": 86,
-                "entry_confidence": 86,
+                "confidence": 91,
+                "direction_confidence": 91,
+                "setup_confidence": 91,
+                "entry_confidence": 91,
                 "_session_ctx": wed_morning,
                 "_data_age_seconds": 1.0,
                 "_dte": 0.25,
                 "_short_term": st_rev,
-                "factor_audit": scorecard,
+                "_orderflow": {"delta_nifty_cvd_1m": 4500},
+                "factor_audit": bullish_scorecard,
             }
             assert await rm.process_decision(dte_scalp_entry) is True
-            assert dte_scalp_entry["symbol"] == "OPT:NIFTY:25900CE", f"Expected 1-strike ITM upgrade, got {dte_scalp_entry['symbol']}"
-            pos_itm = (await redis_db.get_json("PAPER_POSITIONS") or {}).get("OPT:NIFTY:25900CE") or {}
+            assert dte_scalp_entry["symbol"] in ("OPT:NIFTY:25850CE", "OPT:NIFTY:25900CE"), f"Expected Deep ITM (1-2 strike) upgrade, got {dte_scalp_entry['symbol']}"
+            pos_itm = (await redis_db.get_json("PAPER_POSITIONS") or {}).get(dte_scalp_entry["symbol"]) or {}
             assert pos_itm.get("is_expiry_dte") is True and pos_itm.get("is_scalp") is True
-            print("  Quant RAG direction-isolation, ANTI_LATE_CHASE veto, and 0-DTE 1-strike ITM upgrade verified cleanly")
+            print(f"  Quant RAG direction-isolation, ANTI_LATE_CHASE veto, and 0-DTE Deep ITM upgrade ({dte_scalp_entry['symbol']}) verified cleanly")
+
+            # --- Phase A/B/C Production Regression & Groww v1 Execution Suite ---
+            # 1) OrderflowEngine daily IST rollover reset + L1 Lee-Ready aggressor classification
+            await redis_db.set_json("METRIC:CVD:NIFTY50", {"cvd": 888888, "date": "2020-01-01"})
+            await redis_db.set_json("PREV_TICK:FUT:NIFTY:CURR", {"ltp": 25700.0, "volume": 1000000, "trade_date": "2020-01-01", "source": "upstox_ws"})
+            oe_roll = OrderflowEngine()
+            await oe_roll.process_tick({
+                "symbol": "FUT:NIFTY:CURR",
+                "ltp": 25700.0,
+                "volume": 12000,
+                "bid_ask": {"depth": [{"bidP": 25699.0, "bidQ": 100, "askP": 25700.0, "askQ": 100}]},
+                "source": "upstox_ws",
+            })
+            cvd_rolled = await redis_db.get_json("METRIC:CVD:NIFTY50") or {}
+            assert cvd_rolled.get("date") != "2020-01-01" and abs(int(cvd_rolled.get("cvd", 0))) < 50000, f"CVD rollover failed: {cvd_rolled}"
+            assert oe_roll._classify_aggressor(25700.0, 25700.0, {"bid_ask": {"depth": [{"bidP": 25699.0, "askP": 25700.0}]}}) == 1
+            assert oe_roll._classify_aggressor(25699.0, 25699.0, {"bid_ask": {"depth": [{"bidP": 25699.0, "askP": 25700.0}]}}) == -1
+
+            # 2) Multi-Regime Super-Quant Technicals (ORB, Gap, ATR, RSI, ADX, HH/HL) & 32-Factor Participation Floor
+            orb_1m_bars = []
+            for i in range(90):
+                ts_i = base_ts + i * 60
+                if i < 15:
+                    o = 25820.0 + (i % 3) * 2.0
+                    h = 25840.0
+                    low_b = 25800.0
+                    c = o + 2.0
+                else:
+                    o = 25840.0 + ((i - 15) * 2.0)
+                    h = o + 3.0
+                    low_b = o - 1.0
+                    c = o + 2.0
+                orb_1m_bars.append({"timestamp": ts_i, "open": o, "high": h, "low": low_b, "close": c, "volume": 10000})
+            st_orb = compute_short_term_technicals(orb_1m_bars, spot=25992.0, vwap=25860.0, prev_close=25720.0, vix_ltp=15.0)
+            assert st_orb["atr_5m_pts"] > 0 and st_orb["rsi14_5m"] > 50 and st_orb["adx14_5m"] >= 0
+            assert st_orb["orb_state"] == "ABOVE_ORB_HIGH" and st_orb["gap_type"] == "GAP_UP_AND_GO", f"Unexpected ORB/Gap: {st_orb}"
+            assert st_orb["market_structure"] == "HH_HL_UPTREND", f"Unexpected structure: {st_orb}"
+
+            # Participation floor check: 2 directional vs 30 neutral must NOT inflate to 100% alignment
+            weak_state = {
+                "is_market_open": True,
+                "indices": {
+                    "NIFTY50": {"ltp": 25800.0, "vwap": 25800.0, "day_change_pct": 0.0, "futures_ltp": 25810.0, "futures_premium": 10.0, "short_term": {}},
+                    "BANKNIFTY": {"ltp": 63500.0, "vwap": 63500.0, "day_change_pct": 0.0, "futures_ltp": 63550.0, "futures_premium": 50.0, "short_term": {}},
+                    "NIFTYIT": {"ltp": 40000.0, "day_change_pct": 0.0},
+                    "INDIAVIX": {"ltp": 15.0, "pct_change": 0.0},
+                },
+                "orderflow": {"NIFTY_PCR": 1.0, "BANKNIFTY_PCR": 1.0, "NIFTY_CVD": -2500, "delta_nifty_cvd_1m": -300, "AD_RATIO": 1.0, "AD_ADVANCES": 25, "AD_DECLINES": 25},
+                "options_data": {"NIFTY_GEX": 0.0, "NIFTY_MAXPAIN": 25800, "chain": {"NIFTY": {}}},
+                "heavyweights": {},
+                "macro": {"GIFT_NIFTY": 25800.0, "DXY": 100.0, "CRUDE": 70.0, "BOND_10Y": 4.0},
+                "institutional": {"fii_net_crores": 0.0, "dii_net_crores": 0.0},
+                "prev_ohlc": {"NIFTY50": {"pdh": 25950.0, "pdl": 25650.0}},
+                "indian_news": [],
+                "breaking_news": [],
+            }
+            weak_audit = compute_32_factor_audit(weak_state)
+            weak_sm = weak_audit.get("summary_metrics") or {}
+            assert weak_sm.get("net_alignment_pct", 100.0) <= 50.0, f"Participation floor failed: {weak_sm}"
+
+            # 3) LLMClient Direction-Action Conflict Guardrail
+            lc_guard = LLMClient()
+            bad_dir_dec = {
+                "action": "ENTER_PUT",
+                "direction": "BULLISH",
+                "symbol": "OPT:NIFTY:25600PE",
+                "confidence": 92,
+                "entry_confidence": 92,
+                "lots": 1,
+                "reason": "Contradictory direction test",
+            }
+            checked_dec = lc_guard._enforce_contract1(bad_dir_dec, session_ctx=wed_morning, has_open_position=False)
+            assert checked_dec["action"] == "OBSERVE" and checked_dec.get("blocked_action") == "ENTER_PUT"
+            assert any("DIRECTION_ACTION_CONFLICT" in r for r in checked_dec["risk_controls"]["block_reasons"])
+
+            cd_parsed = lc_guard._parse_json('{"decision":{"action":"OBSERVE","cooldown_seconds":4200,"reason":"Chop"}}')
+            assert cd_parsed and cd_parsed.get("cooldown_seconds") == 4200
+            cd_enforced = lc_guard._enforce_contract1(cd_parsed, session_ctx=wed_morning, has_open_position=False)
+            assert cd_enforced.get("cooldown_seconds") == 1800 and cd_enforced["risk_controls"]["llm_cooldown_seconds"] == 1800
+
+            # 4) RiskManager Dynamic SL/TSL, Insufficient Capital Veto, Partial Scale-Out & Consecutive Loss Halt
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await rm.paper_trader.hydrate_from_redis()
+            rm.last_trade_closed_time = 0.0
+            rm.daily_trades_count = 0
+            rm.consecutive_losses = 0
+            rm.is_halted = False
+            db_mod.set_setting("PAPER_FUNDS", "2000.0")
+            await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 150.0, "bid": 149.8, "ask": 150.2})
+            low_cap_dec = {
+                "action": "ENTER_CALL",
+                "symbol": "OPT:NIFTY:25850CE",
+                "lots": 1,
+                "confidence": 90,
+                "entry_confidence": 90,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 1.0,
+                "factor_audit": scorecard,
+            }
+            await rm.process_decision(low_cap_dec)
+            assert low_cap_dec["risk_controls"]["execution_authorized"] is False
+            assert low_cap_dec["risk_controls"]["max_lots_permitted"] == 0
+            assert "INSUFFICIENT_CAPITAL" in low_cap_dec["risk_controls"]["block_reasons"]
+            db_mod.set_setting("PAPER_FUNDS", "100000.0")
+
+            sl_nifty = RiskManager.compute_dynamic_sl_distance(150.0, 0.5, atr_5m_pts=20.0, tight_mode=False)
+            sl_tight = RiskManager.compute_dynamic_sl_distance(150.0, 0.5, atr_5m_pts=20.0, tight_mode=True)
+            assert 8.0 <= sl_tight <= sl_nifty <= 65.0
+
+            # Multi-lot Partial Profit Scale-Out check (2 lots -> sells 1 lot & locks breakeven)
+            await redis_db.set_json(
+                "PAPER_POSITIONS",
+                {
+                    "OPT:NIFTY:25850CE": {
+                        "net_qty": 130,
+                        "avg_price": 150.0,
+                        "entry_time": time.time() - 60.0,
+                        "highest_price": 195.0,
+                        "is_expiry_dte": False,
+                        "is_scalp": False,
+                    }
+                },
+            )
+            await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 195.0, "bid": 194.8, "ask": 195.2})
+            await rm.paper_trader.hydrate_from_redis()
+            scale_cmd = await rm._evaluate_position_risk_rules(rm.paper_trader.open_positions, wed_morning)
+            assert scale_cmd and scale_cmd.get("_partial_tp") is True and scale_cmd.get("_exact_exit_qty") == 65, f"Bad scale-out cmd: {scale_cmd}"
+            assert await rm.process_decision(scale_cmd) is True
+            rem_pos = (await redis_db.get_json("PAPER_POSITIONS") or {}).get("OPT:NIFTY:25850CE") or {}
+            assert int(rem_pos.get("net_qty", 0)) == 65, f"Expected 1 runner lot remaining, got {rem_pos}"
+
+            # Consecutive loss circuit-breaker halt (>=3 losing full closes)
+            for idx_loss in range(3):
+                await redis_db.set_json("PAPER_POSITIONS", {"OPT:NIFTY:25850CE": {"net_qty": 65, "avg_price": 160.0}})
+                await rm.paper_trader.hydrate_from_redis()
+                await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 130.0, "bid": 129.8, "ask": 130.2})
+                await rm.process_decision({"action": "SELL", "symbol": "OPT:NIFTY:25850CE", "qty": 65, "confidence": 100, "reason": f"Loss {idx_loss + 1}"})
+                rm.last_trade_closed_time = 0.0
+            assert rm.consecutive_losses == 3 and rm.is_halted is True, f"Expected consecutive-loss halt, got losses={rm.consecutive_losses}, halted={rm.is_halted}"
+
+            # 5) Groww-Only LIVE API (Checksum, Auto-Reauth, SL Place/Modify, Order List, MKT_LMT, External Close & Manual SL/TP Controls)
+            sample_csv = (
+                "exchange,segment,trading_symbol,underlying_symbol,expiry_date,strike_price,instrument_type,lot_size,freeze_quantity,tick_size,buy_allowed,sell_allowed\n"
+                "NSE,FNO,NIFTY04DEC2625800CE,NIFTY,2099-12-31,25800,CE,65,1801,0.05,1,1\n"
+                "NSE,FNO,BANKNIFTY26DEC51000PE,BANKNIFTY,2099-12-31,51000,PE,30,601,0.05,1,1\n"
+                "NSE,CASH,RELIANCE,RELIANCE,,,,1,100000,0.05,1,1\n"
+            )
+            groww_calls = []
+            mock_state = {
+                "token_seq": 0,
+                "active_token": "groww-session-jwt",
+                "force_401_once": False,
+                "positions_error": False,
+                "order_create_reject": False,
+                "order_create_failure_json": False,
+                "modify_reject": False,
+                "partial_fill_qty": None,
+                "slice_prices": [],
+                "broker_positions": [{"trading_symbol": "NIFTY04DEC2625800CE", "quantity": 65, "net_price": 152.5, "realised_pnl": 0.0, "product": "MIS", "segment": "FNO"}],
+                "unfilled_mkt_lmt": False,
+                "open_orders": [],
+                "day_orders": [],
+                "order_fill_map": {},
+                "sl_create_payloads": [],
+                "order_create_payloads": [],
+                "modified_triggers": [],
+                "cancelled_ids": [],
+            }
+
+            def _groww_handler(request: httpx.Request) -> httpx.Response:
+                groww_calls.append((request.method, request.url.path, request.headers.get("X-API-VERSION")))
+                if request.url.path == "/v1/token/api/access":
+                    body = json.loads(request.content.decode())
+                    expected = hashlib.sha256(("test-groww-secret" + body["timestamp"]).encode()).hexdigest()
+                    assert body["checksum"] == expected and body["key_type"] == "approval"
+                    mock_state["token_seq"] += 1
+                    tok = "groww-session-jwt" if mock_state["token_seq"] == 1 else f"groww-refreshed-jwt-{mock_state['token_seq']}"
+                    mock_state["active_token"] = tok
+                    return httpx.Response(200, json={"status": "SUCCESS", "payload": {"token": tok}})
+
+                if request.url.path == "/v1/margins/detail/user":
+                    if mock_state["force_401_once"]:
+                        mock_state["force_401_once"] = False
+                        return httpx.Response(401, json={"status": "ERROR", "message": "Token expired"})
+                    assert request.headers.get("Authorization") == f"Bearer {mock_state['active_token']}"
+                    return httpx.Response(200, json={
+                        "status": "SUCCESS",
+                        "payload": {"clear_cash": 125000.0, "fno_margin_details": {"option_buy_balance_available": 120000.0}},
+                    })
+
+                if request.url.path == "/v1/order/create":
+                    if mock_state["order_create_reject"]:
+                        return httpx.Response(400, json={"status": "FAILURE", "error": {"code": "GA006", "message": "Insufficient margin / DPR breach"}})
+                    if mock_state.get("order_create_failure_json"):
+                        return httpx.Response(200, json={"status": "FAILURE", "error": {"code": "GA001", "message": "Invalid freeze lot"}})
+                    body = json.loads(request.content.decode())
+                    ref_id_v = str(body.get("order_reference_id") or "")
+                    assert 8 <= len(ref_id_v) <= 20 and ref_id_v.count("-") <= 2, f"Invalid Groww order_reference_id: {ref_id_v}"
+                    mock_state["order_create_payloads"].append(body)
+                    if body.get("order_type") == "SL":
+                        if body.get("transaction_type") == "SELL":
+                            assert body["price"] <= body["trigger_price"], f"Invalid SELL SL limit > trigger: {body}"
+                        else:
+                            assert body["price"] >= body["trigger_price"], f"Invalid BUY SL limit < trigger: {body}"
+                        mock_state["sl_create_payloads"].append(body)
+                    slice_id = f"GRW-{len(groww_calls)}-{body['quantity']}"
+                    if body.get("order_type") == "SL":
+                        ord_obj = {
+                            "groww_order_id": slice_id,
+                            "trading_symbol": body["trading_symbol"],
+                            "order_status": "TRIGGER_PENDING",
+                            "order_type": "SL",
+                            "transaction_type": body["transaction_type"],
+                            "quantity": body["quantity"],
+                            "filled_quantity": 0,
+                            "remaining_quantity": body["quantity"],
+                            "trigger_price": body.get("trigger_price", 0),
+                            "price": body.get("price", 0),
+                            "average_fill_price": 0.0,
+                        }
+                        mock_state["open_orders"].append(ord_obj)
+                        mock_state["day_orders"].append(ord_obj)
+                        return httpx.Response(200, json={"status": "SUCCESS", "payload": {"groww_order_id": slice_id, "order_status": "TRIGGER_PENDING"}})
+                    fill_px = mock_state["slice_prices"].pop(0) if mock_state["slice_prices"] else 152.5
+                    fill_q = mock_state["partial_fill_qty"] if mock_state["partial_fill_qty"] is not None else body["quantity"]
+                    status = "OPEN" if (mock_state["unfilled_mkt_lmt"] or fill_q < body["quantity"]) else "EXECUTED"
+                    mock_state["order_fill_map"][slice_id] = (fill_px, fill_q, "EXECUTED" if not mock_state["unfilled_mkt_lmt"] and fill_q == body["quantity"] else "CANCELLED")
+                    return httpx.Response(200, json={"status": "SUCCESS", "payload": {"groww_order_id": slice_id, "order_status": status}})
+
+                if request.url.path == "/v1/order/modify":
+                    if mock_state["modify_reject"]:
+                        return httpx.Response(400, json={"status": "FAILURE", "error": {"code": "GA006", "message": "Order already triggered/executed"}})
+                    body = json.loads(request.content.decode())
+                    assert "validity" not in body, f"/v1/order/modify must follow Groww schema without validity field: {body}"
+                    if body.get("order_type") == "SL":
+                        assert body.get("price", 0) <= body.get("trigger_price", 0), f"Invalid modify SELL SL limit > trigger: {body}"
+                    mock_state["modified_triggers"].append((body["groww_order_id"], body.get("trigger_price"), body.get("quantity")))
+                    return httpx.Response(200, json={"status": "SUCCESS", "payload": {"groww_order_id": body["groww_order_id"], "order_status": "OPEN"}})
+
+                if request.url.path == "/v1/order/cancel":
+                    body = json.loads(request.content.decode())
+                    cid = body.get("groww_order_id")
+                    mock_state["cancelled_ids"].append(cid)
+                    mock_state["open_orders"] = [o for o in mock_state["open_orders"] if o["groww_order_id"] != cid]
+                    for o in mock_state["day_orders"]:
+                        if o.get("groww_order_id") == cid:
+                            o["order_status"] = "CANCELLED"
+                    return httpx.Response(200, json={"status": "SUCCESS", "payload": {"groww_order_id": cid}})
+
+                if request.url.path.startswith("/v1/order/detail/"):
+                    oid = request.url.path.split("/")[-1]
+                    if mock_state["unfilled_mkt_lmt"]:
+                        return httpx.Response(200, json={"status": "SUCCESS", "payload": {"groww_order_id": oid, "order_status": "CANCELLED", "average_fill_price": 0.0, "filled_quantity": 0}})
+                    for o in mock_state["day_orders"]:
+                        if o.get("groww_order_id") == oid:
+                            return httpx.Response(200, json={"status": "SUCCESS", "payload": o})
+                    if oid in mock_state["order_fill_map"]:
+                        px_v, q_v, st_v = mock_state["order_fill_map"][oid]
+                        return httpx.Response(200, json={"status": "SUCCESS", "payload": {"groww_order_id": oid, "order_status": st_v, "average_fill_price": px_v, "filled_quantity": q_v}})
+                    qty_from_id = int(oid.split("-")[-1]) if oid.split("-")[-1].isdigit() else 65
+                    return httpx.Response(200, json={"status": "SUCCESS", "payload": {"order_status": "EXECUTED", "average_fill_price": 152.5, "filled_quantity": qty_from_id}})
+
+                if request.url.path == "/v1/order/list":
+                    return httpx.Response(200, json={"status": "SUCCESS", "payload": {"order_list": mock_state["open_orders"] + mock_state["day_orders"]}})
+
+                if request.url.path == "/v1/positions/user":
+                    if mock_state["positions_error"]:
+                        return httpx.Response(503, json={"status": "ERROR"})
+                    return httpx.Response(200, json={"status": "SUCCESS", "payload": {"positions": mock_state["broker_positions"]}})
+
+                return httpx.Response(404, json={"status": "ERROR"})
+
+            gr = GrowwRouter()
+            gr.api_key = "test-groww-api-key"
+            gr.api_secret = "test-groww-secret"
+            await gr.client.aclose()
+            gr.client = httpx.AsyncClient(base_url=gr.base_url, transport=httpx.MockTransport(_groww_handler), timeout=5.0)
+            orig_async_client = httpx.AsyncClient
+
+            class _CsvClient:
+                def __init__(self, *a, **kw):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *a):
+                    pass
+                async def get(self, url, **kw):
+                    return httpx.Response(200, text=sample_csv)
+
+            try:
+                httpx.AsyncClient = _CsvClient
+                loaded_cnt = await gr.load_instruments(force=True)
+                assert loaded_cnt >= 2, f"Expected >=2 Groww instruments loaded, got {loaded_cnt}"
+            finally:
+                httpx.AsyncClient = orig_async_client
+
+            assert await gr.login() is True and gr.session_token == "groww-session-jwt"
+            assert gr.map_broker_to_internal("NIFTY04DEC2625800CE") == "OPT:NIFTY:25800CE"
+
+            # Verify automatic 401 token refresh inside get_margins()
+            mock_state["force_401_once"] = True
+            margins = await gr.get_margins()
+            assert margins["option_buy_balance_available"] == 120000.0
+            assert gr.session_token.startswith("groww-refreshed-jwt-"), f"Expected 401 auto-reauth token, got {gr.session_token}"
+
+            pos_broker = await gr.get_positions(segment="FNO")
+            assert pos_broker is not None and pos_broker["OPT:NIFTY:25800CE"]["net_qty"] == 65
+
+            # Freeze-qty slicing under Groww CSV exclusive cap (NIFTY freeze=1801 -> max legal slice 1755 = 27*65; 3510 = 1755@150 + 1755@155 -> 152.5)
+            mock_state["slice_prices"] = [150.0, 155.0]
+            ord_id = await gr.place_order("OPT:NIFTY:25800CE", 3510, "BUY", "MKT")
+            create_calls = [c for c in groww_calls if c[1] == "/v1/order/create"]
+            assert ord_id and len(create_calls) == 2 and all(c[2] == "1.0" for c in create_calls), f"Groww freeze slicing/headers failed: {groww_calls}"
+            assert all(p["quantity"] == 1755 for p in mock_state["order_create_payloads"][-2:]), f"Expected legal 1755 NIFTY slice (<1801), got {mock_state['order_create_payloads'][-2:]}"
+            assert gr.last_order_meta[ord_id]["fill_price"] == 152.5 and gr.last_order_meta[ord_id]["filled_qty"] == 3510
+
+            # BANKNIFTY freeze=601 -> max legal slice 600 (20 lots * 30), never sends invalid 601 qty!
+            bn_slice_chk = GrowwRouter._max_legal_slice_qty({"lot_size": 30, "freeze_quantity": 601})
+            assert bn_slice_chk == 600, f"Expected BANKNIFTY max legal slice 600 (<601), got {bn_slice_chk}"
+
+            # Offline weekly/monthly compact NSE symbol fallback (`NIFTY26D0825600PE` weekly vs `NIFTY26DEC25600PE` monthly)
+            await redis_db.set_json("SYSTEM:EXPIRY:NIFTY", {"expiry_date": "2026-12-08"})
+            wk_meta = await gr.resolve_instrument("OPT:NIFTY:25600PE")
+            assert wk_meta["trading_symbol"] == "NIFTY26D0825600PE", f"Expected NIFTY26D0825600PE weekly format, got {wk_meta}"
+            await redis_db.set_json("SYSTEM:EXPIRY:NIFTY", {"expiry_date": "2026-12-29"})
+            mo_meta = await gr.resolve_instrument("OPT:NIFTY:25600PE")
+            assert mo_meta["trading_symbol"] == "NIFTY26DEC25600PE", f"Expected NIFTY26DEC25600PE monthly format, got {mo_meta}"
+
+            # Partial fill MKT_LMT stops immediately after slice 1 instead of chasing slice 2
+            mock_state["partial_fill_qty"] = 910
+            creates_before_pf = len([c for c in groww_calls if c[1] == "/v1/order/create"])
+            pf_id = await gr.place_order("OPT:NIFTY:25800CE", 3510, "BUY", "MKT_LMT", price=155.0)
+            creates_after_pf = len([c for c in groww_calls if c[1] == "/v1/order/create"])
+            assert pf_id and creates_after_pf == creates_before_pf + 1 and gr.last_order_meta[pf_id]["filled_qty"] == 910
+            mock_state["partial_fill_qty"] = None
+
+            # Broker 400 & HTTP-200 FAILURE JSON rejection must both cleanly return None
+            mock_state["order_create_reject"] = True
+            assert await gr.place_order("OPT:NIFTY:25800CE", 65, "BUY", "MKT") is None
+            mock_state["order_create_reject"] = False
+            mock_state["order_create_failure_json"] = True
+            assert await gr.place_order("OPT:NIFTY:25800CE", 65, "BUY", "MKT") is None
+            mock_state["order_create_failure_json"] = False
+
+            # Unfilled MKT_LMT cap cancels cleanly & returns None (never creates phantom position)
+            mock_state["unfilled_mkt_lmt"] = True
+            unfilled_id = await gr.place_order("OPT:NIFTY:25800CE", 65, "BUY", "MKT_LMT", price=145.0)
+            assert unfilled_id is None, f"Unfilled MKT_LMT should return None, got {unfilled_id}"
+            mock_state["unfilled_mkt_lmt"] = False
+
+            # Multi-slice Resting SL placement (2405 = 1755 + 650) + modify (without validity) + cancel-before-exit lifecycle
+            sl_slices = await gr.place_sl_order("OPT:NIFTY:25800CE", 2405, trigger_price=125.13, side="SELL")
+            assert len(sl_slices) == 2 and sl_slices[0]["qty"] == 1755 and sl_slices[1]["qty"] == 650 and sl_slices[0]["trigger_price"] == 125.15, f"Multi-slice SL failed: {sl_slices}"
+            assert await gr.modify_order(sl_slices[0]["order_id"], segment="FNO", quantity=1755, trigger_price=140.22) is True
+            assert mock_state["modified_triggers"][-1][1] == 140.2
+            assert await gr.cancel_symbol_exit_orders("OPT:NIFTY:25800CE") >= 2
+
+            # Hot-reload check: simulate user updating GROWW_API_KEY in .env cleanly in memory
+            import core.config as _cfg_mod
+            orig_env_key = os.environ.get("GROWW_API_KEY")
+            orig_cfg_load = _cfg_mod.load_dotenv
+            try:
+                gr_hot = GrowwRouter()
+                os.environ["GROWW_API_KEY"] = "hot-reloaded-groww-jwt"
+                _cfg_mod.load_dotenv = lambda *a, **kw: True
+                gr_hot.sync_credentials_from_env()
+                assert gr_hot.api_key == "hot-reloaded-groww-jwt", f"Expected hot-reloaded key, got {gr_hot.api_key}"
+                await gr_hot.shutdown()
+            finally:
+                _cfg_mod.load_dotenv = orig_cfg_load
+                if orig_env_key is None:
+                    os.environ.pop("GROWW_API_KEY", None)
+                else:
+                    os.environ["GROWW_API_KEY"] = orig_env_key
+                settings.reload_groww_env()
+
+            # LIVE RiskManager autonomous parity: sync positions, TSL broker modify, modify-race naked-short guard, 2-lot partial TP, external close & drift veto
+            live_parity_rm = RiskManager(mode="PAPER")
+            live_parity_rm.mode = "LIVE"
+            live_parity_rm.groww_router = gr
+            live_parity_rm.is_halted = False
+            synced = await live_parity_rm._sync_live_positions_from_broker(force=True)
+            assert "OPT:NIFTY:25800CE" in synced and synced["OPT:NIFTY:25800CE"]["avg_price"] == 152.5
+
+            # Transient 503 on get_positions must preserve cached LIVE_POSITIONS (never false external exit)
+            mock_state["positions_error"] = True
+            preserved = await live_parity_rm._sync_live_positions_from_broker(force=True)
+            assert "OPT:NIFTY:25800CE" in preserved, f"Transient broker error wiped cached position: {preserved}"
+            mock_state["positions_error"] = False
+
+            # Autonomous Broker SL Arming + TSL Ratchet -> POST /v1/order/modify + Race Safety when SL already triggered on Groww
+            await redis_db.set_json("LTP:OPT:NIFTY:25800CE", {"ltp": 160.0, "bid": 159.8, "ask": 160.2})
+            assert await live_parity_rm._sync_broker_sl_order("OPT:NIFTY:25800CE", synced["OPT:NIFTY:25800CE"], 65, target_sl=128.0) is True
+            live_parity_rm._last_sl_modify_ts["OPT:NIFTY:25800CE"] = 0.0
+            synced["OPT:NIFTY:25800CE"]["current_ltp"] = 185.0
+            assert await live_parity_rm._sync_broker_sl_order("OPT:NIFTY:25800CE", synced["OPT:NIFTY:25800CE"], 65, target_sl=155.0) is True
+            assert mock_state["modified_triggers"][-1][1] == 155.0
+
+            # Modify race condition: Groww rejects /modify because SL already filled and position is now flat -> MUST NOT re-place naked short SL!
+            mock_state["modify_reject"] = True
+            mock_state["broker_positions"] = []
+            sl_count_before_race = len(mock_state["sl_create_payloads"])
+            live_parity_rm._last_sl_modify_ts["OPT:NIFTY:25800CE"] = 0.0
+            race_res = await live_parity_rm._sync_broker_sl_order("OPT:NIFTY:25800CE", synced["OPT:NIFTY:25800CE"], 65, target_sl=160.0)
+            assert race_res is False and len(mock_state["sl_create_payloads"]) == sl_count_before_race, "Race condition placed a duplicate SL when position already flat!"
+            mock_state["modify_reject"] = False
+            mock_state["broker_positions"] = [{"trading_symbol": "NIFTY04DEC2625800CE", "quantity": 65, "net_price": 152.5, "realised_pnl": 0.0, "product": "MIS", "segment": "FNO"}]
+
+            # Autonomous AI HOLD tightening-only update check + Target Profit (TP) auto exit rule
+            await redis_db.set_json("LIVE_POSITIONS", synced)
+            await live_parity_rm.process_decision({"action": "HOLD", "symbol": "OPT:NIFTY:25800CE", "stop_loss": 142.0, "_session_ctx": wed_morning})
+            await live_parity_rm.process_decision({"action": "HOLD", "symbol": "OPT:NIFTY:25800CE", "stop_loss": 120.0, "take_profit": 190.0, "_session_ctx": wed_morning})
+            after_ai_hold = (await redis_db.get_json("LIVE_POSITIONS") or {})["OPT:NIFTY:25800CE"]
+            assert after_ai_hold["custom_stop_loss"] == 142.0 and after_ai_hold["take_profit"] == 190.0, f"AI HOLD autonomous update failed: {after_ai_hold}"
+
+            await redis_db.set_json("LTP:OPT:NIFTY:25800CE", {"ltp": 192.0, "bid": 191.5, "ask": 192.0})
+            tp_cmd = await live_parity_rm._evaluate_position_risk_rules({"OPT:NIFTY:25800CE": after_ai_hold}, wed_morning)
+            assert tp_cmd and "Target Profit (TP) Hit" in tp_cmd["reason"], f"Expected TP hit command: {tp_cmd}"
+
+            # External broker SL/app close reconciliation check
+            mock_state["broker_positions"] = []
+            mock_state["day_orders"] = [{
+                "groww_order_id": "EXT-SL-999",
+                "trading_symbol": "NIFTY04DEC2625800CE",
+                "order_status": "EXECUTED",
+                "transaction_type": "SELL",
+                "quantity": 65,
+                "filled_quantity": 65,
+                "average_fill_price": 172.5,
+                "remark": "Triggered SL",
+            }]
+            reconciled = await live_parity_rm._sync_live_positions_from_broker(force=True)
+            assert reconciled == {} and round(live_parity_rm.daily_pnl, 2) == 1300.0, f"External close PnL reconciliation failed: {live_parity_rm.daily_pnl}"
+
+            # Full Autonomous LIVE 2-lot lifecycle: Auto BUY MKT_LMT -> Auto SL Armed -> Partial TP Scale-Out (re-arms 1 lot SL) -> Full Runner Exit
+            mock_state["broker_positions"] = [{"trading_symbol": "NIFTY04DEC2625800CE", "quantity": 130, "net_price": 152.5, "realised_pnl": 0.0, "product": "MIS", "segment": "FNO"}]
+            live_parity_rm.last_trade_closed_time = 0.0
+            live_parity_rm.daily_trades_count = 0
+            live_parity_rm.consecutive_losses = 0
+            await redis_db.set_json("LIVE_POSITIONS", {})
+            await redis_db.set_json("LTP:OPT:NIFTY:25800CE", {"ltp": 152.5, "bid": 152.2, "ask": 152.6})
+            auto_buy_dec = {
+                "action": "ENTER_CALL",
+                "symbol": "OPT:NIFTY:25800CE",
+                "lots": 2,
+                "confidence": 92,
+                "entry_confidence": 92,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 1.0,
+                "factor_audit": scorecard,
+            }
+            assert await live_parity_rm.process_decision(auto_buy_dec) is True
+            pos_2lot = (await redis_db.get_json("LIVE_POSITIONS") or {}).get("OPT:NIFTY:25800CE") or {}
+            assert pos_2lot.get("net_qty") == 130 and pos_2lot.get("broker_sl_slices"), f"Auto LIVE BUY did not arm resting Groww SL: {pos_2lot}"
+            await redis_db.set_json("LTP:OPT:NIFTY:25800CE", {"ltp": 195.0, "bid": 194.8, "ask": 195.2})
+            partial_live_cmd = await live_parity_rm._evaluate_position_risk_rules({"OPT:NIFTY:25800CE": pos_2lot}, wed_morning)
+            assert partial_live_cmd and partial_live_cmd.get("_partial_tp") is True
+            assert await live_parity_rm.process_decision(partial_live_cmd) is True
+            runner_pos = (await redis_db.get_json("LIVE_POSITIONS") or {}).get("OPT:NIFTY:25800CE") or {}
+            assert runner_pos.get("net_qty") == 65 and runner_pos.get("broker_sl_slices"), f"Runner lot did not re-arm SL after partial TP: {runner_pos}"
+
+            # Pre-entry price drift check (>15% spike during LLM thinking must be vetoed)
+            drift_rm = RiskManager(mode="PAPER")
+            drift_rm.is_halted = False
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await redis_db.set_json("LTP:OPT:NIFTY:25800CE", {"ltp": 185.0, "bid": 184.5, "ask": 185.0})
+            drift_dec = {
+                "action": "ENTER_CALL",
+                "symbol": "OPT:NIFTY:25800CE",
+                "lots": 1,
+                "confidence": 92,
+                "entry_confidence": 92,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 1.0,
+                "_ref_opt_quotes": {"OPT:NIFTY:25800CE": 150.0},
+                "factor_audit": scorecard,
+            }
+            await drift_rm.process_decision(drift_dec)
+            assert "PRICE_DRIFT_TOO_HIGH" in drift_dec["risk_controls"]["block_reasons"], f"Expected drift veto: {drift_dec['risk_controls']}"
+
+            # API close_position, set_mode (Groww-only) & Upstox Analytics token check
+            import api as api_mod
+            from data_ingestion.historical_data import UpstoxHistoryClient
+            orig_rm = api_mod.ai_brain.risk_manager
+            orig_mode = api_mod.ai_brain.mode
+            orig_setting_mode = settings.TRADING_MODE
+            orig_saved_mode = db_mod.get_setting("TRADING_MODE")
+            orig_up_an = settings.UPSTOX_ANALYTICS_TOKEN
+            orig_up_acc = settings.UPSTOX_ACCESS_TOKEN
+            try:
+                api_mod.ai_brain.risk_manager = live_parity_rm
+                api_mod.ai_brain.mode = "LIVE"
+                mock_state["broker_positions"] = [{"trading_symbol": "NIFTY04DEC2625800CE", "quantity": 65, "net_price": 152.5, "realised_pnl": 0.0, "product": "NRML", "segment": "FNO"}]
+                before_close_creates = len([c for c in groww_calls if c[1] == "/v1/order/create"])
+                res_close = await api_mod.close_single_position(api_mod.ClosePositionRequest(symbol="OPT:NIFTY:25800CE"))
+                assert res_close.get("status") == "success", f"Unexpected LIVE close_position response: {res_close}"
+                assert mock_state["order_create_payloads"][-1]["product"] == "NRML", f"LIVE close must match NRML position product: {mock_state['order_create_payloads'][-1]}"
+                after_close_creates = len([c for c in groww_calls if c[1] == "/v1/order/create"])
+                assert after_close_creates == before_close_creates + 1, "Expected close_position to cancel SL and place MARKET SELL"
+                res_paper = await api_mod.set_trading_mode(api_mod.ModeUpdate(mode="PAPER"))
+                assert res_paper.get("status") == "success" and settings.TRADING_MODE == "PAPER"
+
+                settings.UPSTOX_ANALYTICS_TOKEN = "analytics-read-only-1yr"
+                settings.UPSTOX_ACCESS_TOKEN = ""
+                uh = UpstoxHistoryClient()
+                assert uh.configuration.access_token == "analytics-read-only-1yr"
+            finally:
+                api_mod.ai_brain.risk_manager = orig_rm
+                api_mod.ai_brain.mode = orig_mode
+                settings.TRADING_MODE = orig_setting_mode
+                if orig_saved_mode is None:
+                    try:
+                        with sqlite3.connect(db_mod.DB_PATH, timeout=5.0) as _c:
+                            _c.execute("DELETE FROM system_settings WHERE key = 'TRADING_MODE'")
+                            _c.commit()
+                    except Exception:
+                        pass
+                else:
+                    db_mod.set_setting("TRADING_MODE", orig_saved_mode)
+                settings.UPSTOX_ANALYTICS_TOKEN = orig_up_an
+                settings.UPSTOX_ACCESS_TOKEN = orig_up_acc
+
+            await gr.shutdown()
+
+            # 6) Regression checks for Option Zombie Filtering, Share-Scale OI Skew, GIFT Gap, 09:15 Rollover, & Win-Rate Count
+            now_chk_ts = time.time()
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25670.0})
+            await redis_db.set_json("SYSTEM:EXPIRY:NIFTY", {"expiry_date": "2026-12-08"})
+            await redis_db.set_json(
+                "LTP:OPT:NIFTY:25700CE",
+                {"symbol": "OPT:NIFTY:25700CE", "oi": 1_000_000, "expiry_date": "2026-12-08", "timestamp": now_chk_ts},
+            )
+            await redis_db.set_json(
+                "LTP:OPT:NIFTY:25700PE",
+                {"symbol": "OPT:NIFTY:25700PE", "oi": 750_000, "expiry_date": "2026-12-08", "timestamp": now_chk_ts},
+            )
+            await redis_db.set_json(
+                "LTP:OPT:NIFTY:27000CE",
+                {"symbol": "OPT:NIFTY:27000CE", "oi": 14_682_135, "expiry_date": "2026-12-01", "timestamp": now_chk_ts - 150_000.0},
+            )
+            ge_chk = GreeksEngine()
+            await ge_chk.calculate_pcr("INDEX:NIFTY50")
+            await ge_chk.calculate_max_pain("INDEX:NIFTY50")
+            pcr_clean = await redis_db.get_json("METRIC:PCR:NIFTY50") or {}
+            assert abs(float(pcr_clean.get("pcr") or 0.0) - 0.75) < 0.01, f"Zombie option key skewed PCR: {pcr_clean}"
+            assert await redis_db.get_json("LTP:OPT:NIFTY:27000CE") is None, "Zombie option key was not purged!"
+
+            # Share-scale dominant CALL writing (20.6M CE vs 5.95M PE) -> CALL_WRITING_CAP (not STRADDLE_WRITING_PIN)
+            skew_qi = compute_institutional_quant_intel({
+                "indices": {"NIFTY50": {"ltp": 25670.0, "day_change_pct": -0.5, "short_term": {}}, "BANKNIFTY": {"day_change_pct": -0.3}},
+                "options_data": {"NIFTY_GEX": 10e9, "NIFTY_MAXPAIN": 25700, "chain": {"NIFTY": {"25700CE": {"ltp": 150.0, "delta_oi": 20_678_775}, "25700PE": {"ltp": 140.0, "delta_oi": 5_955_755}}}},
+                "heavyweights": {},
+                "orderflow": {},
+            })
+            assert skew_qi["oi_flow_bias"] == "CALL_WRITING_CAP", f"Share-scale OI skew misclassified: {skew_qi}"
+
+            # Off-hours GIFT Nifty implied gap vs NSE Futures overrides negative overnight tick delta
+            gift_audit = compute_32_factor_audit({
+                "session_context": {"is_market_open": False, "market_session": "PRE_MARKET"},
+                "indices": {"NIFTY50": {"ltp": 25670.0, "futures_ltp": 25747.7}, "BANKNIFTY": {"ltp": 63785.0}, "NIFTYIT": {"ltp": 32547.0}, "INDIAVIX": {"ltp": 16.0}},
+                "orderflow": {},
+                "options_data": {"chain": {}},
+                "heavyweights": {},
+                "macro": {"GIFT_NIFTY": 25905.0, "GIFT_NIFTY_change": -50.0, "GIFT_implied_gap_pts": 157.3, "GIFT_implied_gap_pct": 0.61},
+                "institutional": {},
+                "prev_ohlc": {"NIFTY50": {"pdh": 25813.85, "pdl": 25536.8}},
+            })
+            f27 = next(f for f in gift_audit["factors"] if f["id"] == 27)
+            assert f27["evidence"] == "BULLISH" and "+157.3" in f27["value"], f"Bad GIFT benchmark scoring: {f27}"
+
+            # 09:15 Open rollover guard: yesterday Dec 2 bars MUST NOT leak into today's Dec 3 intraday momentum/ORB
+            dec2_bars = [{"timestamp": base_ts + 86400 + i * 60, "open": 25600.0 + i, "high": 25605.0 + i, "low": 25595.0, "close": 25602.0 + i} for i in range(60)]
+            st_open_roll = compute_short_term_technicals(
+                dec2_bars,
+                spot=25820.0,
+                vwap=25820.0,
+                prev_close=25670.0,
+                is_open=True,
+                session_date="2026-12-03",
+                tick_open=25820.0,
+            )
+            assert st_open_roll["momentum_5m_pts"] == 0.0 and st_open_roll["orb_state"] == "OPENING_RANGE_FORMING", f"Prior session leaked into open: {st_open_roll}"
+            assert st_open_roll["gap_pts"] == 150.0 and st_open_roll["is_prior_session_bars"] is True, f"Bad open gap metadata: {st_open_roll}"
+
+            # Closed-trade BUY/SELL win-rate test on fresh DB (5 wins, 2 losses, 7 BUY rows -> 71.4%, NOT 35.7%)
+            from strategy_engine.multi_day_memory import MultiDayMemoryEngine
+            wr_db = os.path.join(tmp_dir, "wr_test.db")
+            conn_wr = sqlite3.connect(wr_db, timeout=5.0)
+            conn_wr.execute(
+                "CREATE TABLE IF NOT EXISTS trade_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, symbol TEXT, action TEXT, qty INTEGER, price REAL, confidence INTEGER, reason TEXT, pnl REAL, mode TEXT, fund_balance REAL)"
+            )
+            for idx_w in range(5):
+                conn_wr.execute("INSERT INTO trade_logs (timestamp, symbol, action, qty, price, confidence, reason, pnl, mode, fund_balance) VALUES (?, ?, 'BUY', 65, 100.0, 85, 'E', 0.0, 'PAPER', 50000.0)", (f"2026-12-02T10:0{idx_w}:00", "OPT:NIFTY:25700CE"))
+                conn_wr.execute("INSERT INTO trade_logs (timestamp, symbol, action, qty, price, confidence, reason, pnl, mode, fund_balance) VALUES (?, ?, 'SELL', 65, 120.0, 90, 'X', 1300.0, 'PAPER', 51300.0)", (f"2026-12-02T10:0{idx_w}:30", "OPT:NIFTY:25700CE"))
+            for idx_l in range(2):
+                conn_wr.execute("INSERT INTO trade_logs (timestamp, symbol, action, qty, price, confidence, reason, pnl, mode, fund_balance) VALUES (?, ?, 'BUY', 65, 100.0, 85, 'E', 0.0, 'PAPER', 50000.0)", (f"2026-12-02T11:0{idx_l}:00", "OPT:NIFTY:25700PE"))
+                conn_wr.execute("INSERT INTO trade_logs (timestamp, symbol, action, qty, price, confidence, reason, pnl, mode, fund_balance) VALUES (?, ?, 'SELL', 65, 85.0, 90, 'X', -975.0, 'PAPER', 49025.0)", (f"2026-12-02T11:0{idx_l}:30", "OPT:NIFTY:25700PE"))
+            conn_wr.commit()
+            conn_wr.close()
+            import strategy_engine.multi_day_memory as mdm_mod
+            orig_mdm_db = mdm_mod.DB_PATH
+            try:
+                mdm_mod.DB_PATH = wr_db
+                exp_stats = MultiDayMemoryEngine()._get_recent_engine_experience()
+                assert exp_stats.get("wins") == 5 and exp_stats.get("losses") == 2 and exp_stats.get("recent_trades_count") == 7 and exp_stats.get("win_rate") == "71.4%", f"Win rate diluted by BUY rows: {exp_stats}"
+            finally:
+                mdm_mod.DB_PATH = orig_mdm_db
+                if os.path.exists(wr_db):
+                    os.remove(wr_db)
+
+            # Live GIFT Nifty parity vs NSE Futures + PRE_OPEN basis/momentum/gap & Capped Heavyweight Weighting + Narrow-Bias Conviction
+            gift_live_audit = compute_32_factor_audit({
+                "session_context": {"is_market_open": True, "market_session": "OPENING_DISCOVERY"},
+                "indices": {"NIFTY50": {"ltp": 25738.3, "futures_ltp": 25865.5, "futures_premium": 127.2}, "BANKNIFTY": {"ltp": 63747.2}, "NIFTYIT": {"ltp": 32700.0}, "INDIAVIX": {"ltp": 15.3}},
+                "orderflow": {},
+                "options_data": {"chain": {}},
+                "heavyweights": {},
+                "macro": {"GIFT_NIFTY": 25854.5, "GIFT_NIFTY_change": -100.5},
+                "institutional": {},
+                "prev_ohlc": {"NIFTY50": {"pdh": 25813.85, "pdl": 25536.8}},
+            })
+            f27_live = next(f for f in gift_live_audit["factors"] if f["id"] == 27)
+            assert f27_live["evidence"] == "NEUTRAL" and "vs Fut -11.0" in f27_live["value"], f"Live GIFT parity misclassified: {f27_live}"
+
+            preopen_audit = compute_32_factor_audit({
+                "session_context": {"is_market_open": False, "market_session": "PRE_OPEN"},
+                "indices": {"NIFTY50": {"ltp": 25774.9, "futures_ltp": 25747.7, "futures_premium": -27.2}, "BANKNIFTY": {"ltp": 64013.15}, "NIFTYIT": {"ltp": 32768.95}, "INDIAVIX": {"ltp": 16.1}},
+                "orderflow": {},
+                "options_data": {"chain": {}},
+                "heavyweights": {},
+                "macro": {"GIFT_NIFTY": 25892.5, "GIFT_NIFTY_change": -62.5, "GIFT_implied_gap_pts": 144.8},
+                "institutional": {},
+                "prev_ohlc": {"NIFTY50": {"pdh": 25813.85, "pdl": 25536.8}},
+            })
+            f3_pre = next(f for f in preopen_audit["factors"] if f["id"] == 3)
+            assert f3_pre["evidence"] == "NEUTRAL" and "Pre-open" in f3_pre["value"], f"PRE_OPEN stale futures basis leaked BEARISH: {f3_pre}"
+
+            st_preopen = compute_short_term_technicals(
+                dec2_bars,
+                spot=25774.9,
+                vwap=25747.7,
+                prev_close=25670.0,
+                is_open=False,
+                session_date="2026-12-03",
+                tick_open=25774.9,
+                is_pre_open=True,
+            )
+            assert st_preopen["gap_pts"] == 104.9 and st_preopen["momentum_5m_pts"] <= 10.0, f"PRE_OPEN leaked prior open or fake breakout: {st_preopen}"
+
+            capped = LiveMarketPoller._normalize_capped_weights({"BSE": 100.0, "HDFCBANK": 10.0, "ICICIBANK": 8.0, "RELIANCE": 7.0, "INFY": 5.0}, max_pct=12.0)
+            assert max(capped.values()) <= 100.0 and capped["HDFCBANK"] > capped["INFY"], f"Bad weight cap: {capped}"
+            capped_many = LiveMarketPoller._normalize_capped_weights({f"S{i}": (500.0 if i == 0 else 10.0) for i in range(27)}, max_pct=12.0)
+            assert capped_many["S0"] == 12.0 and abs(sum(capped_many.values()) - 100.0) < 0.5, f"Unfair single-stock weight cap: {capped_many}"
+
+            # Replay of 09:30:40 losing counter-trend SCALP_BOUNCE_CALL (mom_15m=-6.35, GAP_UP_FILLING, LONG_GAMMA_PIN above MaxPain) MUST be blocked!
+            bad_scalp_dec = {
+                "action": "ENTER_CALL",
+                "setup": "SCALP_BOUNCE_CALL",
+                "symbol": "OPT:NIFTY:25800CE",
+                "lots": 1,
+                "confidence": 91,
+                "entry_confidence": 91,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 2.0,
+                "_short_term": {
+                    "momentum_5m_pts": 30.5,
+                    "momentum_15m_pts": -6.35,
+                    "runway_to_vwap_pts": 120.19,
+                    "gap_type": "GAP_UP_FILLING",
+                    "orb_state": "INSIDE_ORB",
+                    "short_term_regime": "BULLISH_REVERSAL_SCALP",
+                    "late_call_chase": False,
+                    "late_put_chase": False,
+                },
+                "_quant_intel": {"gamma_regime": "LONG_GAMMA_PIN", "pin_risk": "MODERATE", "max_pain_dist_pts": 23.5, "gap_type": "GAP_UP_FILLING", "orb_state": "INSIDE_ORB"},
+                "_orderflow": {"delta_nifty_cvd_1m": 3770},
+                "factor_audit": {"summary_metrics": {"net_alignment_pct": 69.2, "dominant_bias": "BULLISH", "critical_failures": 0}},
+                "risk_controls": {},
+            }
+            scalp_rm = RiskManager(mode="PAPER")
+            scalp_rm.is_halted = False
+            scalp_rm.last_trade_closed_time = 0.0
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await scalp_rm.paper_trader.hydrate_from_redis()
+            await scalp_rm.process_decision(bad_scalp_dec)
+            assert bad_scalp_dec["risk_controls"]["execution_authorized"] is False
+            assert "COUNTER_TREND_UNCONFIRMED:CALL_NEG_15M" in bad_scalp_dec["risk_controls"]["block_reasons"], f"Expected COUNTER_TREND_UNCONFIRMED block: {bad_scalp_dec}"
+
+            # Gap-adjusted market_structure: gap-up opening selloff MUST NOT fabricate fake HH_HL_UPTREND against yesterday's bars!
+            dec2_tail = [{"timestamp": base_ts + 86400 + i * 60, "open": 25600.0 + i, "high": 25604.0 + i, "low": 25596.0 + i, "close": 25601.0 + i} for i in range(60)]
+            dec3_selloff = [{"timestamp": base_ts + 2 * 86400 + i * 60, "open": 25820.0 - i * 4.5, "high": 25822.0 - i * 4.0, "low": 25812.0 - i * 4.8, "close": 25815.0 - i * 4.5} for i in range(20)]
+            st_gap_sell = compute_short_term_technicals(dec2_tail + dec3_selloff, spot=25725.0, vwap=25890.0, prev_close=25670.0, is_open=True, session_date="2026-12-03", tick_open=25820.0)
+            assert st_gap_sell["market_structure"] != "HH_HL_UPTREND", f"Gap-up selloff falsely reported HH_HL_UPTREND: {st_gap_sell}"
+
+            # Historical/Expired trades in /api/trades must NEVER show active next-expiry LTP or bogus If-Held PnL
+            from api import _pair_round_trip_trades, get_trades
+            sample_rows = [
+                {"id": 1, "timestamp": "2026-11-30T09:17:39+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25800CE", "action": "BUY", "qty": 65, "price": 135.0, "confidence": 85},
+                {"id": 2, "timestamp": "2026-11-30T09:37:24+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25800CE", "action": "SELL", "qty": 65, "price": 154.67, "pnl": 1278.55, "confidence": 85},
+                {"id": 3, "timestamp": "2026-12-03T09:20:00+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25800CE", "action": "BUY", "qty": 65, "price": 100.0, "confidence": 85, "expiry_date": "2026-12-02"},
+                {"id": 4, "timestamp": "2026-12-03T09:25:00+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25800CE", "action": "SELL", "qty": 65, "price": 110.0, "pnl": 650.0, "confidence": 85, "expiry_date": "2026-12-02"},
+                {"id": 5, "timestamp": "2026-12-03T09:30:40+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25800CE", "action": "BUY", "qty": 65, "price": 100.0, "confidence": 85, "expiry_date": "2026-12-09"},
+                {"id": 6, "timestamp": "2026-12-03T09:39:41+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25800CE", "action": "SELL", "qty": 65, "price": 90.0, "pnl": -650.0, "confidence": 85, "expiry_date": "2026-12-09"},
+            ]
+            paired_rt = _pair_round_trip_trades(
+                sample_rows,
+                {"OPT:NIFTY:25800CE": 120.0},
+                today_ist="2026-12-03",
+                active_expiries={"NIFTY": "2026-12-09"},
+            )
+            rt_today, rt_expired, rt_prior = paired_rt[0], paired_rt[1], paired_rt[2]
+            assert rt_prior["quote_status"] == "PRIOR_SESSION" and rt_prior["current_ltp"] is None and rt_prior["if_held_pnl"] is None, f"Prior trade leaked LTP: {rt_prior}"
+            assert rt_expired["quote_status"] == "EXPIRED" and rt_expired["current_ltp"] is None and rt_expired["if_held_pnl"] is None, f"Expired trade leaked LTP: {rt_expired}"
+            assert rt_today["quote_status"] == "LIVE" and rt_today["current_ltp"] == 120.0 and rt_today["if_held_pnl"] == 1300.0, f"Today active trade missing live LTP: {rt_today}"
+            # Also verify '08-Dec-2026' (DD-Mon-YYYY) is NOT misclassified as EXPIRED against ISO today_ist
+            dd_mon_rows = [
+                {"id": 11, "timestamp": "2026-12-03T11:46:55+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25500PE", "action": "BUY", "qty": 65, "price": 158.28, "confidence": 86, "expiry_date": "08-Dec-2026"},
+                {"id": 12, "timestamp": "2026-12-03T12:03:15+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25500PE", "action": "SELL", "qty": 65, "price": 131.97, "pnl": -1710.15, "confidence": 100, "expiry_date": "08-Dec-2026"},
+                {"id": 13, "timestamp": "2026-12-03T09:20:00+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25500PE", "action": "BUY", "qty": 65, "price": 100.0, "confidence": 85, "expiry_date": "02-Dec-2026"},
+                {"id": 14, "timestamp": "2026-12-03T09:25:00+05:30", "mode": "PAPER", "symbol": "OPT:NIFTY:25500PE", "action": "SELL", "qty": 65, "price": 110.0, "pnl": 650.0, "confidence": 85, "expiry_date": "02-Dec-2026"},
+            ]
+            paired_dd = _pair_round_trip_trades(
+                dd_mon_rows,
+                {"OPT:NIFTY:25500PE": 140.0},
+                today_ist="2026-12-03",
+                active_expiries={"NIFTY": "08-Dec-2026"},
+            )
+            assert paired_dd[1]["quote_status"] == "LIVE" and paired_dd[1]["current_ltp"] == 140.0, f"08-Dec-2026 falsely marked expired: {paired_dd[1]}"
+            assert paired_dd[0]["quote_status"] == "EXPIRED" and paired_dd[0]["current_ltp"] is None, f"02-Dec-2026 not expired: {paired_dd[0]}"
+
+            # Also invoke full FastAPI get_trades() handler end-to-end (verifies timezone & SQLite query cleanly)
+            api_trades_resp = await get_trades()
+            assert "error" not in api_trades_resp and isinstance(api_trades_resp.get("round_trips"), list), f"get_trades failed: {api_trades_resp}"
+
+            # Deep ITM Enforcement (ALL days + OTM_STRIKE_BLOCKED), Stage-1 BE Lock, Stage-2 Step TSL, Thesis Invalidation & Seller Shield
+            quant_rm = RiskManager(mode="PAPER")
+            quant_rm.is_halted = False
+            quant_rm.last_trade_closed_time = 0.0
+            await redis_db.set_json("SYSTEM:EXPIRY:NIFTY", {"expiry_date": "2099-12-08"})
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25548.0})
+            await redis_db.set_json("LTP:OPT:NIFTY:25500PE", {"ltp": 90.0, "bid": 89.6, "ask": 90.2})
+            await redis_db.set_json("LTP:OPT:NIFTY:25600PE", {"ltp": 179.0, "bid": 178.5, "ask": 180.0})
+            await redis_db.set_json("LTP:OPT:NIFTY:25650PE", {"ltp": 219.0, "bid": 218.5, "ask": 220.0})
+            itm_dec = {"action": "ENTER_PUT", "symbol": "OPT:NIFTY:25500PE"}
+            sym_itm, exp_flag_it, otm_blk = await quant_rm._enforce_itm_strike_selection("OPT:NIFTY:25500PE", "ENTER_PUT", itm_dec, avail_capital=100000.0, base_lot=65)
+            assert exp_flag_it is False and otm_blk is False and sym_itm == "OPT:NIFTY:25650PE", f"Expected non-0DTE 2-ITM 25650PE, got {sym_itm}"
+            sym_cap_fb, _, otm_blk2 = await quant_rm._enforce_itm_strike_selection("OPT:NIFTY:25500PE", "ENTER_PUT", dict(itm_dec), avail_capital=12500.0, base_lot=65)
+            assert otm_blk2 is False and sym_cap_fb == "OPT:NIFTY:25600PE", f"Expected 1-ITM capital fallback 25600PE, got {sym_cap_fb}"
+
+            db_mod.set_setting("PAPER_FUNDS", "7000.0")
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await quant_rm.paper_trader.hydrate_from_redis()
+            otm_deny = {
+                "action": "ENTER_PUT",
+                "symbol": "OPT:NIFTY:25500PE",
+                "lots": 1,
+                "confidence": 91,
+                "direction_confidence": 91,
+                "setup_confidence": 91,
+                "entry_confidence": 91,
+                "_session_ctx": wed_morning,
+                "_data_age_seconds": 1.0,
+                "_dte": 4.2,
+                "_short_term": {"momentum_5m_pts": -22.0, "momentum_15m_pts": -30.0, "adx14_5m": 24.0},
+                "_orderflow": {"delta_nifty_cvd_1m": -4000},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR", "oi_flow_bias": "PUT_WRITING_UNWIND"},
+                "factor_audit": scorecard,
+            }
+            await quant_rm.process_decision(otm_deny)
+            assert otm_deny["risk_controls"]["execution_authorized"] is False
+            assert "OTM_STRIKE_BLOCKED" in otm_deny["risk_controls"]["block_reasons"], f"Expected OTM_STRIKE_BLOCKED: {otm_deny}"
+            assert not (await redis_db.get_json("PAPER_POSITIONS") or {}), "Blocked OTM trade must not open a position"
+            db_mod.set_setting("PAPER_FUNDS", "100000.0")
+
+            # Symmetric SL + Stage-1 Breakeven Lock (25500PE +₹11.17 MFE replay) + Stage-2 Step TSL + Thesis Invalidation + AI HOLD tightening
+            sl_tight_158 = RiskManager.compute_dynamic_sl_distance(158.28, delta=0.65, atr_5m_pts=20.0, tight_mode=False)
+            assert 8.0 <= sl_tight_158 <= 23.75, f"Expected symmetric <=15% SL distance, got {sl_tight_158}"
+            await redis_db.set_json("FULL_MARKET_STATE", {})
+            await redis_db.set_json("PAPER_POSITIONS", {
+                "OPT:NIFTY:25500PE": {"net_qty": 65, "avg_price": 158.28, "highest_price": 172.00, "entry_time": time.time() - 120.0}
+            })
+            await redis_db.set_json("LTP:OPT:NIFTY:25500PE", {"ltp": 161.00, "bid": 160.80, "ask": 161.20, "timestamp": time.time()})
+            await quant_rm.paper_trader.hydrate_from_redis()
+            be_cmd = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
+            assert be_cmd and "Breakeven Cost-Lock" in be_cmd.get("reason", ""), f"Expected Stage-1 Breakeven Lock exit, got {be_cmd}"
+
+            await redis_db.set_json("PAPER_POSITIONS", {
+                "OPT:NIFTY:25600PE": {"net_qty": 65, "avg_price": 150.0, "highest_price": 190.0, "entry_time": time.time() - 120.0}
+            })
+            await redis_db.set_json("LTP:OPT:NIFTY:25600PE", {"ltp": 168.50, "bid": 168.30, "ask": 168.70, "timestamp": time.time()})
+            await quant_rm.paper_trader.hydrate_from_redis()
+            tsl_cmd = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
+            assert tsl_cmd and "Trailing SL Hit" in tsl_cmd.get("reason", "") and float(quant_rm.paper_trader.open_positions["OPT:NIFTY:25600PE"]["trailing_sl"]) >= 169.2, f"Expected Stage-2 48% TSL lock >=169.2, got {tsl_cmd}"
+
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "data_sources": {"last_poll_ts": time.time()},
+                "indices": {"NIFTY50": {"ltp": 25560.0, "short_term": {"ema9_5m": 25552.0, "momentum_5m_pts": 22.0, "momentum_15m_pts": 15.0, "atr_5m_pts": 20.0}}},
+                "orderflow": {"delta_nifty_cvd_1m": 8500},
+            })
+            await redis_db.set_json("PAPER_POSITIONS", {
+                "OPT:NIFTY:25650PE": {"net_qty": 65, "avg_price": 158.0, "highest_price": 161.0, "entry_time": time.time() - 120.0}
+            })
+            await redis_db.set_json("LTP:OPT:NIFTY:25650PE", {"ltp": 153.50, "bid": 153.20, "ask": 153.80, "timestamp": time.time()})
+            await quant_rm.paper_trader.hydrate_from_redis()
+            inv_cmd = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
+            assert inv_cmd and "Thesis Invalidation Exit" in inv_cmd.get("reason", ""), f"Expected Thesis Invalidation Exit, got {inv_cmd}"
+
+            tight_ok = await quant_rm._apply_target_updates_unlocked(symbol="OPT:NIFTY:25650PE", stop_loss=152.8, ai_tighten_only=True)
+            assert tight_ok.get("position", {}).get("custom_stop_loss") == 152.8, f"Expected AI SL tighten to 152.8: {tight_ok}"
+
+            # Seller-Dominance Shield (compute_institutional_quant_intel + _check_anti_late_chase) & LLM EXIT/HOLD contract
+            trap_state = {
+                "indices": {
+                    "NIFTY50": {
+                        "ltp": 25525.0,
+                        "day_change_pct": -0.6,
+                        "short_term": {
+                            "drop_from_day_high_pts": 260.0,
+                            "bounce_from_day_low_pts": 20.0,
+                            "short_term_regime": "BEARISH_TREND_GRIND",
+                            "momentum_5m_pts": -10.0,
+                        },
+                    },
+                    "BANKNIFTY": {"day_change_pct": -0.5},
+                    "INDIAVIX": {"pct_change": -1.2},
+                },
+                "options_data": {
+                    "NIFTY_GEX": 50e9,
+                    "NIFTY_MAXPAIN": 25550,
+                    "chain": {"NIFTY": {
+                        "25500PE": {"strike": 25500, "option_type": "PE", "ltp": 95.0, "delta_oi": 5500000, "iv": 15.0},
+                        "25500CE": {"strike": 25500, "option_type": "CE", "ltp": 135.0, "delta_oi": 400000, "iv": 15.0},
+                    }},
+                },
+                "heavyweights": {},
+                "orderflow": {"delta_nifty_cvd_1m": -500},
+            }
+            qi_trap = compute_institutional_quant_intel(trap_state)
+            assert qi_trap["seller_trap_risk"] == "HIGH_PUT_WRITER_FLOOR", f"Expected HIGH_PUT_WRITER_FLOOR: {qi_trap}"
+            veto_pin = await quant_rm._check_anti_late_chase("ENTER_PUT", "OPT:NIFTY:25600PE", {
+                "confidence": 90,
+                "_short_term": {"adx14_5m": 24.0, "momentum_5m_pts": -18.0, "momentum_15m_pts": -22.0},
+                "_quant_intel": {"gamma_regime": "LONG_GAMMA_PIN", "oi_flow_bias": "STRADDLE_WRITING_PIN", "seller_trap_risk": "HIGH_STRADDLE_PIN"},
+            }, is_scalp_setup=False)
+            assert veto_pin == "SELLER_WALL_TRAP:STRADDLE_PIN", f"Expected STRADDLE_PIN veto, got {veto_pin}"
+            veto_writer = await quant_rm._check_anti_late_chase("ENTER_PUT", "OPT:NIFTY:25600PE", {
+                "confidence": 90,
+                "_short_term": {"adx14_5m": 24.0, "momentum_5m_pts": -18.0, "momentum_15m_pts": -22.0},
+                "_quant_intel": qi_trap,
+            }, is_scalp_setup=False)
+            assert veto_writer == "SELLER_WALL_TRAP:WRITER_DEFENSE", f"Expected WRITER_DEFENSE veto, got {veto_writer}"
+            veto_adx = await quant_rm._check_anti_late_chase("ENTER_PUT", "OPT:NIFTY:25600PE", {
+                "confidence": 90,
+                "_short_term": {"adx14_5m": 19.0, "momentum_5m_pts": -18.0, "momentum_15m_pts": -22.0},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR"},
+            }, is_scalp_setup=False)
+            assert veto_adx == "LOW_TREND_ADX:CHOP_GUARD", f"Expected LOW_TREND_ADX (<20) veto, got {veto_adx}"
+            veto_orb = await quant_rm._check_anti_late_chase("ENTER_PUT", "OPT:NIFTY:25600PE", {
+                "confidence": 90,
+                "_short_term": {"adx14_5m": 24.0, "orb_state": "INSIDE_ORB", "momentum_5m_pts": -12.0, "momentum_15m_pts": -22.0},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR"},
+            }, is_scalp_setup=False)
+            assert veto_orb == "ORB_INSIDE_CHOP_GUARD:WAIT_RANGE_BREAK", f"Expected INSIDE_ORB veto, got {veto_orb}"
+            veto_spike = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25600CE", {
+                "confidence": 92,
+                "_short_term": {"adx14_5m": 24.0, "orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 62.0, "momentum_15m_pts": 70.0},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR"},
+            }, is_scalp_setup=False)
+            assert veto_spike == "SNIPER_SPIKE_CHASE:WAIT_PULLBACK", f"Expected spike chase veto, got {veto_spike}"
+            veto_cvd = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25600CE", {
+                "confidence": 92,
+                "_short_term": {"adx14_5m": 24.0, "momentum_5m_pts": 18.0, "momentum_15m_pts": 22.0},
+                "_orderflow": {"delta_nifty_cvd_1m": -500},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR"},
+            }, is_scalp_setup=False)
+            assert veto_cvd == "SNIPER_CVD_UNCONFIRMED:CALL_NEGATIVE_TAPE", f"Expected CVD veto, got {veto_cvd}"
+            veto_mom = await quant_rm._check_anti_late_chase("ENTER_PUT", "OPT:NIFTY:25600PE", {
+                "confidence": 92,
+                "_short_term": {"adx14_5m": 24.0, "momentum_5m_pts": -6.0, "momentum_15m_pts": -8.0},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR"},
+            }, is_scalp_setup=False)
+            assert veto_mom == "SNIPER_WEAK_MOMENTUM:PUT_UNCONFIRMED", f"Expected weak momentum veto, got {veto_mom}"
+
+            llm_chk = LLMClient()
+            low_align_c1 = llm_chk._enforce_contract1(
+                {
+                    "action": "ENTER_PUT",
+                    "direction": "BEARISH",
+                    "symbol": "OPT:NIFTY:25600PE",
+                    "confidence": 92,
+                    "entry_confidence": 92,
+                    "lots": 1,
+                },
+                session_ctx=wed_morning,
+                server_factor_audit={
+                    "summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 62.5, "dominant_bias": "BEARISH", "critical_failures": 0},
+                    "factors": [{"id": i, "status": "AVAILABLE", "evidence": "BEARISH" if i <= 5 else ("BULLISH" if i <= 8 else "NEUTRAL"), "critical": True} for i in range(1, 33)],
+                },
+                has_open_position=False,
+            )
+            assert low_align_c1["action"] == "OBSERVE" and any("SNIPER_LOW_FACTOR_ALIGNMENT" in b for b in low_align_c1["risk_controls"]["block_reasons"]), f"Expected <74% alignment block: {low_align_c1}"
+            exit_c1 = llm_chk._enforce_contract1(
+                {"action": "EXIT", "symbol": "OPT:NIFTY:25600PE", "confidence": 90, "cooldown_seconds": 180, "reason": "Thesis reversed"},
+                session_ctx=wed_morning,
+                has_open_position=True,
+            )
+            assert exit_c1["action"] == "EXIT" and exit_c1["risk_controls"]["execution_authorized"] is True, f"EXIT contract broken: {exit_c1}"
+            hold_c1 = llm_chk._enforce_contract1(
+                {"action": "HOLD", "symbol": "OPT:NIFTY:25600PE", "stop_loss": 162.5, "take_profit": 205.0, "confidence": 85},
+                session_ctx=wed_morning,
+                has_open_position=True,
+            )
+            assert hold_c1["action"] == "HOLD" and hold_c1["stop_loss"] == 162.5 and hold_c1["take_profit"] == 205.0, f"HOLD SL/TP stripped: {hold_c1}"
+
+            # 7) Full PAPER <-> LIVE Mode Toggle Isolation (daily counters, halts, multi_day engine_experience, zero-rupee margin & /api/trades)
+            iso_db = os.path.join(tmp_dir, "iso_records.db")
+            db_mod.DB_PATH = iso_db
+            rm_mod.DB_PATH = iso_db
+            em_mod.DB_PATH = iso_db
+            md_mod.DB_PATH = iso_db
+            db_mod.init_db()
+            today_iso = rm_mod.datetime.datetime.now(rm_mod.IST).date().isoformat()
+            db_mod.log_trade("OPT:NIFTY:25800CE", "BUY", 65, 180.0, 92, "Paper entry", pnl=0.0, mode="PAPER", fund_balance=48000.0)
+            db_mod.log_trade("OPT:NIFTY:25800CE", "SELL", 65, 140.0, 100, "Paper loss", pnl=-2600.0, mode="PAPER", fund_balance=47400.0)
+            iso_rm = RiskManager(mode="PAPER")
+            iso_rm._restore_daily_counters_from_sqlite(today_iso)
+            assert iso_rm.daily_trades_count == 1 and iso_rm.daily_pnl == -2600.0, f"Expected PAPER counters restored: {iso_rm.daily_trades_count}, {iso_rm.daily_pnl}"
+            iso_rm.is_halted = True
+
+            # Wire mock Groww router returning 0.0 margin & 0 positions before toggling LIVE
+            class _ZeroMarginGroww:
+                session_token = "live-tok"
+                async def login(self):
+                    return True
+                async def get_positions(self, segment="FNO"):
+                    return {}
+                async def get_margins(self):
+                    return {"option_buy_balance_available": 0.0}
+                async def shutdown(self):
+                    return None
+
+            iso_rm.groww_router = _ZeroMarginGroww()
+            await iso_rm.on_mode_changed("LIVE")
+            assert iso_rm.mode == "LIVE"
+            assert iso_rm.daily_trades_count == 0, f"PAPER trades leaked into LIVE: {iso_rm.daily_trades_count}"
+            assert iso_rm.daily_pnl == 0.0, f"PAPER pnl leaked into LIVE: {iso_rm.daily_pnl}"
+            assert iso_rm.consecutive_losses == 0 and iso_rm.is_halted is False, "PAPER halt/loss leaked into LIVE!"
+            exec_live = await redis_db.get_json("EXECUTION:STATE:LATEST") or {}
+            assert exec_live.get("mode") == "LIVE" and exec_live.get("capital_available") == 0.0, f"Expected LIVE ₹0.0 margin in Redis, got {exec_live}"
+
+            # MultiDayMemoryEngine must report 0 LIVE trades in LIVE mode vs audited PAPER stats in PAPER mode
+            md_eng = md_mod.MultiDayMemoryEngine()
+            live_exp = md_eng._get_recent_engine_experience(mode="LIVE")
+            paper_exp = md_eng._get_recent_engine_experience(mode="PAPER")
+            assert live_exp.get("mode") == "LIVE" and live_exp.get("recent_trades_count") == 0, f"PAPER polluted LIVE engine_experience: {live_exp}"
+            assert paper_exp.get("mode") == "PAPER" and paper_exp.get("recent_trades_count") == 1, f"Missing PAPER engine_experience: {paper_exp}"
+
+            # Toggle back to PAPER restores PAPER daily counters
+            await iso_rm.on_mode_changed("PAPER")
+            assert iso_rm.mode == "PAPER" and iso_rm.daily_trades_count == 1 and iso_rm.daily_pnl == -2600.0
+
+            # API /api/trades filtering strictly by mode
+            live_trades_api = await get_trades(mode="LIVE")
+            paper_trades_api = await get_trades(mode="PAPER")
+            assert live_trades_api.get("mode") == "LIVE" and live_trades_api.get("trades") == [], f"Expected 0 LIVE trades, got {live_trades_api}"
+            assert paper_trades_api.get("mode") == "PAPER" and len(paper_trades_api.get("trades") or []) == 2, f"Expected 2 PAPER trades, got {paper_trades_api}"
+
+            # 8) 24/7 Closed-Market 1-Hour LLM Cadence, 08:30-15:45 Active Schedule & Off-Hours Poller Wakeup
+            from strategy_engine.brain import StrategyBrain
+            from strategy_engine.state_builder import IST as _SB_IST, get_active_market_window_status
+
+            brain_chk = StrategyBrain(mode="PAPER")
+            assert brain_chk.closed_llm_interval_seconds == 3600.0 and brain_chk.last_llm_call == 0.0
+            thu_1600 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 3, 16, 0))
+            thu_1605 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 3, 16, 5))
+            thu_1701 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 3, 17, 1))
+            fri_0700 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 4, 7, 0))
+            fri_0805 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 4, 8, 5))
+            fri_0829 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 4, 8, 29, 59))
+            fri_0830 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 4, 8, 30, 0))
+            fri_0900 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 4, 9, 0))
+            fri_1540 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 4, 15, 40, 0))
+            fri_1600 = _SB_IST.localize(rm_mod.datetime.datetime(2026, 12, 4, 16, 0, 0))
+            post_ctx = {"market_session": "POST_CLOSE", "is_weekend": False, "is_holiday": False}
+            pre_ctx = {"market_session": "PRE_MARKET", "is_weekend": False, "is_holiday": False}
+            preopen_ctx = {"market_session": "PRE_OPEN", "is_weekend": False, "is_holiday": False}
+
+            assert StrategyBrain.should_trigger_closed_llm(thu_1600, post_ctx, 0.0, None) is True
+            assert StrategyBrain.should_trigger_closed_llm(thu_1605, post_ctx, thu_1600.timestamp(), {"market_session": "POST_CLOSE"}) is False
+            assert StrategyBrain.should_trigger_closed_llm(thu_1701, post_ctx, thu_1600.timestamp(), {"market_session": "POST_CLOSE"}) is True
+            # Weekday 08:05 must hold off until scheduled 08:30 PRE_MARKET_830 briefing
+            assert StrategyBrain.should_trigger_closed_llm(fri_0805, pre_ctx, fri_0700.timestamp(), {"market_session": "PRE_MARKET"}) is False
+            # 09:00 PRE_OPEN transition fires once, then suppresses duplicates inside PRE_OPEN
+            assert StrategyBrain.should_trigger_closed_llm(fri_0900, preopen_ctx, fri_0700.timestamp(), {"market_session": "PRE_MARKET"}) is True
+            assert StrategyBrain.should_trigger_closed_llm(fri_0900, preopen_ctx, fri_0900.timestamp() - 60, {"market_session": "PRE_OPEN"}) is False
+
+            # Active 08:30-15:45 window & weekend wakeup math
+            w_pre, s_pre = get_active_market_window_status(fri_0829)
+            assert w_pre is False and abs(s_pre - 1.0) < 0.01, f"Expected 1s until 08:30 AM, got {(w_pre, s_pre)}"
+            assert get_active_market_window_status(fri_0830) == (True, 0.0)
+            assert get_active_market_window_status(fri_1540) == (True, 0.0)
+            w_fri, s_fri = get_active_market_window_status(fri_1600)
+            # Fri 16:00 -> Mon 08:30 is 64.5 hours = 232200 seconds
+            assert w_fri is False and abs(s_fri - 232200.0) < 1.0, f"Expected Mon 08:30 wakeup (232200s), got {(w_fri, s_fri)}"
+
+            # 9) Production Lightsail / Netlify API Auth Guard & Healthz Check
+            hp = await api_mod.health_ping()
+            assert hp.get("status") == "ok" and "mode" in hp, f"Unexpected /healthz response: {hp}"
+            orig_tok = getattr(settings, "API_AUTH_TOKEN", "")
+            try:
+                settings.API_AUTH_TOKEN = "prod-secret-token"
+                await api_mod._require_api_auth(x_api_key="prod-secret-token")
+                rejected_401 = False
+                try:
+                    await api_mod._require_api_auth(x_api_key="wrong-token")
+                except api_mod.HTTPException as he:
+                    rejected_401 = he.status_code == 401
+                assert rejected_401 is True, "Expected 401 when X-API-Key mismatches API_AUTH_TOKEN"
+            finally:
+                settings.API_AUTH_TOKEN = orig_tok
+
+            # 10) Headless & Dashboard-Independent Engine Resilience (LIVE auth-pending survival + Next-day rollover auto-unhalt)
+            orig_gk, orig_gs, orig_gt = settings.GROWW_API_KEY, settings.GROWW_API_SECRET, settings.GROWW_ACCESS_TOKEN
+            orig_reload = settings.reload_groww_env
+            try:
+                settings.GROWW_API_KEY = ""
+                settings.GROWW_API_SECRET = ""
+                settings.GROWW_ACCESS_TOKEN = ""
+                settings.reload_groww_env = lambda: None
+                headless_rm = RiskManager(mode="LIVE")
+                assert await headless_rm.initialize() is True, "Headless LIVE init must survive pending Groww credentials"
+                assert headless_rm.is_halted is False and headless_rm._live_auth_ready is False
+                unauth_dec = {
+                    "action": "ENTER_CALL",
+                    "symbol": "OPT:NIFTY:25800CE",
+                    "confidence": 96,
+                    "_session_ctx": {"market_session": "MID_SESSION", "is_market_open": True, "new_entries_allowed": True},
+                    "_data_age_seconds": 1.0,
+                }
+                assert await headless_rm.process_decision(unauth_dec) is True
+                assert unauth_dec.get("risk_controls", {}).get("execution_authorized") is False
+                assert "GROWW_AUTH_REQUIRED" in (unauth_dec.get("risk_controls", {}).get("block_reasons") or []), f"Expected GROWW_AUTH_REQUIRED, got {unauth_dec}"
+
+                # Prior-day daily-loss/loss-streak halt auto-clears next day; explicit Kill Switch remains sticky
+                prev_day = rm_mod.datetime.datetime.now(rm_mod.IST).date() - rm_mod.datetime.timedelta(days=1)
+                headless_rm.current_trade_date = prev_day
+                headless_rm.is_halted = True
+                headless_rm.consecutive_losses = 3
+                headless_rm._manual_kill_switch_halt = False
+                assert headless_rm._rollover_trade_date_if_needed() is True
+                assert headless_rm.is_halted is False and headless_rm.consecutive_losses == 0
+
+                headless_rm.current_trade_date = prev_day
+                headless_rm.is_halted = True
+                headless_rm._manual_kill_switch_halt = True
+                assert headless_rm._rollover_trade_date_if_needed() is True
+                assert headless_rm.is_halted is True, "Manual Kill Switch halt must stay sticky across rollover"
+
+                # Dashboard PAPER <-> LIVE choice persisted in SQLite overrides .env default across restarts
+                assert db_mod.resolve_trading_mode("PAPER") == "PAPER"
+                db_mod.set_setting("TRADING_MODE", "LIVE")
+                assert db_mod.resolve_trading_mode("PAPER") == "LIVE"
+                db_mod.set_setting("TRADING_MODE", "PAPER")
+                assert db_mod.resolve_trading_mode("LIVE") == "PAPER"
+            finally:
+                settings.GROWW_API_KEY = orig_gk
+                settings.GROWW_API_SECRET = orig_gs
+                settings.GROWW_ACCESS_TOKEN = orig_gt
+                settings.reload_groww_env = orig_reload
+
+            print("  Orderflow rollover, Super-Quant, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db
             em_mod.DB_PATH = orig_db
+            md_mod.DB_PATH = orig_db
             try:
-                if os.path.exists(tmp_db):
-                    os.remove(tmp_db)
+                for p_rem in (tmp_db, os.path.join(tmp_dir, "iso_records.db")):
+                    if os.path.exists(p_rem):
+                        os.remove(p_rem)
                 os.rmdir(tmp_dir)
             except Exception:
                 pass
-        gr = GrowwRouter()
-        await gr.shutdown()
         assert EODSummarizer is not None
-        print("  RiskManager non-looping exit, hydration, and GrowwRouter verified cleanly")
+        print("  RiskManager non-looping exit and hydration verified cleanly")
 
     asyncio.run(verify_mem())
 

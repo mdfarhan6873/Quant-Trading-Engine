@@ -56,8 +56,8 @@ class LLMClient:
         self.cerebras_key = (getattr(settings, "CEREBRAS_API_KEY", "") or "").strip()
         self.ollama_base_url = (getattr(settings, "OLLAMA_BASE_URL", "http://127.0.0.1:11434") or "").strip().rstrip("/")
         self.ollama_model = (getattr(settings, "OLLAMA_MODEL", "llama3.1:8b") or "llama3.1:8b").strip()
-        is_live = str(getattr(settings, "TRADING_MODE", "PAPER")).upper() == "LIVE"
-        self.min_confidence = 90 if is_live else max(70, int(getattr(settings, "LLM_MIN_CONFIDENCE", 78) or 78))
+        # Unified Institutional Sniper minimum confidence across BOTH PAPER & LIVE modes
+        self.min_confidence = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
         self._client: Optional[httpx.AsyncClient] = None
         self._rate_limit_until: Dict[str, float] = {}
         self.provider_status: Dict[str, Dict[str, Any]] = self._init_provider_status()
@@ -177,7 +177,7 @@ class LLMClient:
     @property
     def client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(75.0, connect=8.0))
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=6.0))
         return self._client
 
     def has_any_cloud_key(self) -> bool:
@@ -283,7 +283,14 @@ class LLMClient:
                     getattr(settings, "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),
                     system_prompt,
                     user_content,
-                    extra_headers={"HTTP-Referer": "http://localhost:3000", "X-Title": "JINI Quant Terminal"},
+                    extra_headers={
+                        k: v
+                        for k, v in {
+                            "HTTP-Referer": (getattr(settings, "PUBLIC_APP_URL", "") or "").strip(),
+                            "X-Title": "JINI Quant Terminal",
+                        }.items()
+                        if v
+                    },
                 ),
             ))
         if self.cerebras_key and not self._is_provider_cooling("cerebras"):
@@ -417,6 +424,12 @@ class LLMClient:
         merged["reason"] = " | ".join(reasons)
         merged["direction_confidence"] = avg_dir
         merged["setup_confidence"] = avg_setup
+        cd_vals = [d.get("cooldown_seconds") for d in decisions if d.get("cooldown_seconds") is not None]
+        if cd_vals:
+            try:
+                merged["cooldown_seconds"] = int(round(max(float(v) for v in cd_vals)))
+            except (TypeError, ValueError):
+                pass
 
         if all_agree and first_action not in ("OBSERVE", "HOLD", "NO_TRADE", "MARKET_CLOSED"):
             merged["confidence"] = avg_conf
@@ -558,10 +571,36 @@ class LLMClient:
                 decision["reason"] = f"[SESSION GUARD: {mkt_phase} blocks new option entries] {decision.get('reason', '')}"
 
         is_entry = action in ("ENTER_CALL", "ENTER_PUT", "BUY")
+        min_conf_req = max(90, int(getattr(self, "min_confidence", 90) or 90))
         execution_authorized = False
         if is_entry:
             effective_entry_conf = entry_conf_val if decision.get("entry_confidence") is not None else confidence
-            if hard_unavailable > 0:
+            dir_u = str(decision.get("direction") or "").upper()
+            dir_mismatch = (
+                (action == "ENTER_CALL" and dir_u == "BEARISH")
+                or (action == "ENTER_PUT" and dir_u == "BULLISH")
+            )
+            audit_sm = (audit or {}).get("summary_metrics") or {} if isinstance(audit, dict) else {}
+            total_eval = int(audit_sm.get("total_factors_evaluated") or 0)
+            net_align_v = float(audit_sm.get("net_alignment_pct") or 0.0)
+            dom_bias_v = str(audit_sm.get("dominant_bias") or "").upper()
+            bias_mismatch_32 = (
+                total_eval >= 16
+                and (
+                    net_align_v < 74.0
+                    or (action == "ENTER_CALL" and dom_bias_v != "BULLISH")
+                    or (action == "ENTER_PUT" and dom_bias_v != "BEARISH")
+                )
+            )
+            if dir_mismatch:
+                decision["blocked_action"] = action
+                decision["action"] = "OBSERVE"
+                decision["symbol"] = ""
+                lots = 0
+                entry_conf_val = 0
+                block_reasons.append(f"DIRECTION_ACTION_CONFLICT:{action}_VS_{dir_u}")
+                decision["reason"] = f"[PYTHON AUDIT GUARDRAIL: {action} conflicts with direction={dir_u}] {decision.get('reason', '')}"
+            elif hard_unavailable > 0:
                 decision["action"] = "OBSERVE"
                 decision["direction"] = "NEUTRAL"
                 decision["symbol"] = ""
@@ -576,14 +615,26 @@ class LLMClient:
                 entry_conf_val = 0
                 block_reasons.append(f"CRITICAL_CONFLICTS:{critical_conflicts}")
                 decision["reason"] = f"[PYTHON AUDIT GUARDRAIL: {critical_conflicts} critical conflicts (>2 max)] {decision.get('reason', '')}"
-            elif effective_entry_conf < self.min_confidence:
+            elif bias_mismatch_32:
+                decision["blocked_action"] = action
                 decision["action"] = "OBSERVE"
                 decision["symbol"] = ""
                 lots = 0
                 entry_conf_val = 0
-                block_reasons.append(f"LOW_ENTRY_CONFIDENCE:{effective_entry_conf}<{self.min_confidence}")
+                if net_align_v < 74.0:
+                    block_reasons.append(f"SNIPER_LOW_FACTOR_ALIGNMENT:{net_align_v:.1f}<74.0")
+                    decision["reason"] = f"[SNIPER PATIENCE GUARD: 32-factor alignment {net_align_v:.1f}% < 74%] {decision.get('reason', '')}"
+                else:
+                    block_reasons.append(f"SNIPER_BIAS_MISMATCH:{action}_VS_{dom_bias_v}")
+                    decision["reason"] = f"[SNIPER PATIENCE GUARD: {action} conflicts with 32-factor bias {dom_bias_v}] {decision.get('reason', '')}"
+            elif effective_entry_conf < min_conf_req:
+                decision["action"] = "OBSERVE"
+                decision["symbol"] = ""
+                lots = 0
+                entry_conf_val = 0
+                block_reasons.append(f"LOW_ENTRY_CONFIDENCE:{effective_entry_conf}<{min_conf_req}")
                 decision["reason"] = (
-                    f"[PATIENCE GUARDRAIL: Entry confidence {effective_entry_conf:.0f}% < {self.min_confidence}%] "
+                    f"[PATIENCE GUARDRAIL: Entry confidence {effective_entry_conf:.0f}% < {min_conf_req}%] "
                     f"{decision.get('reason', '')}"
                 )
             else:
@@ -597,7 +648,15 @@ class LLMClient:
         decision["direction_confidence"] = dir_conf_val
         decision["setup_confidence"] = setup_conf_val
         decision["entry_confidence"] = entry_conf_val
-        decision["risk_controls"] = {
+        cd_val: Optional[int] = None
+        if decision.get("cooldown_seconds") is not None:
+            try:
+                cd_val = int(round(max(0.0, min(1800.0, float(decision["cooldown_seconds"])))))
+                decision["cooldown_seconds"] = cd_val
+            except (TypeError, ValueError):
+                decision.pop("cooldown_seconds", None)
+                cd_val = None
+        rc_doc = {
             "execution_authorized": execution_authorized,
             "max_lots_permitted": lots if execution_authorized else 0,
             "min_confidence_required": self.min_confidence,
@@ -605,6 +664,9 @@ class LLMClient:
             "market_session": session_ctx.get("market_session") if session_ctx else decision.get("market_session"),
             "new_entries_allowed": session_ctx.get("new_entries_allowed") if session_ctx else True,
         }
+        if cd_val is not None:
+            rc_doc["llm_cooldown_seconds"] = cd_val
+        decision["risk_controls"] = rc_doc
         return decision
 
     async def _call_tokenrouter(self, system_prompt: str, user_content: str) -> Optional[Dict[str, Any]]:
@@ -1047,6 +1109,9 @@ class LLMClient:
                     "lots",
                     "direction",
                     "setup",
+                    "stop_loss",
+                    "take_profit",
+                    "cooldown_seconds",
                 ):
                     if k not in decision and k in inner:
                         decision[k] = inner[k]

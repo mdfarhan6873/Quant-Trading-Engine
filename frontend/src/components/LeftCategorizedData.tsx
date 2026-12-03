@@ -54,6 +54,9 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
   // Find true closest ATM Call & Put strikes
   const niftyChain = opt?.chain?.NIFTY || {};
   const { ceKey: atmCEKey, peKey: atmPEKey, ce: optCE, pe: optPE } = findNearestATMOptions(niftyChain, niftySpot);
+  const usePutGreeks = (fl?.NIFTY_CVD ?? 0) < 0 && Boolean(optPE?.delta !== undefined);
+  const activeGreeksOpt = usePutGreeks ? optPE : (optCE || optPE);
+  const activeGreeksLeg = usePutGreeks ? "PE" : optCE ? "CE" : optPE ? "PE" : "";
 
   // Polarity-aware Order Book Imbalance: CE Bid/Ask vs PE Bid/Ask skew (>1 bullish, <1 bearish)
   const ceObi = (optCE?.tsq || 0) > 0 ? (optCE!.tbq || 0) / optCE!.tsq! : null;
@@ -399,25 +402,37 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                 {/* 9–13: Greeks Matrix */}
                 <div className="bg-white p-2 rounded border border-slate-200 shadow-2xs">
                   <div className="flex items-center justify-between text-[10px] text-slate-500 mb-1">
-                    <span className="font-semibold">9–13. BLACK-SCHOLES GREEKS</span>
-                    <span className="text-sky-700 font-semibold text-[9px]">{optCE?.delta ? "VOLLIB SOLVED" : "PENDING"}</span>
+                    <span className="font-semibold">
+                      9–13. BLACK-SCHOLES GREEKS{activeGreeksLeg ? ` (${activeGreeksLeg})` : ""}
+                    </span>
+                    <span className="text-sky-700 font-semibold text-[9px]">
+                      {activeGreeksOpt?.delta !== undefined ? "VOLLIB SOLVED" : "PENDING"}
+                    </span>
                   </div>
                   <div className="grid grid-cols-4 gap-1 text-center">
                     <div className="bg-slate-50 border border-slate-200 p-1 rounded">
                       <span className="text-[8px] text-slate-500 block">DELTA (Δ)</span>
-                      <span className="text-[10px] font-bold text-sky-700">{optCE?.delta ? optCE.delta.toFixed(2) : "—"}</span>
+                      <span className="text-[10px] font-bold text-sky-700">
+                        {activeGreeksOpt?.delta !== undefined ? activeGreeksOpt.delta.toFixed(2) : "—"}
+                      </span>
                     </div>
                     <div className="bg-slate-50 border border-slate-200 p-1 rounded">
                       <span className="text-[8px] text-slate-500 block">GAMMA (Γ)</span>
-                      <span className="text-[10px] font-bold text-purple-700">{optCE?.gamma ? optCE.gamma.toFixed(4) : "—"}</span>
+                      <span className="text-[10px] font-bold text-purple-700">
+                        {activeGreeksOpt?.gamma !== undefined ? activeGreeksOpt.gamma.toFixed(4) : "—"}
+                      </span>
                     </div>
                     <div className="bg-slate-50 border border-slate-200 p-1 rounded">
                       <span className="text-[8px] text-slate-500 block">THETA (Θ)</span>
-                      <span className="text-[10px] font-bold text-rose-600">{optCE?.theta ? optCE.theta.toFixed(1) : "—"}</span>
+                      <span className="text-[10px] font-bold text-rose-600">
+                        {activeGreeksOpt?.theta !== undefined ? activeGreeksOpt.theta.toFixed(1) : "—"}
+                      </span>
                     </div>
                     <div className="bg-slate-50 border border-slate-200 p-1 rounded">
                       <span className="text-[8px] text-slate-500 block">IV (%)</span>
-                      <span className="text-[10px] font-bold text-amber-700">{optCE?.iv ? `${optCE.iv.toFixed(1)}%` : "—"}</span>
+                      <span className="text-[10px] font-bold text-amber-700">
+                        {activeGreeksOpt?.iv !== undefined ? `${activeGreeksOpt.iv.toFixed(1)}%` : "—"}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -439,7 +454,7 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                       <span className="text-[9px] text-slate-500 block">NET GEX</span>
                       <span className={`text-[12px] font-bold ${(opt?.NIFTY_GEX || 0) >= 0 ? "text-sky-700" : "text-rose-600"}`}>
                         {opt?.NIFTY_GEX !== undefined && opt.NIFTY_GEX !== 0
-                          ? `${opt.NIFTY_GEX > 0 ? "+" : ""}${(opt.NIFTY_GEX / 10000000).toFixed(2)} Cr`
+                          ? `${opt.NIFTY_GEX > 0 ? "+" : ""}${(opt.NIFTY_GEX / 1e9).toFixed(2)} B`
                           : "—"}
                       </span>
                     </div>

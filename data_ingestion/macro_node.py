@@ -22,6 +22,7 @@ class MacroDataNode:
         self.polling_interval = 120  # Refresh every 2 minutes for real-time global macro accuracy
         self._last_fii_fetch_ts = 0.0
         self._cached_fii_dii: dict = {}
+        self._upstox_gift_unsupported_until: float = 0.0
 
         self.tickers = {
             "DXY": "DX-Y.NYB",
@@ -93,10 +94,17 @@ class MacroDataNode:
                             price = float(str(row[2]).replace(",", ""))
                             net_chg = float(str(row[3]).replace(",", ""))
                             pct_chg = float(str(row[4]).replace(",", ""))
+                            prev_c = None
+                            if len(row) > 8 and str(row[8]).strip():
+                                try:
+                                    prev_c = float(str(row[8]).replace(",", ""))
+                                except Exception:
+                                    prev_c = None
                             return {
                                 "price": price,
                                 "change": net_chg,
                                 "pct_change": pct_chg,
+                                "prev_close": prev_c,
                                 "state": row[23] if len(row) > 23 else "",
                                 "source": "moneycontrol_gift_nifty",
                             }
@@ -105,33 +113,35 @@ class MacroDataNode:
         return {}
 
     async def fetch_upstox_gift_nifty(self):
-        """Fetch real-time GIFT Nifty from Upstox REST API (when authenticated) or Moneycontrol fallback."""
-        if settings.UPSTOX_ACCESS_TOKEN:
+        """Fetch real-time GIFT Nifty from Upstox Analytics API (when supported) or Moneycontrol fallback."""
+        token = getattr(settings, "UPSTOX_DATA_TOKEN", "")
+        if token and time.time() >= self._upstox_gift_unsupported_until:
             url = "https://api.upstox.com/v2/market-quote/quotes"
             headers = {
                 "Accept": "application/json",
-                "Authorization": f"Bearer {settings.UPSTOX_ACCESS_TOKEN}",
+                "Authorization": f"Bearer {token}",
             }
             try:
                 async with httpx.AsyncClient(timeout=4.0) as client:
-                    resp = await client.get(url, headers=headers, params={"instrument_key": "GLOBAL_INDEX|SGX NIFTY"})
-                    if resp.status_code == 200:
+                    for g_key in ("GLOBAL_INDEX|GIFT NIFTY", "GLOBAL_INDEX|SGX NIFTY"):
+                        resp = await client.get(url, headers=headers, params={"instrument_key": g_key})
+                        if resp.status_code != 200:
+                            continue
                         data = resp.json().get("data", {})
-                        if "GLOBAL_INDEX:SGX NIFTY" in data:
-                            item = data["GLOBAL_INDEX:SGX NIFTY"]
-                            lp = item.get("last_price")
-                            if lp:
-                                lp_f = float(lp)
-                                prev_c = float((item.get("ohlc") or {}).get("close") or 0.0)
-                                net_chg = float(item.get("net_change") or (lp_f - prev_c if prev_c > 0 else 0.0))
-                                pct_chg = round((net_chg / prev_c) * 100.0, 2) if prev_c > 0 else 0.0
-                                if net_chg == 0.0:
-                                    # Enrich change from Moneycontrol GIFT Nifty if Upstox quote omits net_change
-                                    mc = await asyncio.to_thread(self._fetch_gift_nifty_sync)
-                                    if mc.get("change"):
-                                        net_chg = float(mc["change"])
-                                        pct_chg = float(mc.get("pct_change") or 0.0)
-                                return {"price": lp_f, "change": round(net_chg, 2), "pct_change": pct_chg, "source": "upstox"}
+                        item = data.get(g_key.replace("|", ":")) or (next(iter(data.values()), None) if isinstance(data, dict) else None)
+                        if isinstance(item, dict) and item.get("last_price"):
+                            lp_f = float(item["last_price"])
+                            prev_c = float((item.get("ohlc") or {}).get("close") or 0.0)
+                            net_chg = float(item.get("net_change") or (lp_f - prev_c if prev_c > 0 else 0.0))
+                            pct_chg = round((net_chg / prev_c) * 100.0, 2) if prev_c > 0 else 0.0
+                            if net_chg == 0.0:
+                                mc = await asyncio.to_thread(self._fetch_gift_nifty_sync)
+                                if mc.get("change"):
+                                    net_chg = float(mc["change"])
+                                    pct_chg = float(mc.get("pct_change") or 0.0)
+                            return {"price": lp_f, "change": round(net_chg, 2), "pct_change": pct_chg, "source": "upstox"}
+                    # Upstox /v2/market-quote/quotes does not populate GLOBAL_INDEX; cache miss 1h
+                    self._upstox_gift_unsupported_until = time.time() + 3600.0
             except Exception:
                 pass
 
@@ -260,6 +270,8 @@ class MacroDataNode:
             macro_data["GIFT_NIFTY"] = gift["price"]
             macro_data["GIFT_NIFTY_change"] = gift.get("change", 0.0)
             macro_data["GIFT_NIFTY_pct"] = gift.get("pct_change", 0.0)
+            if gift.get("prev_close") is not None:
+                macro_data["GIFT_NIFTY_prev"] = gift.get("prev_close")
 
         news_data = await self.fetch_news()
         # FII/DII institutional figures settle once EOD; throttle NSE/NSDL scraping to every 15 minutes
@@ -287,9 +299,11 @@ class MacroDataNode:
         )
 
     async def run(self):
-        """Polls on startup and every 2 minutes thereafter."""
+        """Polls on startup, every 2 minutes (08:30-15:45), and every 10 minutes off-hours."""
+        from strategy_engine.state_builder import get_active_market_window_status
+
         self.is_running = True
-        logger.info("Macro Data Node started (2-minute polling).")
+        logger.info("Macro Data Node started (2-minute market / 10-minute off-hours polling).")
 
         while self.is_running:
             try:
@@ -297,7 +311,9 @@ class MacroDataNode:
             except Exception as e:
                 logger.error(f"Macro Node Failure: {e}")
 
-            await asyncio.sleep(self.polling_interval)
+            is_active_win, secs_to_active = get_active_market_window_status()
+            sleep_s = float(self.polling_interval) if is_active_win else min(600.0, max(10.0, secs_to_active))
+            await asyncio.sleep(sleep_s)
 
     async def stop(self):
         self.is_running = False

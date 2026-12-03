@@ -1,0 +1,19 @@
+[Unit]
+Description=JINI Quant AI Trading Engine (FastAPI Single-Worker)
+After=network-online.target docker.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Trading_Algorithm_Software
+Environment="TZ=Asia/Kolkata"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/ubuntu/Trading_Algorithm_Software/venv/bin/uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips *
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/ubuntu/Trading_Algorithm_Software/logs/systemd_stdout.log
+StandardError=append:/home/ubuntu/Trading_Algorithm_Software/logs/systemd_stderr.log
+
+[Install]
+WantedBy=multi-user.target

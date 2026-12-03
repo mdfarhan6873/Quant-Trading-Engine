@@ -1,8 +1,10 @@
 import asyncio
+import datetime
 import json
 import logging
 import time
 from typing import Any, Dict
+import pytz
 from core.redis_client import redis_db
 
 logger = logging.getLogger(__name__)
@@ -11,20 +13,54 @@ logger = logging.getLogger(__name__)
 class OrderflowEngine:
     """
     Computes real-time Orderflow metrics from raw tick data:
-    1. Cumulative Volume Delta (CVD)
-    2. Put-Call Ratio (PCR)
-    3. VWAP (Volume Weighted Average Price)
-    4. Advance/Decline (A/D) Ratio
-    5. Order Book Imbalance (OBI)
+    1. Cumulative Volume Delta (CVD) with strict IST daily rollover reset & L1 Lee-Ready classification
+    2. VWAP (Volume Weighted Average Price)
+    3. Advance/Decline (A/D) Ratio
+    4. Order Book Imbalance (OBI)
     """
 
     def __init__(self):
         self.is_running = False
+        self.tz = pytz.timezone("Asia/Kolkata")
+        self._last_reset_date: str = ""
         self.cumulative_volume_delta = {"NIFTY50": 0, "BANKNIFTY": 0}
         self.vwap_state = {
             "NIFTY50": {"cumulative_pv": 0.0, "cumulative_vol": 0},
             "BANKNIFTY": {"cumulative_pv": 0.0, "cumulative_vol": 0},
         }
+
+    @staticmethod
+    def _classify_aggressor(ltp: float, prev_ltp: float, tick: Dict[str, Any]) -> int:
+        best_bid = float(tick.get("bid") or 0.0)
+        best_ask = float(tick.get("ask") or 0.0)
+        if best_bid <= 0 or best_ask <= 0:
+            depth = (tick.get("bid_ask") or {}).get("depth") or []
+            if depth and isinstance(depth, list):
+                best_bid = float(depth[0].get("bidP") or 0.0)
+                best_ask = float(depth[0].get("askP") or 0.0)
+        if best_ask > best_bid > 0:
+            if ltp >= best_ask:
+                return 1
+            if ltp <= best_bid:
+                return -1
+        return 1 if ltp > prev_ltp else (-1 if ltp < prev_ltp else 0)
+
+    async def _ensure_daily_rollover(self, today_ist: str):
+        """Resets intraday CVD and VWAP accumulators cleanly when the IST session date changes."""
+        if self._last_reset_date == today_ist:
+            return
+        self._last_reset_date = today_ist
+        for metric_key in ("NIFTY50", "BANKNIFTY"):
+            existing = await redis_db.get_json(f"METRIC:CVD:{metric_key}")
+            if not existing or existing.get("date") != today_ist:
+                self.cumulative_volume_delta[metric_key] = 0
+                self.vwap_state[metric_key] = {"cumulative_pv": 0.0, "cumulative_vol": 0}
+                await redis_db.set_json(
+                    f"METRIC:CVD:{metric_key}",
+                    {"cvd": 0, "date": today_ist, "updated_at": time.time()},
+                )
+            else:
+                self.cumulative_volume_delta[metric_key] = int(existing.get("cvd") or 0)
 
     async def process_tick(self, tick: Dict[str, Any]):
         """Processes a single tick and updates VWAP, CVD, and Order Book Imbalance."""
@@ -34,20 +70,26 @@ class OrderflowEngine:
         if ltp <= 0:
             return
 
+        today_ist = datetime.datetime.now(self.tz).date().isoformat()
+        await self._ensure_daily_rollover(today_ist)
+
         prev_tick_str = await redis_db.redis.get(f"PREV_TICK:{symbol}")
         prev_ltp = ltp
         prev_vol = vol
         prev_source = tick.get("source")
+        prev_date = None
         if prev_tick_str:
             prev_tick = json.loads(prev_tick_str)
             prev_ltp = float(prev_tick.get("ltp", ltp) or ltp)
             prev_vol = int(float(prev_tick.get("volume", vol) or vol))
             prev_source = prev_tick.get("source")
+            prev_date = prev_tick.get("trade_date")
 
-        # Never treat source switches (NSE vs Upstox) or session resets (vol < prev_vol) as single-tick surges
+        # Never treat overnight carry, source switches (NSE vs Upstox), or session resets as single-tick surges
+        same_day = (prev_date == today_ist) if prev_date else True
         same_source = (prev_source == tick.get("source")) if prev_source else True
-        tick_volume = (vol - prev_vol) if (prev_tick_str and same_source and vol >= prev_vol) else 0
-        if tick_volume > 500000:
+        tick_volume = (vol - prev_vol) if (prev_tick_str and same_day and same_source and vol >= prev_vol) else 0
+        if tick_volume > 2500000:
             # Cap single-tick delta spike to protect CVD against feed reconnect jumps
             tick_volume = 0
 
@@ -56,37 +98,41 @@ class OrderflowEngine:
         tick_vwap = float(tick.get("vwap", 0.0) or 0.0)
         if symbol == "FUT:NIFTY:CURR":
             if tick_vwap > 0:
-                await redis_db.set_json("METRIC:VWAP:NIFTY50", {"vwap": round(tick_vwap, 2), "updated_at": now_ts})
+                await redis_db.set_json("METRIC:VWAP:NIFTY50", {"vwap": round(tick_vwap, 2), "date": today_ist, "updated_at": now_ts})
             elif tick_volume > 0:
                 self.vwap_state["NIFTY50"]["cumulative_pv"] += ltp * tick_volume
                 self.vwap_state["NIFTY50"]["cumulative_vol"] += tick_volume
                 vwap = self.vwap_state["NIFTY50"]["cumulative_pv"] / self.vwap_state["NIFTY50"]["cumulative_vol"]
-                await redis_db.set_json("METRIC:VWAP:NIFTY50", {"vwap": round(vwap, 2), "updated_at": now_ts})
+                await redis_db.set_json("METRIC:VWAP:NIFTY50", {"vwap": round(vwap, 2), "date": today_ist, "updated_at": now_ts})
         elif symbol == "FUT:BANKNIFTY:CURR":
             if tick_vwap > 0:
-                await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(tick_vwap, 2), "updated_at": now_ts})
+                await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(tick_vwap, 2), "date": today_ist, "updated_at": now_ts})
             elif tick_volume > 0:
                 self.vwap_state["BANKNIFTY"]["cumulative_pv"] += ltp * tick_volume
                 self.vwap_state["BANKNIFTY"]["cumulative_vol"] += tick_volume
                 vwap = self.vwap_state["BANKNIFTY"]["cumulative_pv"] / self.vwap_state["BANKNIFTY"]["cumulative_vol"]
-                await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(vwap, 2), "updated_at": now_ts})
+                await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(vwap, 2), "date": today_ist, "updated_at": now_ts})
 
-        # 2. Cumulative Volume Delta (CVD) - preserve & stay synchronized with Redis across poller/WS switches
-        if prev_tick_str and tick_volume > 0:
-            direction = 1 if ltp > prev_ltp else (-1 if ltp < prev_ltp else 0)
+        # 2. Cumulative Volume Delta (CVD) - Lee-Ready when L1 depth exists, strictly day-isolated
+        if prev_tick_str and same_day and tick_volume > 0:
+            direction = self._classify_aggressor(ltp, prev_ltp, tick)
             if direction != 0:
-                if symbol == "FUT:NIFTY:CURR":
-                    existing = await redis_db.get_json("METRIC:CVD:NIFTY50")
-                    base_cvd = int(existing["cvd"]) if (existing and isinstance(existing.get("cvd"), (int, float))) else self.cumulative_volume_delta["NIFTY50"]
-                    self.cumulative_volume_delta["NIFTY50"] = base_cvd + (direction * tick_volume)
-                    await redis_db.set_json("METRIC:CVD:NIFTY50", {"cvd": int(self.cumulative_volume_delta["NIFTY50"]), "updated_at": now_ts})
-                elif symbol == "FUT:BANKNIFTY:CURR":
-                    existing = await redis_db.get_json("METRIC:CVD:BANKNIFTY")
-                    base_cvd = int(existing["cvd"]) if (existing and isinstance(existing.get("cvd"), (int, float))) else self.cumulative_volume_delta["BANKNIFTY"]
-                    self.cumulative_volume_delta["BANKNIFTY"] = base_cvd + (direction * tick_volume)
-                    await redis_db.set_json("METRIC:CVD:BANKNIFTY", {"cvd": int(self.cumulative_volume_delta["BANKNIFTY"]), "updated_at": now_ts})
+                metric_key = "NIFTY50" if symbol == "FUT:NIFTY:CURR" else ("BANKNIFTY" if symbol == "FUT:BANKNIFTY:CURR" else "")
+                if metric_key:
+                    existing = await redis_db.get_json(f"METRIC:CVD:{metric_key}")
+                    if existing and existing.get("date") == today_ist and isinstance(existing.get("cvd"), (int, float)):
+                        base_cvd = int(existing["cvd"])
+                    else:
+                        base_cvd = self.cumulative_volume_delta[metric_key]
+                    self.cumulative_volume_delta[metric_key] = base_cvd + (direction * tick_volume)
+                    await redis_db.set_json(
+                        f"METRIC:CVD:{metric_key}",
+                        {"cvd": int(self.cumulative_volume_delta[metric_key]), "date": today_ist, "updated_at": now_ts},
+                    )
 
-        await redis_db.set_json(f"PREV_TICK:{symbol}", tick)
+        prev_payload = dict(tick)
+        prev_payload["trade_date"] = today_ist
+        await redis_db.set_json(f"PREV_TICK:{symbol}", prev_payload)
 
         # 3. Order Book Imbalance (Top 5 Bid/Ask or TBQ/TSQ)
         depth = tick.get("bid_ask", {}).get("depth", [])
@@ -100,41 +146,6 @@ class OrderflowEngine:
         if total_ask_qty > 0:
             imbalance = round(total_bid_qty / total_ask_qty, 2)
             await redis_db.set_json(f"METRIC:IMBALANCE:{symbol}", {"ratio": imbalance})
-
-    async def calculate_pcr(self):
-        """Periodically scans all Option OIs to calculate Put-Call Ratio for both indices."""
-        indices = [("NIFTY", "NIFTY50"), ("BANKNIFTY", "BANKNIFTY")]
-
-        for index_prefix, metric_name in indices:
-            try:
-                cursor = 0
-                call_oi = 0.0
-                put_oi = 0.0
-
-                while True:
-                    cursor, keys = await redis_db.redis.scan(cursor, match=f"LTP:OPT:{index_prefix}:*", count=200)
-                    for raw_key in keys:
-                        key = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else raw_key
-                        data_str = await redis_db.redis.get(key)
-                        if data_str:
-                            data = json.loads(data_str)
-                            symbol = data.get("symbol", "")
-                            oi = float(data.get("oi", 0) or 0)
-                            if symbol.endswith("CE"):
-                                call_oi += oi
-                            elif symbol.endswith("PE"):
-                                put_oi += oi
-                    if not cursor:
-                        break
-
-                if call_oi > 0:
-                    pcr = round(put_oi / call_oi, 4)
-                    await redis_db.set_json(
-                        f"METRIC:PCR:{metric_name}",
-                        {"pcr": pcr, "put_oi": put_oi, "call_oi": call_oi},
-                    )
-            except Exception as e:
-                logger.error(f"Error calculating PCR for {metric_name}: {e}")
 
     async def calculate_adv_dec(self):
         """Calculates Advance/Decline Ratio from fresh NSE 50-stock breadth or real-time Upstox EQ ticks."""
@@ -155,7 +166,14 @@ class OrderflowEngine:
                     ad_ratio = round(adv / max(dec, 1), 2)
                     await redis_db.set_json(
                         "METRIC:AD_RATIO",
-                        {"advances": adv, "declines": dec, "unchanged": int(nifty_raw.get("unchanged", 0)), "ratio": ad_ratio},
+                        {
+                            "advances": adv,
+                            "declines": dec,
+                            "unchanged": int(nifty_raw.get("unchanged", 0)),
+                            "ratio": ad_ratio,
+                            "source": "nse_cached",
+                            "updated_at": time.time(),
+                        },
                     )
                     return
 
@@ -184,15 +202,22 @@ class OrderflowEngine:
 
             if adv + dec > 0:
                 ad_ratio = round(adv / max(dec, 1), 2)
-                await redis_db.set_json("METRIC:AD_RATIO", {"advances": adv, "declines": dec, "ratio": ad_ratio})
+                await redis_db.set_json(
+                    "METRIC:AD_RATIO",
+                    {"advances": adv, "declines": dec, "ratio": ad_ratio, "source": "upstox_eq_scan", "updated_at": time.time()},
+                )
         except Exception as e:
             logger.error(f"Error calculating A/D Ratio: {e}")
 
     async def periodic_aggregations(self):
-        """Updates fallback A/D Ratio every 5 seconds (PCR is maintained exclusively by GreeksEngine)."""
+        """Updates fallback A/D Ratio every 5s active / 30s off-hours (PCR maintained by GreeksEngine)."""
+        from strategy_engine.state_builder import get_active_market_window_status
+
         while self.is_running:
             await self.calculate_adv_dec()
-            await asyncio.sleep(5)
+            is_active_win, secs_to_active = get_active_market_window_status()
+            sleep_s = 5.0 if is_active_win else min(30.0, max(5.0, secs_to_active))
+            await asyncio.sleep(sleep_s)
 
     async def run(self):
         """Listens to TICK_STREAM with automatic Pub/Sub reconnect recovery so CVD/VWAP never freeze."""

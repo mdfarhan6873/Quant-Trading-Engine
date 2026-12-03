@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import json
 import logging
+import math
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -44,6 +45,7 @@ class LiveMarketPoller:
         self._nse_session = None
         self._nse_cookies_ts = 0.0
         self._expiry_cache: Dict[str, str] = {}
+        self._lot_sizes: Dict[str, int] = {"NIFTY": 65, "BANKNIFTY": 30}
         self._prev_fut_state: Dict[str, Dict[str, float]] = {}
         self._cvd_state: Dict[str, int] = {"NIFTY50": 0, "BANKNIFTY": 0}
         self._prev_opt_state: Dict[str, Dict[str, float]] = {}
@@ -53,11 +55,14 @@ class LiveMarketPoller:
         self.heavyweight_weights: Dict[str, float] = {}
         self.heavyweight_isins: Dict[str, str] = {}
         self._last_constituents_ts: float = 0.0
+        self._last_constituents_source: str = ""
+        self._last_constituents_preopen: bool = False
         self._hist_tail_cache: Dict[str, tuple[str, float, Dict[int, Dict[str, Any]]]] = {}
         self._upstox_backoff_until: float = 0.0
         self._nse_backoff_until: float = 0.0
         self._last_nse_indices_ts: float = 0.0
         self._last_nse_oc_ts: float = 0.0
+        self._last_offhours_http_ts: float = 0.0
 
     def _get_nse_session(self):
         from curl_cffi import requests as creq
@@ -192,10 +197,11 @@ class LiveMarketPoller:
 
     def _fetch_nse_derivatives_sync(self, index_name: str, spot_price: float) -> Dict[str, Any]:
         """
-        Fetches real Futures LTP/Volume/VWAP/OI and nearest-expiry ATM ± 20 Option Chain
-        (with real OI, ΔOI, IV, Bid/Ask depth, Spread, and Vollib Greeks) from NSE.
+        Fetches real Futures LTP/Volume/VWAP/OI and nearest-expiry +/-6% Option Chain
+        (with OI/delta_oi/volume normalized to shares, Bid/Ask depth, Spread, and Vollib Greeks) from NSE.
         """
-        result: Dict[str, Any] = {"futures": None, "options": [], "expiry": None, "lot_size": 65 if index_name == "NIFTY" else 30}
+        lot_sz = int(self._lot_sizes.get(index_name) or (65 if index_name == "NIFTY" else 30))
+        result: Dict[str, Any] = {"futures": None, "options": [], "expiry": None, "lot_size": lot_sz}
         try:
             s = self._get_nse_session()
 
@@ -218,10 +224,6 @@ class LiveMarketPoller:
                     front = futs[0]
                     contracts = int(float(front.get("totalTradedVolume", 0) or 0))
                     turnover = float(front.get("totalTurnover", 0.0) or 0.0)
-                    lot_sz = 65 if index_name == "NIFTY" else 30
-                    if front.get("volumeFreezeQuantity"):
-                        # Derive exact lot_size heuristically if possible, otherwise keep standard SEBI lot
-                        pass
                     vwap = round(turnover / (contracts * lot_sz), 2) if (contracts > 0 and turnover > 0) else 0.0
                     ltp = float(front.get("lastPrice", 0.0) or 0.0)
                     prev_close = float(front.get("prevClose", ltp) or ltp)
@@ -236,8 +238,8 @@ class LiveMarketPoller:
                         "pct_change": round(float(front.get("pchange", 0.0) or 0.0), 2),
                         "volume": contracts * lot_sz,
                         "contracts": contracts,
-                        "oi": int(float(front.get("openInterest", 0) or 0)),
-                        "delta_oi": int(float(front.get("changeinOpenInterest", 0) or 0)),
+                        "oi": int(float(front.get("openInterest", 0) or 0)) * lot_sz,
+                        "delta_oi": int(float(front.get("changeinOpenInterest", 0) or 0)) * lot_sz,
                         "vwap": vwap if vwap > 0 else round(ltp, 2),
                         "expiry_date": front.get("expiryDate", ""),
                         "bid_ask": {"depth": []},
@@ -280,8 +282,8 @@ class LiveMarketPoller:
                     rows = r_oc.json().get("records", {}).get("data", [])
                     step = 50 if index_name == "NIFTY" else 100
                     atm = int(round((spot_price or 25850) / step)) * step
-                    min_strike = atm - (20 * step)
-                    max_strike = atm + (20 * step)
+                    min_strike = (spot_price * 0.94) if spot_price > 0 else (atm - (20 * step))
+                    max_strike = (spot_price * 1.06) if spot_price > 0 else (atm + (20 * step))
                     dte = self.greeks.compute_dte_from_date(nearest_expiry)
 
                     for row in rows:
@@ -294,9 +296,10 @@ class LiveMarketPoller:
                                 continue
 
                             ltp = float(leg.get("lastPrice", 0.0) or 0.0)
-                            vol = int(float(leg.get("totalTradedVolume", 0) or 0))
-                            oi = int(float(leg.get("openInterest", 0) or 0))
-                            doi = int(float(leg.get("changeinOpenInterest", 0) or 0))
+                            # NSE option-chain-v3 reports volume/OI/changeInOI in contracts -> normalize to shares matching Upstox
+                            vol = int(float(leg.get("totalTradedVolume", 0) or 0)) * lot_sz
+                            oi = int(float(leg.get("openInterest", 0) or 0)) * lot_sz
+                            doi = int(float(leg.get("changeinOpenInterest", 0) or 0)) * lot_sz
                             bid_p = float(leg.get("buyPrice1", 0.0) or 0.0)
                             bid_q = int(float(leg.get("buyQuantity1", 0) or 0))
                             ask_p = float(leg.get("sellPrice1", 0.0) or 0.0)
@@ -335,12 +338,48 @@ class LiveMarketPoller:
                                     "depth": [{"bidP": bid_p, "bidQ": bid_q, "askP": ask_p, "askQ": ask_q}]
                                 },
                                 "expiry_date": nearest_expiry,
+                                "oi_unit": "shares",
                                 "source": "nse_official",
                                 "timestamp": time.time(),
                             })
         except Exception as e:
             logger.warning(f"NSE derivatives fetch error ({index_name}): {e}")
         return result
+
+    @staticmethod
+    def _normalize_capped_weights(raw_scores: Dict[str, float], max_pct: float = 12.0) -> Dict[str, float]:
+        """Normalizes positive weight scores to 100% while capping single-stock concentration."""
+        keys = list(raw_scores.keys())
+        n = len(keys)
+        if n == 0:
+            return {}
+        total_pos = sum(max(0.0, float(v)) for v in raw_scores.values())
+        if total_pos <= 0.0:
+            eq = round(100.0 / n, 2)
+            return {k: eq for k in keys}
+
+        eff_cap = max(max_pct, 100.0 / n + 0.01)
+        weights = {k: (max(0.0, float(raw_scores[k])) / total_pos) * 100.0 for k in keys}
+        for _ in range(n):
+            excess = 0.0
+            uncapped = []
+            for k in keys:
+                if weights[k] > eff_cap:
+                    excess += weights[k] - eff_cap
+                    weights[k] = eff_cap
+                elif weights[k] < eff_cap - 1e-6:
+                    uncapped.append(k)
+            if excess <= 1e-6 or not uncapped:
+                break
+            uncapped_sum = sum(weights[k] for k in uncapped)
+            if uncapped_sum <= 1e-9:
+                add_each = excess / len(uncapped)
+                for k in uncapped:
+                    weights[k] += add_each
+            else:
+                for k in uncapped:
+                    weights[k] += excess * (weights[k] / uncapped_sum)
+        return {k: round(v, 2) for k, v in weights.items()}
 
     def _fetch_nse_constituents_sync(self) -> Dict[str, Any]:
         """
@@ -418,9 +457,16 @@ class LiveMarketPoller:
                                 sym = str(row.get("Symbol") or "").strip().upper()
                                 isin = str(row.get("ISIN Code") or "").strip().upper()
                                 if sym and sym not in csv_meta:
-                                    csv_meta[sym] = {"isin": isin, "is_bank": idx_tag == "BANKNIFTY"}
-                                elif sym and idx_tag == "BANKNIFTY":
-                                    csv_meta[sym]["is_bank"] = True
+                                    csv_meta[sym] = {
+                                        "isin": isin,
+                                        "is_nifty50": idx_tag == "NIFTY50",
+                                        "is_bank": idx_tag == "BANKNIFTY",
+                                    }
+                                elif sym:
+                                    if idx_tag == "NIFTY50":
+                                        csv_meta[sym]["is_nifty50"] = True
+                                    if idx_tag == "BANKNIFTY":
+                                        csv_meta[sym]["is_bank"] = True
                             break
                     except Exception:
                         continue
@@ -456,22 +502,28 @@ class LiveMarketPoller:
                 except Exception as ue:
                     logger.debug(f"Upstox batch turnover ranking skipped: {ue}")
 
-            if turnover_by_sym:
-                total_turn = sum(turnover_by_sym.values()) or 1.0
+            total_turn = sum(turnover_by_sym.values())
+            if total_turn > 0.0:
                 ranked_syms = sorted(
                     csv_meta.keys(),
-                    key=lambda sm: (turnover_by_sym.get(sm, 0.0), 1 if csv_meta[sm]["is_bank"] else 0),
+                    key=lambda sm: (
+                        1 if csv_meta[sm].get("is_nifty50") else 0,
+                        math.sqrt(max(0.0, turnover_by_sym.get(sm, 0.0))),
+                        1 if csv_meta[sm].get("is_bank") else 0,
+                    ),
                     reverse=True,
                 )[:27]
-                out["symbols"] = ranked_syms
-                out["weights"] = {
-                    sm: round((turnover_by_sym.get(sm, 0.0) / total_turn) * 100.0, 2)
+                dampened_scores = {
+                    sm: math.sqrt(max(1.0, turnover_by_sym.get(sm, 0.0)))
+                    * (1.0 if csv_meta[sm].get("is_nifty50") else 0.35)
                     for sm in ranked_syms
                 }
+                out["symbols"] = ranked_syms
+                out["weights"] = self._normalize_capped_weights(dampened_scores, max_pct=12.0)
             else:
                 ranked_syms = sorted(
                     csv_meta.keys(),
-                    key=lambda sm: (1 if csv_meta[sm]["is_bank"] else 0, sm),
+                    key=lambda sm: (1 if csv_meta[sm].get("is_nifty50") else 0, 1 if csv_meta[sm].get("is_bank") else 0, sm),
                     reverse=True,
                 )[:27]
                 eq_wt = round(100.0 / max(1, len(ranked_syms)), 2)
@@ -950,10 +1002,77 @@ class LiveMarketPoller:
 
         return candles
 
+    async def _advance_fut_cvd(
+        self,
+        metric_key: str,
+        fut_doc: Dict[str, Any],
+        today_iso: str,
+        now_ts: float,
+        require_stale: bool = False,
+    ) -> None:
+        """Advances day-isolated futures CVD safely with rollover and source-switch guards."""
+        fut_vol = int(fut_doc.get("volume") or 0)
+        fut_ltp = float(fut_doc.get("ltp") or 0.0)
+        fut_src = str(fut_doc.get("source") or "")
+        if fut_ltp <= 0 or fut_vol <= 0:
+            return
+
+        cvd_doc = await redis_db.get_json(f"METRIC:CVD:{metric_key}") or {}
+        is_today = cvd_doc.get("date") == today_iso
+        if not is_today:
+            self._cvd_state[metric_key] = 0
+            cvd_age = 999.0
+        else:
+            cvd_age = now_ts - float(cvd_doc.get("updated_at") or 0.0)
+
+        if require_stale and cvd_age <= 12.0:
+            return
+
+        prev_f = self._prev_fut_state.get(metric_key)
+        if prev_f and prev_f.get("date") == today_iso and prev_f.get("source", fut_src) == fut_src:
+            dv = fut_vol - int(prev_f.get("volume") or fut_vol)
+            if 0 < dv <= 2500000:
+                base_cvd = int(cvd_doc.get("cvd", self._cvd_state[metric_key])) if is_today else 0
+                direction = 1 if fut_ltp > float(prev_f["ltp"]) else (-1 if fut_ltp < float(prev_f["ltp"]) else 0)
+                if direction != 0 or not is_today:
+                    self._cvd_state[metric_key] = base_cvd + (direction * dv)
+                    await redis_db.set_json(
+                        f"METRIC:CVD:{metric_key}",
+                        {"cvd": int(self._cvd_state[metric_key]), "date": today_iso, "updated_at": now_ts},
+                    )
+        self._prev_fut_state[metric_key] = {
+            "ltp": fut_ltp,
+            "volume": fut_vol,
+            "source": fut_src,
+            "date": today_iso,
+        }
+
     async def poll_once(self):
         """Executes a rate-limit-aware live market snapshot across indices, futures, options, heavyweights, and candles."""
         self._cycle_count += 1
         now_ts = time.time()
+        from strategy_engine.state_builder import get_active_market_window_status
+
+        is_active_win, _ = get_active_market_window_status()
+        if is_active_win:
+            self._last_offhours_http_ts = 0.0
+        elif self._cycle_count > 1 and (now_ts - self._last_offhours_http_ts) < 1800.0:
+            # Market closed (15:45-08:30/weekend/holiday): conserve NSE/Upstox/Groww APIs between 30m refreshes
+            n_c, v_c = await asyncio.gather(
+                redis_db.get_json("LTP:INDEX:NIFTY50"),
+                redis_db.get_json("LTP:INDEX:INDIAVIX"),
+            )
+            await redis_db.set_json(
+                "SYSTEM:FEED_STATUS",
+                {
+                    "primary_feed": "NSE_OFFICIAL + GROWW + YAHOO (OFF_HOURS_QUIET)",
+                    "last_poll_ts": now_ts,
+                    "nifty_ltp": float((n_c or {}).get("ltp") or 0.0),
+                    "vix_ltp": float((v_c or {}).get("ltp") or 0.0),
+                    "cycle": self._cycle_count,
+                },
+            )
+            return
 
         ws_nifty_fresh, ws_fut_fresh = await asyncio.gather(
             self._is_upstox_ws_fresh("LTP:INDEX:NIFTY50", max_age_sec=8.0),
@@ -962,6 +1081,8 @@ class LiveMarketPoller:
         nse_ready = now_ts >= self._nse_backoff_until
         indices_interval = 15.0 if ws_nifty_fresh else 5.0
         oc_interval = 25.0 if (ws_nifty_fresh and ws_fut_fresh) else 5.0
+        if not is_active_win:
+            self._last_offhours_http_ts = now_ts
 
         # 1. Indices + VIX + Official 50-stock A/D Ratio (throttled cleanly when Upstox WS is live)
         indices: Dict[str, Any] = {}
@@ -1003,9 +1124,21 @@ class LiveMarketPoller:
 
         # 2. Futures + Option Chain + Vollib Greeks (throttled when Upstox WS is streaming cleanly)
         today_ist = datetime.datetime.now(self.tz).date()
+        today_iso = today_ist.isoformat()
+        if getattr(self, "_cvd_date", "") != today_iso:
+            self._cvd_date = today_iso
+            self._cvd_state = {"NIFTY50": 0, "BANKNIFTY": 0}
+            self._prev_fut_state.clear()
         if nse_ready and (now_ts - self._last_nse_oc_ts) >= oc_interval:
             self._last_nse_oc_ts = now_ts
             for idx_name, spot_val in (("NIFTY", nifty_spot), ("BANKNIFTY", bank_spot)):
+                lot_redis = await redis_db.redis.get(f"SYSTEM:LOT:{idx_name}")
+                if lot_redis:
+                    try:
+                        if int(lot_redis) > 0:
+                            self._lot_sizes[idx_name] = int(lot_redis)
+                    except Exception:
+                        pass
                 deriv = await asyncio.to_thread(self._fetch_nse_derivatives_sync, idx_name, spot_val)
                 if deriv.get("expiry") and self._parse_nse_expiry(deriv["expiry"]) >= today_ist:
                     await redis_db.set_json(f"SYSTEM:EXPIRY:{idx_name}", {"expiry_date": deriv["expiry"]})
@@ -1021,25 +1154,18 @@ class LiveMarketPoller:
                     if not await self._is_upstox_ws_fresh(fut_key):
                         await redis_db.set_json(fut_key, fut)
                         if fut.get("vwap", 0) > 0:
-                            await redis_db.set_json(f"METRIC:VWAP:{metric_key}", {"vwap": fut["vwap"], "updated_at": now_ts})
-
-                        prev_f = self._prev_fut_state.get(metric_key)
-                        if prev_f:
-                            dv = fut["volume"] - prev_f.get("volume", fut["volume"])
-                            if 0 < dv <= 500000:
-                                existing_cvd = await redis_db.get_json(f"METRIC:CVD:{metric_key}")
-                                cur_cvd = int(existing_cvd.get("cvd", self._cvd_state[metric_key])) if existing_cvd else self._cvd_state[metric_key]
-                                direction = 1 if fut["ltp"] > prev_f["ltp"] else (-1 if fut["ltp"] < prev_f["ltp"] else 0)
-                                self._cvd_state[metric_key] = cur_cvd + (direction * dv)
-                                await redis_db.set_json(f"METRIC:CVD:{metric_key}", {"cvd": self._cvd_state[metric_key], "updated_at": now_ts})
-                        self._prev_fut_state[metric_key] = {"ltp": fut["ltp"], "volume": fut["volume"]}
+                            await redis_db.set_json(
+                                f"METRIC:VWAP:{metric_key}",
+                                {"vwap": fut["vwap"], "date": today_iso, "updated_at": now_ts},
+                            )
+                        await self._advance_fut_cvd(metric_key, fut, today_iso, now_ts, require_stale=False)
 
                 opts = deriv.get("options", [])
                 if opts:
                     for opt in opts:
                         opt_key = f"LTP:{opt['symbol']}"
                         if not await self._is_upstox_ws_fresh(opt_key):
-                            await redis_db.set_json(opt_key, opt, expire=300)
+                            await redis_db.set_json(opt_key, opt, expire=7200)
                             await redis_db.set_json(
                                 f"GREEKS:{opt['symbol']}",
                                 {
@@ -1051,7 +1177,7 @@ class LiveMarketPoller:
                                     "rho": opt["rho"],
                                     "source": "nse_vollib",
                                 },
-                                expire=300,
+                                expire=7200,
                             )
 
                     await self.greeks.calculate_pcr(f"INDEX:{metric_key}")
@@ -1069,40 +1195,35 @@ class LiveMarketPoller:
             if vwap_val > 0:
                 vwap_doc = await redis_db.get_json(f"METRIC:VWAP:{metric_key}") or {}
                 vwap_ts = float(vwap_doc.get("updated_at") or 0.0)
-                if fut_ts > vwap_ts + 10.0 or not vwap_doc.get("vwap"):
-                    await redis_db.set_json(f"METRIC:VWAP:{metric_key}", {"vwap": round(vwap_val, 2), "updated_at": fut_ts or now_ts})
+                if vwap_doc.get("date") != today_iso or fut_ts > vwap_ts + 10.0 or not vwap_doc.get("vwap"):
+                    await redis_db.set_json(
+                        f"METRIC:VWAP:{metric_key}",
+                        {"vwap": round(vwap_val, 2), "date": today_iso, "updated_at": fut_ts or now_ts},
+                    )
 
-            cvd_doc = await redis_db.get_json(f"METRIC:CVD:{metric_key}") or {}
-            cvd_age = now_ts - float(cvd_doc.get("updated_at") or 0.0)
-            fut_vol = int(fut_live.get("volume") or 0)
-            fut_ltp = float(fut_live.get("ltp") or 0.0)
-            if cvd_age > 12.0 and fut_vol > 0:
-                prev_f = self._prev_fut_state.get(metric_key)
-                if prev_f:
-                    dv = fut_vol - int(prev_f.get("volume", fut_vol))
-                    if 0 < dv <= 500000:
-                        base_cvd = int(cvd_doc.get("cvd", self._cvd_state[metric_key]))
-                        direction = 1 if fut_ltp > float(prev_f["ltp"]) else (-1 if fut_ltp < float(prev_f["ltp"]) else 0)
-                        if direction != 0:
-                            self._cvd_state[metric_key] = base_cvd + (direction * dv)
-                            await redis_db.set_json(f"METRIC:CVD:{metric_key}", {"cvd": int(self._cvd_state[metric_key]), "updated_at": now_ts})
-                self._prev_fut_state[metric_key] = {"ltp": fut_ltp, "volume": fut_vol}
+            await self._advance_fut_cvd(metric_key, fut_live, today_iso, now_ts, require_stale=True)
 
-        # 3. Dynamic Heavyweights Discovery (refresh constituents & weights every 6 hours from NSE)
+        # 3. Dynamic Heavyweights Discovery (re-rank post-09:20 once cash liquidity settles; 6h TTL for dynamic, 15m for CSV fallback)
         seeded_quotes = False
-        if (time.time() - self._last_constituents_ts) >= 21600.0:
+        now_ist_dt = datetime.datetime.now(self.tz)
+        now_ist_mins = now_ist_dt.hour * 60 + now_ist_dt.minute
+        const_ttl = 21600.0 if self._last_constituents_source == "nse_dynamic" else 900.0
+        post_open_upgrade = self._last_constituents_preopen and now_ist_mins >= (9 * 60 + 20)
+        if post_open_upgrade or (time.time() - self._last_constituents_ts) >= const_ttl:
             const_data = await asyncio.to_thread(self._fetch_nse_constituents_sync)
             if const_data.get("symbols"):
                 self.active_heavyweights = const_data["symbols"]
                 self.heavyweight_weights = const_data["weights"]
                 self.heavyweight_isins = const_data.get("isins", {})
                 self._last_constituents_ts = time.time()
+                self._last_constituents_source = str(const_data.get("source") or "nse_constituents_csv")
+                self._last_constituents_preopen = now_ist_mins < (9 * 60 + 20)
                 await redis_db.set_json(
                     "SYSTEM:HEAVYWEIGHTS",
                     {
                         "symbols": self.active_heavyweights,
                         "weights": self.heavyweight_weights,
-                        "source": const_data.get("source", "nse_dynamic"),
+                        "source": self._last_constituents_source,
                         "updated_at": time.time(),
                     },
                 )
@@ -1164,6 +1285,8 @@ class LiveMarketPoller:
         )
 
     async def run(self):
+        from strategy_engine.state_builder import get_active_market_window_status
+
         self.is_running = True
         logger.info("LiveMarketPoller started (Real-time Exchange & Groww Ingestion).")
         while self.is_running:
@@ -1171,7 +1294,9 @@ class LiveMarketPoller:
                 await self.poll_once()
             except Exception as e:
                 logger.error(f"LiveMarketPoller cycle failed: {e}")
-            await asyncio.sleep(5.0)
+            is_active_win, secs_to_active = get_active_market_window_status()
+            sleep_s = 5.0 if is_active_win else min(60.0, max(2.0, secs_to_active))
+            await asyncio.sleep(sleep_s)
 
     async def stop(self):
         self.is_running = False
