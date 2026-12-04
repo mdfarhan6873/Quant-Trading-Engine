@@ -609,20 +609,25 @@ def compute_short_term_technicals(
 
     runway_to_vwap = round(vwap - spot, 2) if (vwap > 0 and spot > 0) else 0.0
 
-    # Scaled exhaustion thresholds: ~135 pts for Nifty@15VIX, ~335 pts for BankNifty@15VIX
+    # Scaled exhaustion thresholds: require BOTH intraday swing extension AND meaningful VWAP stretch
+    # so early V-bottom/top wicks do not trigger false exhaustion blocks right on VWAP reclaim.
     ext_thresh = round(135.0 * scale, 1)
     rebound_cap = round(35.0 * scale, 1)
     pdl_pdh_pad = round(15.0 * idx_scale, 1)
     mom_burst = round(35.0 * scale, 1)
+    vwap_ext_cap = round(55.0 * scale, 1)
+    vwap_bear_extended = (vwap <= 0.0) or ((vwap - spot) >= vwap_ext_cap)
+    vwap_bull_extended = (vwap <= 0.0) or ((spot - vwap) >= vwap_ext_cap)
     gap_up_filling = gap_pct >= 0.45 and prev_close > 0 and spot > (prev_close + 15.0 * idx_scale) and mom_15m <= (-35.0 * scale)
     gap_down_filling = gap_pct <= -0.45 and prev_close > 0 and spot < (prev_close - 15.0 * idx_scale) and mom_15m >= (35.0 * scale)
 
-    # Late-chase exhaustion flags (calibrated for gap-fills so real gap-fill shorts/longs aren't trapped)
+    # Late-chase exhaustion flags (calibrated for gap-fills & V-reversals so real VWAP reclaims aren't trapped)
     late_put_chase = bool(
         spot > 0
         and day_high > 0
         and day_low > 0
         and not gap_up_filling
+        and vwap_bear_extended
         and drop_from_day_high >= ext_thresh
         and bounce_from_day_low <= rebound_cap
         and (pdl <= 0 or spot > pdl + pdl_pdh_pad)
@@ -633,6 +638,7 @@ def compute_short_term_technicals(
         and day_high > 0
         and day_low > 0
         and not gap_down_filling
+        and vwap_bull_extended
         and bounce_from_day_low >= ext_thresh
         and drop_from_day_high <= rebound_cap
         and (pdh <= 0 or spot < pdh - pdl_pdh_pad)
@@ -781,9 +787,9 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
         oi_flow_bias = "CALL_SHORT_COVERING"
     elif pe_doi_core < -150_000 and ce_doi_core > 0:
         oi_flow_bias = "PUT_UNWINDING_CAPITULATION"
-    elif ce_doi_core > 200_000 and ce_doi_core >= max(pe_doi_core * 1.75, pe_doi_core + 200_000):
+    elif ce_doi_core > 200_000 and ce_doi_core >= max(pe_doi_core * 1.45, pe_doi_core + 200_000):
         oi_flow_bias = "CALL_WRITING_CAP"
-    elif pe_doi_core > 200_000 and pe_doi_core >= max(ce_doi_core * 1.75, ce_doi_core + 200_000):
+    elif pe_doi_core > 200_000 and pe_doi_core >= max(ce_doi_core * 1.45, ce_doi_core + 200_000):
         oi_flow_bias = "PUT_WRITING_FLOOR"
     elif ce_doi_core > 250_000 and pe_doi_core > 250_000:
         oi_flow_bias = "STRADDLE_WRITING_PIN"
@@ -981,7 +987,7 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     st_ref = nifty.get("short_term") or {}
     d_price = float(nifty.get("delta_price_1m") or 0.0)
     mom5_v = float(st_ref.get("momentum_5m_pts") or 0.0)
-    intra_dir = d_price if abs(d_price) >= 3.0 else (mom5_v if abs(mom5_v) >= 8.0 else dist_vwap)
+    intra_dir = mom5_v if abs(mom5_v) >= 12.0 else (d_price if abs(d_price) >= 4.0 else dist_vwap)
     ev_vol = "BULLISH" if (d_vol > 0 and intra_dir > 5.0) else ("BEARISH" if (d_vol > 0 and intra_dir < -5.0) else "NEUTRAL")
     factors.append(_f(5, "Futures Volume & ΔVol", "Spot & Futures", fut_vol > 0, f"Vol {fut_vol/100000:.1f}L (Δ {d_vol:+d})", ev_vol, is_open))
 

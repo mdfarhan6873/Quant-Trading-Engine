@@ -615,7 +615,12 @@ def _passes_risk_entry_gates(
 
     adx_val = st.get("adx14_5m")
     if adx_val is not None and float(adx_val) < 20.0:
-        if not (abs(mom_5m) >= 30.0 and abs(mom_15m) >= 35.0 and ((is_call and dcvd >= 2000) or (is_put and dcvd <= -2000))):
+        ema_c_adx = str(st.get("ema_cross_5m") or "").upper()
+        mkt_st_adx = str(st.get("market_structure") or "").upper()
+        v_rev_call = is_call and ema_c_adx == "BULLISH" and mkt_st_adx == "HH_HL_UPTREND" and orb_state == "ABOVE_ORB_HIGH" and mom_15m >= 40.0 and mom_5m >= 10.0 and dcvd >= 2000
+        v_rev_put = is_put and ema_c_adx == "BEARISH" and mkt_st_adx == "LH_LL_DOWNTREND" and orb_state == "BELOW_ORB_LOW" and mom_15m <= -40.0 and mom_5m <= -10.0 and dcvd <= -2000
+        strong_orb = abs(mom_5m) >= 30.0 and abs(mom_15m) >= 35.0 and ((is_call and dcvd >= 2000) or (is_put and dcvd <= -2000))
+        if not (strong_orb or v_rev_call or v_rev_put):
             return "LOW_TREND_ADX:CHOP_GUARD"
 
     if orb_state == "INSIDE_ORB":

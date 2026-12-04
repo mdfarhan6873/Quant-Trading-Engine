@@ -512,7 +512,14 @@ class QuantEpisodicMemoryRAG:
             maxpain = float(opt_block.get("NIFTY_MAXPAIN") or 0.0)
             pin_break_pct = (abs(nifty_spot - maxpain) / nifty_spot * 100.0) if (nifty_spot > 0 and maxpain > 0) else 0.0
             dte_opt = (state_dict.get("expiry_context") or {}).get("dte_nifty")
+            m_time_str = str((state_dict.get("session_context") or {}).get("market_time") or state_dict.get("market_time") or "").strip()
             now_hm = datetime.datetime.now(self.tz).hour * 60 + datetime.datetime.now(self.tz).minute
+            if ":" in m_time_str:
+                try:
+                    t_parts = m_time_str.split(":")
+                    now_hm = int(t_parts[0]) * 60 + int(t_parts[1])
+                except (TypeError, ValueError):
+                    pass
             is_strong_trend = nifty_chg_pct >= 0.60 and (ad_val <= 0.55 or ad_val >= 1.8)
 
             for ep in episodes_to_compare:
@@ -534,10 +541,11 @@ class QuantEpisodicMemoryRAG:
                 is_entry_vec = bool(ep.get("is_entry_vector", 1 if is_canon else 0))
 
                 # Phase & expiry sanity filter:
-                # 1. Suppress LUNCHTIME chop outside lunchtime or during strong trend breakouts.
+                # 1. Suppress LUNCHTIME chop outside lunchtime (11:30-13:45 IST), during strong trends, or active short-gamma impulse.
                 # 2. Suppress EXPIRY_DAY_GAMMA_PIN ONLY when non-expiry (DTE > 1.2), negative GEX, strong trend, or MaxPain escaped (>0.45%)
                 #    — NEVER suppress it after 13:45 on an active 0-DTE Long-Gamma expiry pin!
-                if regime_id == "LUNCHTIME_SIDELINES_CHOP" and (is_strong_trend or now_hm >= (13 * 60 + 45)):
+                outside_lunch = now_hm < (11 * 60 + 30) or now_hm >= (13 * 60 + 45)
+                if regime_id == "LUNCHTIME_SIDELINES_CHOP" and (is_strong_trend or outside_lunch or ("IMPULSE" in st_regime and gex_bil < 0)):
                     match_pct = round(max(10.0, match_pct - 25.0), 1)
                 elif regime_id == "EXPIRY_DAY_GAMMA_PIN":
                     non_expiry = dte_opt is not None and float(dte_opt) > 1.2
@@ -582,7 +590,8 @@ class QuantEpisodicMemoryRAG:
                 advisory_only = (relevance_tier == "WEAK_ADVISORY") or (not is_canon and eff_samples < 3)
                 if advisory_only and "[Direction-Isolated]" not in ep_directive:
                     src_tag = "legacy exit snapshot" if (not is_canon and not is_entry_vec) else f"N={eff_samples} anecdote"
-                    ep_directive = f"[Advisory Only — {match_pct:.1f}% sim, {src_tag}; do NOT override live quant_intel/orderflow] {ep_directive}"
+                    soft_dir = ep_directive.replace("MANDATORY OBSERVE.", "Advisory caution.").replace("STRICT OBSERVE.", "Advisory caution.")
+                    ep_directive = f"[Advisory Only — {match_pct:.1f}% sim, {src_tag}; do NOT override live quant_intel/orderflow] {soft_dir}"
 
                 scored_episodes.append({
                     "regime_id": regime_id,

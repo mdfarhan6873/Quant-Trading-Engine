@@ -1418,16 +1418,36 @@ class RiskManager:
             if mom_15m_signed > -25.0 or (summary and net_align < 76.0) or dcvd >= 0:
                 return "GAP_FILL_HEADWIND:PUT_IN_GAP_FILL"
 
-        # Block low-ADX sideways chop unless high-velocity breakout
+        # Block low-ADX sideways chop unless high-velocity breakout OR confirmed V-reversal structure
         adx_val = st.get("adx14_5m")
         if adx_val is not None and float(adx_val) < 20.0:
+            ema_c_adx = str(st.get("ema_cross_5m") or "").upper()
+            mkt_st_adx = str(st.get("market_structure") or "").upper()
+            v_rev_call = (
+                is_call
+                and ema_c_adx == "BULLISH"
+                and mkt_st_adx == "HH_HL_UPTREND"
+                and orb_state == "ABOVE_ORB_HIGH"
+                and mom_15m_signed >= (40.0 * idx_scale_v)
+                and mom_5m_signed >= (10.0 * idx_scale_v)
+                and (dcvd >= 2000 or not has_cvd)
+            )
+            v_rev_put = (
+                is_put
+                and ema_c_adx == "BEARISH"
+                and mkt_st_adx == "LH_LL_DOWNTREND"
+                and orb_state == "BELOW_ORB_LOW"
+                and mom_15m_signed <= (-40.0 * idx_scale_v)
+                and mom_5m_signed <= (-10.0 * idx_scale_v)
+                and (dcvd <= -2000 or not has_cvd)
+            )
             strong_orb = (
                 entry_conf >= 92.0
                 and abs(mom_5m_signed) >= (30.0 * idx_scale_v)
                 and abs(mom_15m_signed) >= (35.0 * idx_scale_v)
                 and ((is_call and dcvd >= 2000) or (is_put and dcvd <= -2000) or not has_cvd)
             )
-            if not strong_orb:
+            if not (strong_orb or v_rev_call or v_rev_put):
                 return "LOW_TREND_ADX:CHOP_GUARD"
 
         # Sniper Institutional ORB Gate: block entries inside the 15-min Opening Range chop unless strong confirmed impulse
