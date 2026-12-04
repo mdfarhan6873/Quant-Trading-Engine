@@ -63,6 +63,9 @@ class LiveMarketPoller:
         self._last_nse_indices_ts: float = 0.0
         self._last_nse_oc_ts: float = 0.0
         self._last_offhours_http_ts: float = 0.0
+        self._fut_bar_vols: Dict[str, Dict[int, int]] = {"NIFTY50": {}, "BANKNIFTY": {}}
+        self._fut_vol_track: Dict[str, tuple[str, int]] = {}
+        self._last_fut_vol_sync_ts: Dict[str, float] = {}
 
     def _get_nse_session(self):
         from curl_cffi import requests as creq
@@ -1002,6 +1005,71 @@ class LiveMarketPoller:
 
         return candles
 
+    def _record_live_fut_volume(self, metric_key: str, fut_vol: int, today_iso: str, tick_ts: float) -> None:
+        """Accumulates per-1m futures bar volume in O(1) directly from live ticks (0 extra API calls)."""
+        if fut_vol <= 0 or metric_key not in self._fut_bar_vols:
+            return
+        prev = self._fut_vol_track.get(metric_key)
+        if prev and prev[0] == today_iso:
+            dv = fut_vol - prev[1]
+            if 0 < dv <= 2_500_000:
+                m_ts = (int(tick_ts or time.time()) // 60) * 60
+                bucket = self._fut_bar_vols[metric_key]
+                bucket[m_ts] = bucket.get(m_ts, 0) + dv
+                if len(bucket) > 450:
+                    for old_ts in sorted(bucket.keys())[:-400]:
+                        del bucket[old_ts]
+        self._fut_vol_track[metric_key] = (today_iso, fut_vol)
+
+    def _sync_fut_intraday_vols_sync(self, metric_key: str, fut_inst_key: str) -> Dict[int, int]:
+        """Fetches today's 1m futures volume once per 5m (when token & key valid) to backfill morning chart bars."""
+        token = getattr(settings, "UPSTOX_DATA_TOKEN", "")
+        if not token or not fut_inst_key or time.time() < self._upstox_backoff_until:
+            return {}
+        try:
+            url = f"https://api.upstox.com/v3/historical-candle/intraday/{quote(fut_inst_key, safe='')}/minutes/1"
+            headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+            with httpx.Client(timeout=8.0) as client:
+                r = client.get(url, headers=headers)
+                if r.status_code == 200:
+                    vols: Dict[int, int] = {}
+                    for c in r.json().get("data", {}).get("candles", []):
+                        if len(c) > 5 and c[5]:
+                            ts = int(datetime.datetime.fromisoformat(str(c[0])).timestamp())
+                            v = int(c[5] or 0)
+                            if v > 0:
+                                vols[ts] = v
+                    return vols
+                if r.status_code == 429:
+                    self._upstox_backoff_until = time.time() + 60.0
+        except Exception as e:
+            logger.debug(f"Futures intraday volume backfill skipped for {metric_key}: {e}")
+        return {}
+
+    async def _attach_futures_volume(self, metric_key: str, candles: List[Dict[str, Any]], is_active_win: bool) -> List[Dict[str, Any]]:
+        """Merges cached/live Futures 1m bar volumes onto zero-volume Spot candles with minimal/zero steady-state load."""
+        if not candles:
+            return candles
+        bucket = self._fut_bar_vols.setdefault(metric_key, {})
+        now_ts = time.time()
+        last_sync = self._last_fut_vol_sync_ts.get(metric_key, 0.0)
+        if is_active_win and (now_ts - last_sync) >= 300.0 and now_ts >= self._upstox_backoff_until:
+            fut_keys_doc = await redis_db.get_json("SYSTEM:FUT_KEYS") or {}
+            fut_inst_key = str(fut_keys_doc.get(metric_key) or "")
+            if fut_inst_key:
+                self._last_fut_vol_sync_ts[metric_key] = now_ts
+                api_vols = await asyncio.to_thread(self._sync_fut_intraday_vols_sync, metric_key, fut_inst_key)
+                for ts, v in api_vols.items():
+                    if v > bucket.get(ts, 0):
+                        bucket[ts] = v
+        if bucket:
+            for c in candles:
+                if int(c.get("volume") or 0) <= 0:
+                    fv = bucket.get(int(c.get("timestamp") or 0))
+                    if fv:
+                        c["volume"] = fv
+        return candles
+
     async def _advance_fut_cvd(
         self,
         metric_key: str,
@@ -1016,6 +1084,7 @@ class LiveMarketPoller:
         fut_src = str(fut_doc.get("source") or "")
         if fut_ltp <= 0 or fut_vol <= 0:
             return
+        self._record_live_fut_volume(metric_key, fut_vol, today_iso, float(fut_doc.get("timestamp") or now_ts))
 
         cvd_doc = await redis_db.get_json(f"METRIC:CVD:{metric_key}") or {}
         is_today = cvd_doc.get("date") == today_iso
@@ -1264,8 +1333,10 @@ class LiveMarketPoller:
                 asyncio.to_thread(self._fetch_real_candles_sync, "BANKNIFTY", 1),
             )
             if n_candles:
+                await self._attach_futures_volume("NIFTY50", n_candles, is_active_win)
                 await redis_db.set_json("CHART:CANDLES:NIFTY50", {"candles": n_candles, "updated_at": time.time()})
             if bn_candles:
+                await self._attach_futures_volume("BANKNIFTY", bn_candles, is_active_win)
                 await redis_db.set_json("CHART:CANDLES:BANKNIFTY", {"candles": bn_candles, "updated_at": time.time()})
             self._last_candles_ts = time.time()
 

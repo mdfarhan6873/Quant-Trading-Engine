@@ -419,6 +419,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     const volSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: "volume" },
       priceScaleId: "volume",
+      priceLineVisible: false,
+      lastValueVisible: false,
     });
     chart.priceScale("volume").applyOptions({
       scaleMargins: { top: 0.84, bottom: 0 },
@@ -502,12 +504,16 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       );
     }
 
+    const hasVolData = displayedCandles.some((c) => (c.volume || 0) > 0);
+    volSeries.applyOptions({ visible: hasVolData });
     volSeries.setData(
-      displayedCandles.map((c) => ({
-        time: c.timestamp as UTCTimestamp,
-        value: c.volume || 0,
-        color: c.close >= c.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
-      }))
+      hasVolData
+        ? displayedCandles.map((c) => ({
+            time: c.timestamp as UTCTimestamp,
+            value: c.volume || 0,
+            color: c.close >= c.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
+          }))
+        : []
     );
 
     if (vwapSeries) {

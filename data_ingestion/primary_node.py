@@ -265,6 +265,15 @@ class PrimaryDataNode:
         instruments = [self.token_manager.symbol_to_key.get(s) for s in priority_syms]
         instruments = [i for i in instruments if i]
 
+        fut_key_map = {
+            k: self.token_manager.symbol_to_key.get(sym)
+            for k, sym in (("NIFTY50", "FUT:NIFTY:CURR"), ("BANKNIFTY", "FUT:BANKNIFTY:CURR"))
+            if self.token_manager.symbol_to_key.get(sym)
+        }
+        if fut_key_map and not getattr(self, "_fut_keys_cached", False):
+            self._fut_keys_cached = True
+            await redis_db.set_json("SYSTEM:FUT_KEYS", fut_key_map)
+
         nifty_ltp = 0.0
         banknifty_ltp = 0.0
 
