@@ -544,14 +544,17 @@ class QuantEpisodicMemoryRAG:
                 # 1. Suppress LUNCHTIME chop outside lunchtime (11:30-13:45 IST), during strong trends, or active short-gamma impulse.
                 # 2. Suppress EXPIRY_DAY_GAMMA_PIN ONLY when non-expiry (DTE > 1.2), negative GEX, strong trend, or MaxPain escaped (>0.45%)
                 #    — NEVER suppress it after 13:45 on an active 0-DTE Long-Gamma expiry pin!
+                # 3. Suppress AFTERNOON_EXPIRY_SHORT_SQUEEZE on non-expiry (DTE > 1.2) or before 13:30 IST.
                 outside_lunch = now_hm < (11 * 60 + 30) or now_hm >= (13 * 60 + 45)
+                non_expiry = dte_opt is not None and float(dte_opt) > 1.2
                 if regime_id == "LUNCHTIME_SIDELINES_CHOP" and (is_strong_trend or outside_lunch or ("IMPULSE" in st_regime and gex_bil < 0)):
                     match_pct = round(max(10.0, match_pct - 25.0), 1)
                 elif regime_id == "EXPIRY_DAY_GAMMA_PIN":
-                    non_expiry = dte_opt is not None and float(dte_opt) > 1.2
                     escaped_pin = is_strong_trend or pin_break_pct >= 0.45 or gex_bil < 0
                     if non_expiry or escaped_pin:
                         match_pct = round(max(10.0, match_pct - 25.0), 1)
+                elif regime_id == "AFTERNOON_EXPIRY_SHORT_SQUEEZE" and (non_expiry or now_hm < (13 * 60 + 30)):
+                    match_pct = round(max(10.0, match_pct - 25.0), 1)
                 elif not is_canon and not is_entry_vec:
                     # Legacy exit-time snapshots carry hindsight contamination; down-weight relative to entry/canonical states
                     match_pct = round(max(10.0, match_pct - 10.0), 1)

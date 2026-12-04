@@ -220,6 +220,52 @@ class RiskManager:
         trail_pts = round(max(6.0 if tight_mode else 8.0, min(trigger_pts * 0.78, avg_p * (0.075 if tight_mode else 0.095))), 2)
         return trigger_pts, trail_pts
 
+    @staticmethod
+    def evaluate_high_precision_entry_shields(
+        is_call: bool,
+        is_put: bool,
+        orb_state: str,
+        mom_5m_signed: float,
+        mom_15m_signed: float,
+        dcvd: int,
+        has_cvd: bool,
+        adx_val: Any,
+        vix_chg_pct: float,
+        vix_ltp: float,
+        runway_to_vwap: Any,
+        idx_scale_v: float = 1.0,
+    ) -> Optional[str]:
+        """Shared structural, VIX-crush, and panic-spike shields used by both live RiskManager and stress tests."""
+        def _has_impulse(t5: float, t15: float, tcvd: int) -> bool:
+            if is_call:
+                return mom_5m_signed >= (t5 * idx_scale_v) and mom_15m_signed >= (t15 * idx_scale_v) and (dcvd >= tcvd or not has_cvd)
+            if is_put:
+                return mom_5m_signed <= (-t5 * idx_scale_v) and mom_15m_signed <= (-t15 * idx_scale_v) and (dcvd <= -tcvd or not has_cvd)
+            return False
+
+        # Block fading ORB extremes prematurely (PUT above ORB High or CALL below ORB Low) unless explosive velocity confirms
+        if ((is_put and orb_state == "ABOVE_ORB_HIGH") or (is_call and orb_state == "BELOW_ORB_LOW")) and abs(mom_5m_signed) < (30.0 * idx_scale_v):
+            return "COUNTER_ORB_STRUCTURE:WAIT_BREAK_OR_VWAP"
+
+        # Tiered VIX-Crush / IV-Deflation Vega Guard
+        if vix_chg_pct <= -8.0 and not _has_impulse(28.0, 42.0, 5000):
+            return "VIX_CRUSH_VEGA_HEADWIND:SEVERE_IV_DEFLATION"
+        if vix_chg_pct <= -4.5 and not _has_impulse(20.0, 30.0, 3200):
+            return "VIX_CRUSH_VEGA_HEADWIND:LOW_VELOCITY"
+
+        # Event VIX-Spike / Two-Way Whipsaw Guard (block pre-ADX shock spikes & weak CALLs into panic VIX surges)
+        if vix_chg_pct >= 10.0:
+            if adx_val is None:
+                return "EVENT_VIX_SPIKE_WHIPSAW:PRE_ADX_SHOCK"
+            if is_call and not _has_impulse(28.0, 40.0, 4500):
+                return "EVENT_VIX_SPIKE_WHIPSAW:CALL_INTO_FEAR_SPIKE"
+
+        if vix_ltp >= 20.0 and runway_to_vwap is not None and abs(float(runway_to_vwap)) <= (12.0 * idx_scale_v):
+            if not _has_impulse(18.0, 25.0, 3000):
+                return "HIGH_VIX_VWAP_CHOP:WAIT_SEPARATION"
+
+        return None
+
     async def initialize(self) -> bool:
         """Arms the risk manager, hydrates open Paper/Live positions & today's SQLite counts, and authenticates routers."""
         init_db()
@@ -1519,16 +1565,22 @@ class RiskManager:
                     vix_ltp_raw = vix_tick_ref.get("ltp")
         vix_chg_pct = float(vix_chg_raw or 0.0)
         vix_ltp_f = float(vix_ltp_raw or 0.0)
-        if vix_chg_pct <= -6.0:
-            strong_crush_call = mom_5m_signed >= (18.0 * idx_scale_v) and mom_15m_signed >= (28.0 * idx_scale_v) and (dcvd >= 3000 or not has_cvd)
-            strong_crush_put = mom_5m_signed <= (-18.0 * idx_scale_v) and mom_15m_signed <= (-28.0 * idx_scale_v) and (dcvd <= -3000 or not has_cvd)
-            if (is_call and not strong_crush_call) or (is_put and not strong_crush_put):
-                return "VIX_CRUSH_VEGA_HEADWIND:LOW_VELOCITY"
-        if vix_ltp_f >= 20.0 and st.get("runway_to_vwap_pts") is not None and abs(runway) <= (12.0 * idx_scale_v):
-            strong_vwap_c = mom_5m_signed >= (18.0 * idx_scale_v) and mom_15m_signed >= (25.0 * idx_scale_v) and (dcvd >= 3000 or not has_cvd)
-            strong_vwap_p = mom_5m_signed <= (-18.0 * idx_scale_v) and mom_15m_signed <= (-25.0 * idx_scale_v) and (dcvd <= -3000 or not has_cvd)
-            if (is_call and not strong_vwap_c) or (is_put and not strong_vwap_p):
-                return "HIGH_VIX_VWAP_CHOP:WAIT_SEPARATION"
+        shield_veto = self.evaluate_high_precision_entry_shields(
+            is_call=is_call,
+            is_put=is_put,
+            orb_state=orb_state,
+            mom_5m_signed=mom_5m_signed,
+            mom_15m_signed=mom_15m_signed,
+            dcvd=dcvd,
+            has_cvd=has_cvd,
+            adx_val=adx_val,
+            vix_chg_pct=vix_chg_pct,
+            vix_ltp=vix_ltp_f,
+            runway_to_vwap=st.get("runway_to_vwap_pts"),
+            idx_scale_v=idx_scale_v,
+        )
+        if shield_veto:
+            return shield_veto
 
         # Counter-5m-EMA Structure Guard: block buying weak fakeout pops against the 5m EMA trend
         ema_cross = str(st.get("ema_cross_5m") or "").upper()

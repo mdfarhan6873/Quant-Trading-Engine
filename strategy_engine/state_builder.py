@@ -962,9 +962,24 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     factors: list[Dict[str, Any]] = []
     # A: Spot & Futures (1-5)
+    def _day_dir_with_intraday_check(chg_pct: float, idx_dict: dict, pct_thr: float, m15_thr: float, m5_thr: float) -> str:
+        raw = "BULLISH" if chg_pct >= pct_thr else ("BEARISH" if chg_pct <= -pct_thr else "NEUTRAL")
+        idx_st = (idx_dict or {}).get("short_term") or {}
+        if not idx_st or raw == "NEUTRAL":
+            return raw
+        cross = str(idx_st.get("ema_cross_5m") or "")
+        m15 = float(idx_st.get("momentum_15m_pts") or 0.0)
+        m5 = float(idx_st.get("momentum_5m_pts") or 0.0)
+        # Neutralize stale morning % change only when BOTH 15m and 5m orderflow confirm an active reversal
+        if raw == "BULLISH" and cross == "BEARISH" and m15 <= -m15_thr and m5 <= -m5_thr:
+            return "NEUTRAL"
+        if raw == "BEARISH" and cross == "BULLISH" and m15 >= m15_thr and m5 >= m5_thr:
+            return "NEUTRAL"
+        return raw
+
     ev_spot = "BULLISH" if nifty_chg_pct >= 0.25 else ("BEARISH" if nifty_chg_pct <= -0.25 else "NEUTRAL")
     factors.append(_f(1, "Nifty 50 Spot", "Spot & Futures", nifty_spot > 0, f"{nifty_spot:.2f} ({nifty_chg_pct:+.2f}%)", ev_spot, True))
-    ev_bn = "BULLISH" if bank_chg_pct >= 0.25 else ("BEARISH" if bank_chg_pct <= -0.25 else "NEUTRAL")
+    ev_bn = _day_dir_with_intraday_check(bank_chg_pct, bank, 0.25, 50.0, 25.0)
     factors.append(_f(2, "BankNifty Spot", "Spot & Futures", float(bank.get("ltp") or 0) > 0, f"{float(bank.get('ltp') or 0):.2f} ({bank_chg_pct:+.2f}%)", ev_bn, True))
 
     fut_dte = (state_dict.get("expiry_context") or {}).get("dte_nifty_fut")
@@ -1121,7 +1136,9 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     ev_ad = "BULLISH" if ad_ratio >= 1.8 else ("BEARISH" if 0 < ad_ratio <= 0.55 else "NEUTRAL")
     factors.append(_f(23, "Nifty 50 A/D Ratio", "Breadth", ad_ratio > 0.0, f"A/D {ad_ratio:.2f} ({ad_adv}/{ad_dec})", ev_ad, True))
 
-    ev_sec = "BULLISH" if (bank_chg_pct > 0.2 and it_chg_pct > 0.2) else ("BEARISH" if (bank_chg_pct < -0.2 and it_chg_pct < -0.2) else "NEUTRAL")
+    bn_sec_dir = _day_dir_with_intraday_check(bank_chg_pct, bank, 0.2001, 50.0, 25.0)
+    it_sec_dir = _day_dir_with_intraday_check(it_chg_pct, it_idx, 0.2001, 25.0, 15.0)
+    ev_sec = bn_sec_dir if (bn_sec_dir != "NEUTRAL" and bn_sec_dir == it_sec_dir) else "NEUTRAL"
     factors.append(_f(24, "Sectoral Synergy (Bank vs IT)", "Breadth", float(it_idx.get("ltp") or 0) > 0, f"Bank {bank_chg_pct:+.2f}% | IT {it_chg_pct:+.2f}%", ev_sec, True))
     ev_vix = "BEARISH" if (vix_ltp > 18 and vix_chg > 4) else ("BULLISH" if (vix_chg < -4 and nifty_chg_pct > 0.3) else "NEUTRAL")
     factors.append(_f(25, "India VIX Volatility", "Breadth", vix_ltp > 0, f"VIX {vix_ltp:.2f} ({vix_chg:+.2f}%)", ev_vix, False))

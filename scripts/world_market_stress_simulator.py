@@ -645,17 +645,23 @@ def _passes_risk_entry_gates(
         if opp_pin and not (abs(mom_15m) >= 35.0 and ((is_call and orb_state == "ABOVE_ORB_HIGH") or (is_put and orb_state == "BELOW_ORB_LOW"))):
             return "GAMMA_PIN_HEADWIND"
 
-    # VIX-Crush / IV-Deflation Vega Guard & High-VIX VWAP-Magnet Chop Shield
-    if vix_chg_pct <= -6.0:
-        strong_crush_call = mom_5m >= 18.0 and mom_15m >= 28.0 and dcvd >= 3000
-        strong_crush_put = mom_5m <= -18.0 and mom_15m <= -28.0 and dcvd <= -3000
-        if (is_call and not strong_crush_call) or (is_put and not strong_crush_put):
-            return "VIX_CRUSH_VEGA_HEADWIND"
-    if vix_ltp >= 20.0 and st.get("runway_to_vwap_pts") is not None and abs(runway) <= 12.0:
-        strong_vwap_c = mom_5m >= 18.0 and mom_15m >= 25.0 and dcvd >= 3000
-        strong_vwap_p = mom_5m <= -18.0 and mom_15m <= -25.0 and dcvd <= -3000
-        if (is_call and not strong_vwap_c) or (is_put and not strong_vwap_p):
-            return "HIGH_VIX_VWAP_CHOP"
+    # Shared VIX-Crush, Event VIX-Spike, Counter-ORB, and High-VIX VWAP-Magnet shields (exact RiskManager parity)
+    shield_veto = RiskManager.evaluate_high_precision_entry_shields(
+        is_call=is_call,
+        is_put=is_put,
+        orb_state=orb_state,
+        mom_5m_signed=mom_5m,
+        mom_15m_signed=mom_15m,
+        dcvd=dcvd,
+        has_cvd=("delta_nifty_cvd_1m" in of),
+        adx_val=adx_val,
+        vix_chg_pct=vix_chg_pct,
+        vix_ltp=vix_ltp,
+        runway_to_vwap=st.get("runway_to_vwap_pts"),
+        idx_scale_v=1.0,
+    )
+    if shield_veto:
+        return shield_veto.split(":")[0]
 
     # Counter-5m-EMA Structure Guard
     ema_cross = str(st.get("ema_cross_5m") or "").upper()
