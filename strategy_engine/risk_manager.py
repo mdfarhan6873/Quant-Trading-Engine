@@ -165,6 +165,24 @@ class RiskManager:
         return True
 
     @staticmethod
+    def is_spread_too_wide(
+        bid: float,
+        ask: float,
+        max_pts: float = 8.0,
+        max_pct: float = 4.5,
+    ) -> bool:
+        """Blocks illiquid wide-spread fills by both absolute ₹ gap and % of option mid-price."""
+        b = float(bid or 0.0)
+        a = float(ask or 0.0)
+        if b <= 0.0 or a <= b:
+            return False
+        spread = a - b
+        if spread > max_pts:
+            return True
+        mid = (a + b) * 0.5
+        return mid >= 20.0 and ((spread / mid) * 100.0) > max_pct
+
+    @staticmethod
     def compute_dynamic_sl_distance(
         avg_price: float,
         delta: float = 0.5,
@@ -178,10 +196,10 @@ class RiskManager:
         avg_p = max(1.0, float(avg_price or 0.0))
         d_abs = max(0.25, min(0.95, abs(float(delta or 0.5))))
         atr_v = max(8.0, float(atr_5m_pts or 20.0))
-        raw = d_abs * atr_v * (0.95 if tight_mode else 1.15)
-        lo = max(8.0, avg_p * (0.08 if tight_mode else 0.09))
-        max_pct = 0.13 if tight_mode else 0.15
-        hi = max(lo, min(avg_p * max_pct, 22.0 if tight_mode else (28.0 if avg_p < 220.0 else 36.0)))
+        raw = d_abs * atr_v * (0.85 if tight_mode else 0.98)
+        lo = max(8.0, avg_p * (0.075 if tight_mode else 0.085))
+        max_pct = 0.115 if tight_mode else 0.13
+        hi = max(lo, min(avg_p * max_pct, 20.0 if tight_mode else (24.0 if avg_p < 220.0 else 30.0)))
         return round(max(lo, min(hi, raw)), 2)
 
     @staticmethod
@@ -195,11 +213,11 @@ class RiskManager:
         avg_p = max(1.0, float(avg_price or 0.0))
         d_abs = max(0.25, min(0.95, abs(float(delta or 0.5))))
         atr_v = max(8.0, float(atr_5m_pts or 20.0))
-        trig_lo = max(8.0 if tight_mode else 12.0, avg_p * (0.075 if tight_mode else 0.09))
+        trig_lo = max(10.0 if tight_mode else 14.0, avg_p * (0.085 if tight_mode else 0.105))
         trig_hi = max(trig_lo, avg_p * (0.14 if tight_mode else 0.18))
         trig_raw = d_abs * atr_v * (0.75 if tight_mode else 0.90)
         trigger_pts = round(max(trig_lo, min(trig_hi, trig_raw)), 2)
-        trail_pts = round(max(5.0 if tight_mode else 7.0, min(trigger_pts * 0.72, avg_p * (0.07 if tight_mode else 0.085))), 2)
+        trail_pts = round(max(6.0 if tight_mode else 8.0, min(trigger_pts * 0.78, avg_p * (0.075 if tight_mode else 0.095))), 2)
         return trigger_pts, trail_pts
 
     async def initialize(self) -> bool:
@@ -994,11 +1012,11 @@ class RiskManager:
             q_tick = await self.paper_trader.get_live_quote(symbol)
             q_bid = float((q_tick or {}).get("bid") or 0.0)
             q_ask = float((q_tick or {}).get("ask") or 0.0)
-            if q_bid > 0 and q_ask > q_bid and (q_ask - q_bid) > self.max_entry_spread_pts:
+            if self.is_spread_too_wide(q_bid, q_ask, max_pts=self.max_entry_spread_pts):
                 await self.sync_execution_state()
                 return _deny(
                     f"SPREAD_TOO_WIDE:{q_ask - q_bid:.2f}",
-                    f"Liquidity Guard: {symbol} bid-ask spread ₹{q_ask - q_bid:.2f} > ₹{self.max_entry_spread_pts}.",
+                    f"Liquidity Guard: {symbol} bid-ask spread ₹{q_ask - q_bid:.2f} > ₹{self.max_entry_spread_pts} or >4.5% mid.",
                 )
 
             # Conviction + VIX + Capital-affordability lot sizing across ALL entry tiers
@@ -1010,9 +1028,10 @@ class RiskManager:
 
             vix_tick = await redis_db.get_json("LTP:INDEX:INDIAVIX") or {}
             vix_val = float(vix_tick.get("ltp") or 0.0)
-            if vix_val >= 22.0:
+            vix_chg_sz = float(decision.get("_vix_chg_pct") if decision.get("_vix_chg_pct") is not None else (vix_tick.get("pct_change") or 0.0))
+            if vix_val >= 22.0 or vix_chg_sz <= -10.0:
                 lots = 1
-            elif vix_val >= 18.5:
+            elif vix_val >= 18.5 or vix_chg_sz <= -7.0:
                 lots = max(1, lots // 2)
             est_px = q_ask if q_ask > 0 else float((q_tick or {}).get("ltp") or 0.0)
             ref_quotes = decision.get("_ref_opt_quotes") or {}
@@ -1462,6 +1481,55 @@ class RiskManager:
             if is_put and dom_bias == "BULLISH" and mom_15m_signed > -35.0:
                 return "SCORECARD_BIAS_CONFLICT:BULLISH_DOMINANT"
 
+        # VIX-Crush / IV-Deflation Vega Guard & High-VIX VWAP-Magnet Chop Shield
+        vix_chg_raw = decision.get("_vix_chg_pct")
+        vix_ltp_raw = decision.get("_vix_ltp")
+        if vix_chg_raw is None or vix_ltp_raw is None:
+            st_doc_ref = state_doc if "state_doc" in locals() and isinstance(state_doc, dict) else await redis_db.get_json("FULL_MARKET_STATE") or {}
+            vix_doc_st = (st_doc_ref.get("indices") or {}).get("INDIAVIX") or {}
+            if vix_chg_raw is None:
+                vix_chg_raw = vix_doc_st.get("pct_change")
+            if vix_ltp_raw is None:
+                vix_ltp_raw = vix_doc_st.get("ltp")
+            if vix_chg_raw is None or vix_ltp_raw is None:
+                vix_tick_ref = await redis_db.get_json("LTP:INDEX:INDIAVIX") or {}
+                if vix_chg_raw is None:
+                    vix_chg_raw = vix_tick_ref.get("pct_change")
+                if vix_ltp_raw is None:
+                    vix_ltp_raw = vix_tick_ref.get("ltp")
+        vix_chg_pct = float(vix_chg_raw or 0.0)
+        vix_ltp_f = float(vix_ltp_raw or 0.0)
+        if vix_chg_pct <= -6.0:
+            strong_crush_call = mom_5m_signed >= (18.0 * idx_scale_v) and mom_15m_signed >= (28.0 * idx_scale_v) and (dcvd >= 3000 or not has_cvd)
+            strong_crush_put = mom_5m_signed <= (-18.0 * idx_scale_v) and mom_15m_signed <= (-28.0 * idx_scale_v) and (dcvd <= -3000 or not has_cvd)
+            if (is_call and not strong_crush_call) or (is_put and not strong_crush_put):
+                return "VIX_CRUSH_VEGA_HEADWIND:LOW_VELOCITY"
+        if vix_ltp_f >= 20.0 and st.get("runway_to_vwap_pts") is not None and abs(runway) <= (12.0 * idx_scale_v):
+            strong_vwap_c = mom_5m_signed >= (18.0 * idx_scale_v) and mom_15m_signed >= (25.0 * idx_scale_v) and (dcvd >= 3000 or not has_cvd)
+            strong_vwap_p = mom_5m_signed <= (-18.0 * idx_scale_v) and mom_15m_signed <= (-25.0 * idx_scale_v) and (dcvd <= -3000 or not has_cvd)
+            if (is_call and not strong_vwap_c) or (is_put and not strong_vwap_p):
+                return "HIGH_VIX_VWAP_CHOP:WAIT_SEPARATION"
+
+        # Counter-5m-EMA Structure Guard: block buying weak fakeout pops against the 5m EMA trend
+        ema_cross = str(st.get("ema_cross_5m") or "").upper()
+        if is_call and ema_cross == "BEARISH":
+            if not (mom_5m_signed >= (18.0 * idx_scale_v) and mom_15m_signed >= (26.0 * idx_scale_v) and (dcvd >= 3000 or not has_cvd)):
+                return "COUNTER_EMA_STRUCTURE:CALL_BELOW_EMA21"
+        if is_put and ema_cross == "BULLISH":
+            if not (mom_5m_signed <= (-18.0 * idx_scale_v) and mom_15m_signed <= (-26.0 * idx_scale_v) and (dcvd <= -3000 or not has_cvd)):
+                return "COUNTER_EMA_STRUCTURE:PUT_ABOVE_EMA21"
+
+        # Parabolic RSI / VWAP Exhaustion Guard: avoid chasing vertical blow-offs right into mean-reversion
+        rsi_val = st.get("rsi14_5m")
+        vwap_z = st.get("vwap_zscore")
+        if rsi_val is not None:
+            rsi_f = float(rsi_val)
+            vwap_z_f = float(vwap_z) if vwap_z is not None else None
+            if is_call and rsi_f >= 76.0 and (vwap_z_f is None or vwap_z_f >= 1.8) and float(st.get("drop_from_30m_high_pts") or 0.0) <= (12.0 * idx_scale_v):
+                return "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_HIGH"
+            if is_put and rsi_f <= 24.0 and (vwap_z_f is None or vwap_z_f <= -1.8) and float(st.get("bounce_from_30m_low_pts") or 0.0) <= (12.0 * idx_scale_v):
+                return "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_LOW"
+
         return None
 
     async def _is_symbol_expiry_dte(self, symbol: str, explicit_dte: Any = None) -> bool:
@@ -1554,7 +1622,7 @@ class RiskManager:
             if eff_px <= 0:
                 continue
             any_itm_quoted = True
-            if c_bid > 0 and c_ask > c_bid and (c_ask - c_bid) > self.max_entry_spread_pts:
+            if self.is_spread_too_wide(c_bid, c_ask, max_pts=self.max_entry_spread_pts):
                 continue
             if avail_capital is not None and avail_capital > 0 and (eff_px * base_lot) > avail_capital:
                 continue
@@ -1764,7 +1832,7 @@ class RiskManager:
 
                 custom_sl = float(pos.get("custom_stop_loss") or 0.0)
                 hard_sl = round(custom_sl, 2) if custom_sl > 0 else round(max(1.0, avg_price - sl_dist), 2)
-                be_fee_pad = 5.0 if is_bank else 3.5
+                be_fee_pad = 6.5 if is_bank else 4.5
                 be_floor = round(avg_price + be_fee_pad, 2)
                 if pos.get("partial_tp_taken") and custom_sl <= 0:
                     hard_sl = max(hard_sl, be_floor)
@@ -1869,8 +1937,12 @@ class RiskManager:
                     red_or_giveback = (ltp <= avg_price * 0.985) or (ltp < avg_price and (float(pos["highest_price"]) - ltp) >= 8.0)
                     if fresh_state and red_or_giveback and spot_now > 0 and ema9_v is not None:
                         sym_u_pos = symbol.upper()
-                        put_flipped = sym_u_pos.endswith("PE") and spot_now > (float(ema9_v) + 2.0 * sc_idx) and mom5_v >= (15.0 * sc_idx) and mom15_v >= (10.0 * sc_idx) and dcvd_v > 2500
-                        call_flipped = sym_u_pos.endswith("CE") and spot_now < (float(ema9_v) - 2.0 * sc_idx) and mom5_v <= (-15.0 * sc_idx) and mom15_v <= (-10.0 * sc_idx) and dcvd_v < -2500
+                        vwap_v = float(idx_quote.get("vwap") or 0.0)
+                        red_deep = ltp <= avg_price * 0.96
+                        put_vwap_flip = vwap_v > 0 and spot_now > (vwap_v + 4.0 * sc_idx) and red_deep and mom5_v >= (18.0 * sc_idx)
+                        call_vwap_flip = vwap_v > 0 and spot_now < (vwap_v - 4.0 * sc_idx) and red_deep and mom5_v <= (-18.0 * sc_idx)
+                        put_flipped = sym_u_pos.endswith("PE") and spot_now > (float(ema9_v) + 2.0 * sc_idx) and mom5_v >= (15.0 * sc_idx) and (mom15_v >= (10.0 * sc_idx) or put_vwap_flip) and dcvd_v > 2500
+                        call_flipped = sym_u_pos.endswith("CE") and spot_now < (float(ema9_v) - 2.0 * sc_idx) and mom5_v <= (-15.0 * sc_idx) and (mom15_v <= (-10.0 * sc_idx) or call_vwap_flip) and dcvd_v < -2500
                         if put_flipped or call_flipped:
                             logger.warning(
                                 f"THESIS INVALIDATION EXIT [{self.mode}] {symbol} @ ₹{ltp}: "

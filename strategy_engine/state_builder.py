@@ -404,10 +404,16 @@ def compute_short_term_technicals(
         latest_bar_day = datetime.datetime.fromtimestamp(valid_bars[-1]["timestamp"], IST).date().isoformat()
     target_day = session_date if (is_open is True and session_date) else latest_bar_day
     if target_day and valid_bars and valid_bars[-1]["timestamp"] > 0:
-        today_bars = [
-            b for b in valid_bars
-            if b["timestamp"] > 0 and datetime.datetime.fromtimestamp(b["timestamp"], IST).date().isoformat() == target_day
-        ]
+        try:
+            target_d_obj = datetime.date.fromisoformat(target_day)
+            day_start_ts = int(IST.localize(datetime.datetime.combine(target_d_obj, datetime.time(0, 0))).timestamp())
+            day_end_ts = day_start_ts + 86400
+            today_bars = [b for b in valid_bars if day_start_ts <= b["timestamp"] < day_end_ts]
+        except Exception:
+            today_bars = [
+                b for b in valid_bars
+                if b["timestamp"] > 0 and datetime.datetime.fromtimestamp(b["timestamp"], IST).date().isoformat() == target_day
+            ]
     else:
         today_bars = valid_bars
     is_prior_session_bars = bool(session_date and latest_bar_day and latest_bar_day != session_date)
