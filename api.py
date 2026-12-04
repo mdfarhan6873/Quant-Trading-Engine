@@ -19,6 +19,7 @@ IST = pytz.timezone("Asia/Kolkata")
 from core.config import settings
 import core.database as db_module
 from core.database import get_setting, resolve_trading_mode, set_setting
+from core.health_monitor import wait_for_initial_feeds
 from core.logger import configure_root_logging
 from core.redis_client import redis_db
 from strategy_engine.state_builder import (
@@ -97,8 +98,8 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(primary_node.run()),
     ]
 
-    # Wait briefly for initial real live quotes so the first WebSocket frame has real market numbers
-    await asyncio.sleep(2.5)
+    # Wait briefly for initial spot/macro/option feeds so first WS frame & AI briefing have complete data
+    await wait_for_initial_feeds()
 
     logger.info("Starting Strategy Engine (AI Brain)...")
     await _ensure_brain_started()

@@ -126,6 +126,6 @@ curl -H "X-API-Key: <API_AUTH_TOKEN>" https://quant-trading-engine.duckdns.org/a
 ---
 
 ## Daily Live Operations
-- **06:00 AM IST Groww Reset:** Edit `.env` in-place (`nano .env`) with fresh `GROWW_API_KEY` + `GROWW_API_SECRET` (or run `docker compose -f docker-compose.prod.yml up -d --force-recreate backend`) before `08:30 AM`. Headless auto-auth retries every `60s`.
+- **06:00 AM IST Groww Reset:** When using `GROWW_API_KEY` + `GROWW_API_SECRET` (with `GROWW_ACCESS_TOKEN` left blank), simply click **Approve** in the Groww Trade API Portal after 06:00 AM IST — `GrowwRouter` automatically exchanges your Key + Secret SHA-256 checksum at `POST /v1/token/api/access` within 60s (no SSH or `.env` edit needed unless you generate new keys).
 - **Switch PAPER ↔ LIVE:** Toggle directly from the dashboard header (no `.env` edits needed; persisted in `./data_db/trading_records.db`).
 - **Auto Sleep / Wakeup:** Outside `08:30–15:45 IST` (plus weekends/NSE holidays), pollers slow automatically and LLM calls cap at **1/hour**, then resume normally at `08:30:00 IST`.

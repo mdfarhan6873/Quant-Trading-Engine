@@ -194,7 +194,7 @@ class GreeksEngine:
                 continue
 
             ts = float(d.get("timestamp") or 0.0)
-            if newest_ts > 0 and ts > 0 and (newest_ts - ts) > 600.0:
+            if newest_ts > 0 and ts > 0 and (newest_ts - ts) > 3600.0:
                 stale_keys.append(k)
                 continue
 

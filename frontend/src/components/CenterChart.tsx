@@ -554,10 +554,10 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     };
   }, [displayedCandles, vwapSeriesData, showVWAP, activeTab, timeframe, range, chartType, isLongTerm]);
 
-  // Live tick overlay onto active candle bar with 1s intra-session bar rollover
+  // Live tick overlay onto active candle bar strictly while market is open (preserves authentic closed 15:29 OHLC bars)
   useEffect(() => {
     const mainSeries = mainSeriesRef.current;
-    if (!mainSeries || displayedCandles.length === 0 || currentLTP <= 0) return;
+    if (!mainSeries || displayedCandles.length === 0 || currentLTP <= 0 || !marketState?.is_market_open) return;
     const latest = displayedCandles[displayedCandles.length - 1];
     const tfSec = TF_SECONDS[timeframe];
     let targetTs = latest.timestamp;

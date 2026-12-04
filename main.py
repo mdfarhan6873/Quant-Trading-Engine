@@ -2,6 +2,7 @@ import asyncio
 import logging
 from core.config import settings
 from core.database import resolve_trading_mode
+from core.health_monitor import wait_for_initial_feeds
 from core.logger import configure_root_logging
 from core.redis_client import redis_db
 from data_ingestion.daily_node import DailyDataNode
@@ -45,7 +46,7 @@ async def main():
         asyncio.create_task(macro_node.run()),
     ]
 
-    await asyncio.sleep(2.5)
+    await wait_for_initial_feeds()
 
     logger.info("Starting Strategy Engine (Dual-Brain)...")
     strategy_task = asyncio.create_task(ai_brain.start())

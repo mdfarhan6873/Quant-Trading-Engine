@@ -1223,7 +1223,7 @@ def run_offline_unit_checks():
             )
             await redis_db.set_json(
                 "LTP:OPT:NIFTY:25700PE",
-                {"symbol": "OPT:NIFTY:25700PE", "oi": 750_000, "expiry_date": "2026-12-08", "timestamp": now_chk_ts},
+                {"symbol": "OPT:NIFTY:25700PE", "oi": 750_000, "expiry_date": "2026-12-08", "timestamp": now_chk_ts - 1800.0},
             )
             await redis_db.set_json(
                 "LTP:OPT:NIFTY:27000CE",
@@ -1234,7 +1234,29 @@ def run_offline_unit_checks():
             await ge_chk.calculate_max_pain("INDEX:NIFTY50")
             pcr_clean = await redis_db.get_json("METRIC:PCR:NIFTY50") or {}
             assert abs(float(pcr_clean.get("pcr") or 0.0) - 0.75) < 0.01, f"Zombie option key skewed PCR: {pcr_clean}"
+            assert await redis_db.get_json("LTP:OPT:NIFTY:25700PE") is not None, "Off-hours 1800s option contract was wrongly purged!"
             assert await redis_db.get_json("LTP:OPT:NIFTY:27000CE") is None, "Zombie option key was not purged!"
+
+            # Sparse off-hours WS LTPC tick must preserve hydrated REST Bid/Ask/OI/Greeks/Expiry metadata
+            pn_meta = PrimaryDataNode()
+            pn_meta._opt_meta_cache["OPT:NIFTY:25700CE"] = {
+                "symbol": "OPT:NIFTY:25700CE",
+                "oi": 1_000_000,
+                "prev_oi": 900_000,
+                "delta_oi": 100_000,
+                "volume": 500_000,
+                "bid": 199.0,
+                "ask": 200.5,
+                "bid_ask_spread": 1.5,
+                "iv": 15.4,
+                "delta": 0.55,
+                "expiry_date": "2026-12-08",
+            }
+            merged_opt = pn_meta._merge_option_tick_meta(
+                "OPT:NIFTY:25700CE",
+                {"symbol": "OPT:NIFTY:25700CE", "ltp": 201.0, "volume": 0, "oi": 0, "bid_ask": {"depth": []}},
+            )
+            assert merged_opt["bid"] == 199.0 and merged_opt["ask"] == 200.5 and merged_opt["iv"] == 15.4 and merged_opt["delta_oi"] == 100_000, merged_opt
 
             # Share-scale dominant CALL writing (20.6M CE vs 5.95M PE) -> CALL_WRITING_CAP (not STRADDLE_WRITING_PIN)
             skew_qi = compute_institutional_quant_intel({
@@ -1751,6 +1773,13 @@ def run_offline_unit_checks():
                 assert db_mod.resolve_trading_mode("PAPER") == "PAPER"
                 db_mod.set_setting("TRADING_MODE", "LIVE")
                 assert db_mod.resolve_trading_mode("PAPER") == "LIVE"
+
+                # Cold-boot readiness helper waits cleanly until spot + macro + option expiry exist
+                from core.health_monitor import wait_for_initial_feeds
+                await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25648.5})
+                await redis_db.set_json("SYSTEM:EXPIRY:NIFTY", {"expiry_date": "2026-12-08"})
+                await redis_db.set_json("MACRO_STATE", {"markets": {"GIFT_NIFTY": 25750.0}})
+                assert await wait_for_initial_feeds(max_wait_seconds=0.2, min_wait_seconds=0.0) is True
                 db_mod.set_setting("TRADING_MODE", "PAPER")
                 assert db_mod.resolve_trading_mode("LIVE") == "PAPER"
             finally:

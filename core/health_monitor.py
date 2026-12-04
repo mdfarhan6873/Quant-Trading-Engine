@@ -65,3 +65,31 @@ class HealthMonitor:
     async def stop(self):
         self.is_monitoring = False
         logger.info("Health Monitor stopped.")
+
+
+async def wait_for_initial_feeds(max_wait_seconds: float = 12.0, min_wait_seconds: float = 2.5) -> bool:
+    """
+    Waits briefly on cold boot until initial spot, option expiry, and macro feeds populate Redis
+    so the first AI briefing/eval never runs with empty global cues or an unhydrated option chain.
+    """
+    if min_wait_seconds > 0:
+        await asyncio.sleep(min_wait_seconds)
+    deadline = time.time() + max(0.0, max_wait_seconds - min_wait_seconds)
+    while True:
+        try:
+            spot_doc = await redis_db.get_json("LTP:INDEX:NIFTY50") or {}
+            macro_doc = await redis_db.get_json("MACRO_STATE") or {}
+            exp_doc = await redis_db.get_json("SYSTEM:EXPIRY:NIFTY") or {}
+            markets = macro_doc.get("markets") if isinstance(macro_doc, dict) else None
+            has_spot = bool(spot_doc.get("ltp"))
+            has_macro = isinstance(markets, dict) and any(
+                markets.get(k) is not None for k in ("GIFT_NIFTY", "DXY", "CRUDE", "BOND_10Y")
+            )
+            has_opt = bool(exp_doc.get("expiry_date"))
+            if has_spot and has_macro and has_opt:
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return False
+        await asyncio.sleep(0.5)

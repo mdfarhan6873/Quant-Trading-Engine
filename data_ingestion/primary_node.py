@@ -239,6 +239,7 @@ class PrimaryDataNode:
         self.streamer = None
         self.greeks = GreeksEngine()
         self._opt_prev_oi: Dict[str, int] = {}
+        self._opt_meta_cache: Dict[str, Dict[str, Any]] = {}
         self._reconnecting = False
         self._last_chain_hydrate_ts = 0.0
 
@@ -351,6 +352,48 @@ class PrimaryDataNode:
             return float(val) if val is not None else default
         except Exception:
             return default
+
+    def _merge_option_tick_meta(self, internal_symbol: str, tick: Dict[str, Any]) -> Dict[str, Any]:
+        """Preserves rich option chain metadata (bid/ask/oi/prev_oi/greeks/expiry) across sparse WS/REST ticks."""
+        if not internal_symbol.startswith("OPT:"):
+            return tick
+        meta = self._opt_meta_cache.get(internal_symbol) or {}
+        if meta:
+            for field in (
+                "prev_oi",
+                "oi",
+                "delta_oi",
+                "volume",
+                "bid",
+                "ask",
+                "bid_qty",
+                "ask_qty",
+                "tbq",
+                "tsq",
+                "bid_ask_spread",
+                "iv",
+                "delta",
+                "gamma",
+                "theta",
+                "vega",
+                "expiry_date",
+                "strike_key",
+            ):
+                cur_val = tick.get(field)
+                if (cur_val is None or cur_val == 0 or cur_val == 0.0 or cur_val == "") and meta.get(field):
+                    tick[field] = meta[field]
+            if not (tick.get("bid_ask") or {}).get("depth") and (meta.get("bid_ask") or {}).get("depth"):
+                tick["bid_ask"] = meta["bid_ask"]
+        if not tick.get("expiry_date"):
+            tick["expiry_date"] = self.token_manager.option_expiries.get(internal_symbol, "")
+        if "oi_unit" not in tick:
+            tick["oi_unit"] = "shares"
+        oi_now = int(self._num(tick.get("oi"), 0))
+        prev_now = int(self._num(tick.get("prev_oi"), 0))
+        if oi_now > 0 and prev_now > 0:
+            tick["delta_oi"] = oi_now - prev_now
+        self._opt_meta_cache[internal_symbol] = dict(tick)
+        return tick
 
     async def process_tick(self, tick: dict):
         """Processes Upstox MarketDataStreamerV3 decoded tick (both marketFF and indexFF) -> Redis."""
@@ -500,7 +543,8 @@ class PrimaryDataNode:
                         "timestamp": now_ts,
                     }
 
-                opt_ttl = 300 if internal_symbol.startswith("OPT:") else None
+                standardized_tick = self._merge_option_tick_meta(internal_symbol, standardized_tick)
+                opt_ttl = 7200 if internal_symbol.startswith("OPT:") else None
                 await redis_db.set_json(f"LTP:{internal_symbol}", standardized_tick, expire=opt_ttl)
                 await redis_db.publish_message("TICK_STREAM", standardized_tick)
         except Exception as e:
@@ -698,37 +742,35 @@ class PrimaryDataNode:
                     tbq_val = int(prev_cached.get("tbq") or 0) or bid_q
                     tsq_val = int(prev_cached.get("tsq") or 0) or ask_q
 
-                    await redis_db.set_json(
-                        redis_k,
-                        {
-                            "symbol": internal_sym,
-                            "strike_key": f"{int(strike)}{opt_type}",
-                            "ltp": round(ltp, 2),
-                            "close": self._num(md.get("close_price"), ltp),
-                            "volume": int(self._num(md.get("volume"), 0)),
-                            "oi": oi,
-                            "prev_oi": prev_oi,
-                            "delta_oi": delta_oi,
-                            "bid": bid_p,
-                            "ask": ask_p,
-                            "bid_qty": bid_q,
-                            "ask_qty": ask_q,
-                            "tbq": tbq_val,
-                            "tsq": tsq_val,
-                            "bid_ask_spread": spread,
-                            "bid_ask": {"depth": [{"bidP": bid_p, "bidQ": bid_q, "askP": ask_p, "askQ": ask_q}]},
-                            "iv": round(self._num(gk.get("iv"), 0.0), 2),
-                            "delta": round(self._num(gk.get("delta"), 0.0), 4),
-                            "gamma": round(self._num(gk.get("gamma"), 0.0), 5),
-                            "theta": round(self._num(gk.get("theta"), 0.0), 2),
-                            "vega": round(self._num(gk.get("vega"), 0.0), 2),
-                            "expiry_date": oc.get("expiry", ""),
-                            "oi_unit": "shares",
-                            "source": "upstox_rest",
-                            "timestamp": now_ts,
-                        },
-                        expire=7200,
-                    )
+                    opt_doc = {
+                        "symbol": internal_sym,
+                        "strike_key": f"{int(strike)}{opt_type}",
+                        "ltp": round(ltp, 2),
+                        "close": self._num(md.get("close_price"), ltp),
+                        "volume": int(self._num(md.get("volume"), 0)),
+                        "oi": oi,
+                        "prev_oi": prev_oi,
+                        "delta_oi": delta_oi,
+                        "bid": bid_p,
+                        "ask": ask_p,
+                        "bid_qty": bid_q,
+                        "ask_qty": ask_q,
+                        "tbq": tbq_val,
+                        "tsq": tsq_val,
+                        "bid_ask_spread": spread,
+                        "bid_ask": {"depth": [{"bidP": bid_p, "bidQ": bid_q, "askP": ask_p, "askQ": ask_q}]},
+                        "iv": round(self._num(gk.get("iv"), 0.0), 2),
+                        "delta": round(self._num(gk.get("delta"), 0.0), 4),
+                        "gamma": round(self._num(gk.get("gamma"), 0.0), 5),
+                        "theta": round(self._num(gk.get("theta"), 0.0), 2),
+                        "vega": round(self._num(gk.get("vega"), 0.0), 2),
+                        "expiry_date": oc.get("expiry", ""),
+                        "oi_unit": "shares",
+                        "source": "upstox_rest",
+                        "timestamp": now_ts,
+                    }
+                    self._opt_meta_cache[internal_sym] = dict(opt_doc)
+                    await redis_db.set_json(redis_k, opt_doc, expire=7200)
                     if gk:
                         await redis_db.set_json(
                             f"GREEKS:{internal_sym}",
@@ -828,7 +870,12 @@ class PrimaryDataNode:
                                 "source": "upstox_rest",
                                 "timestamp": now_ts,
                             }
-                            await redis_db.set_json(f"LTP:{internal_symbol}", standardized_tick)
+                            standardized_tick = self._merge_option_tick_meta(internal_symbol, standardized_tick)
+                            await redis_db.set_json(
+                                f"LTP:{internal_symbol}",
+                                standardized_tick,
+                                expire=7200 if internal_symbol.startswith("OPT:") else None,
+                            )
                             if internal_symbol.startswith("EQ:") and tbq > 0 and tsq > 0:
                                 await redis_db.set_json(f"METRIC:IMBALANCE:{internal_symbol}", {"ratio": imb})
                 logger.info("Upstox initial REST quotes populated successfully.")
