@@ -882,6 +882,17 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     }
 
 
+def compute_spot_eq_vwap(spot: float, vwap_val: float, futures_premium: float) -> float:
+    """Projects Futures VWAP into Spot-equivalent coordinates when material Futures carry exists."""
+    if spot <= 0 or vwap_val <= 0:
+        return round(vwap_val, 2) if vwap_val > 0 else round(spot, 2)
+    if abs(futures_premium) > 5.0:
+        shifted = vwap_val - futures_premium
+        if shifted > 0 and abs(shifted - spot) < spot * 0.08:
+            return round(shifted, 2)
+    return round(vwap_val, 2)
+
+
 def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     """
     Deterministically evaluates all 32 market intelligence dimensions from live telemetry.
@@ -908,7 +919,10 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     bank_chg_pct = float(bank.get("day_change_pct") or 0.0)
     it_chg_pct = float(it_idx.get("day_change_pct") or 0.0)
     vwap = float(nifty.get("vwap") or 0.0)
-    dist_vwap = float(nifty.get("dist_to_vwap") or (nifty_spot - vwap if nifty_spot and vwap else 0.0))
+    spot_eq_vwap = float(nifty.get("spot_eq_vwap") or 0.0)
+    vwap_ref = spot_eq_vwap if spot_eq_vwap > 0 else vwap
+    raw_dist = nifty.get("dist_to_vwap")
+    dist_vwap = float(raw_dist) if raw_dist is not None else (nifty_spot - vwap_ref if nifty_spot and vwap_ref else 0.0)
     fut_ltp = float(nifty.get("futures_ltp") or 0.0)
     fut_prem = float(nifty.get("futures_premium") or 0.0)
     fut_vol = int(nifty.get("volume") or 0)
@@ -998,7 +1012,8 @@ def compute_32_factor_audit(state_dict: Dict[str, Any]) -> Dict[str, Any]:
     factors.append(_f(3, "Futures Cost-of-Carry Basis", "Spot & Futures", fut_ltp > 0, basis_val, ev_basis, True))
 
     ev_vwap = "BULLISH" if dist_vwap >= 20.0 else ("BEARISH" if dist_vwap <= -20.0 else "NEUTRAL")
-    factors.append(_f(4, "VWAP Trend & Distance", "Spot & Futures", vwap > 0 and nifty_spot > 0, f"VWAP {vwap:.1f} ({dist_vwap:+.1f} pts)", ev_vwap, True))
+    vwap_lbl = f"SpotEq {vwap_ref:.1f} ({dist_vwap:+.1f} pts | Fut {vwap:.1f})" if (spot_eq_vwap > 0 and abs(vwap - vwap_ref) > 1.0) else f"VWAP {vwap_ref:.1f} ({dist_vwap:+.1f} pts)"
+    factors.append(_f(4, "VWAP Trend & Distance", "Spot & Futures", vwap_ref > 0 and nifty_spot > 0, vwap_lbl, ev_vwap, True))
     st_ref = nifty.get("short_term") or {}
     d_price = float(nifty.get("delta_price_1m") or 0.0)
     mom5_v = float(st_ref.get("momentum_5m_pts") or 0.0)
@@ -1498,8 +1513,10 @@ class StateBuilder:
             now_ts = time.time()
             baseline = self._get_baseline_snapshot(now_ts, target_age_sec=60.0)
 
-            nifty_dist_vwap = round(nifty_spot - nifty_vwap, 2) if (nifty_spot > 0 and nifty_vwap > 0) else 0.0
-            bank_dist_vwap = round(bank_spot - bank_vwap, 2) if (bank_spot > 0 and bank_vwap > 0) else 0.0
+            nifty_spot_eq_vwap = compute_spot_eq_vwap(nifty_spot, nifty_vwap, nifty_premium)
+            bank_spot_eq_vwap = compute_spot_eq_vwap(bank_spot, bank_vwap, bank_premium)
+            nifty_dist_vwap = round(nifty_spot - nifty_spot_eq_vwap, 2) if (nifty_spot > 0 and nifty_spot_eq_vwap > 0) else 0.0
+            bank_dist_vwap = round(bank_spot - bank_spot_eq_vwap, 2) if (bank_spot > 0 and bank_spot_eq_vwap > 0) else 0.0
 
             nifty_delta_vol = 0
             bank_delta_vol = 0
@@ -1718,7 +1735,7 @@ class StateBuilder:
             n_short_term = compute_short_term_technicals(
                 n_candles_doc.get("candles") or [],
                 spot=nifty_spot,
-                vwap=nifty_vwap,
+                vwap=nifty_spot_eq_vwap,
                 pdh=float(n_prev.get("pdh") or n_prev.get("high") or 0.0),
                 pdl=float(n_prev.get("pdl") or n_prev.get("low") or 0.0),
                 tick_high=float(nifty_tick.get("high", 0.0) or 0.0),
@@ -1733,7 +1750,7 @@ class StateBuilder:
             bn_short_term = compute_short_term_technicals(
                 bn_candles_doc.get("candles") or [],
                 spot=bank_spot,
-                vwap=bank_vwap,
+                vwap=bank_spot_eq_vwap,
                 pdh=float(bn_prev.get("pdh") or bn_prev.get("high") or 0.0),
                 pdl=float(bn_prev.get("pdl") or bn_prev.get("low") or 0.0),
                 tick_high=float(bank_tick.get("high", 0.0) or 0.0),
@@ -1825,6 +1842,7 @@ class StateBuilder:
                         "volume": nifty_vol,
                         "delta_volume": nifty_delta_vol,
                         "vwap": round(nifty_vwap, 2),
+                        "spot_eq_vwap": nifty_spot_eq_vwap,
                         "dist_to_vwap": nifty_dist_vwap,
                         "delta_dist_to_vwap": nifty_delta_dist_vwap,
                         "futures_ltp": round(nifty_fut, 2),
@@ -1844,6 +1862,7 @@ class StateBuilder:
                         "volume": bank_vol,
                         "delta_volume": bank_delta_vol,
                         "vwap": round(bank_vwap, 2),
+                        "spot_eq_vwap": bank_spot_eq_vwap,
                         "dist_to_vwap": bank_dist_vwap,
                         "delta_dist_to_vwap": bank_delta_dist_vwap,
                         "futures_ltp": round(bank_fut, 2),

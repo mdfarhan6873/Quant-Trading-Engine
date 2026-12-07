@@ -333,6 +333,7 @@ export interface MarketStateData {
       volume: number;
       delta_volume?: number;
       vwap: number;
+      spot_eq_vwap?: number;
       futures_ltp?: number;
       futures_premium?: number;
       delta_price_1m?: number;
@@ -352,6 +353,7 @@ export interface MarketStateData {
       volume: number;
       delta_volume?: number;
       vwap: number;
+      spot_eq_vwap?: number;
       futures_ltp?: number;
       futures_premium?: number;
       delta_price_1m?: number;

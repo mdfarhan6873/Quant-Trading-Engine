@@ -20,6 +20,7 @@ import {
 } from "lightweight-charts";
 import { API_CONFIG } from "@/config/api";
 import { MarketStateData, LLMDecisionContract } from "@/types/market";
+import { resolveSpotEqVwap } from "@/utils/healthEvaluator";
 
 interface CenterChartProps {
   marketState?: MarketStateData | null;
@@ -193,17 +194,10 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     }
     return 0;
   }, [activeTab, nifty?.futures_premium, nifty?.futures_ltp, nifty?.ltp, bank?.futures_premium, bank?.futures_ltp, bank?.ltp]);
-  // Futures VWAP sits ~futures_premium above Spot; project Spot-equivalent VWAP when plotting onto Spot candles
   const spotEquivalentVWAP = useMemo(() => {
-    if (currentVWAP <= 0 || currentLTP <= 0) return currentVWAP;
-    if (Math.abs(futuresPremium) > 5) {
-      const shifted = currentVWAP - futuresPremium;
-      if (shifted > 0 && Math.abs(shifted - currentLTP) < currentLTP * 0.08) {
-        return shifted;
-      }
-    }
-    return currentVWAP;
-  }, [currentVWAP, futuresPremium, currentLTP]);
+    const activeIdx = activeTab === "NIFTY50" ? nifty : activeTab === "BANKNIFTY" ? bank : null;
+    return resolveSpotEqVwap(activeIdx);
+  }, [activeTab, nifty, bank]);
 
   // Scope 1D strictly to active/latest regular session once >=2 intraday bars exist so yesterday's close spike/gap never distorts 1D scale
   const displayedCandles = useMemo(() => {
@@ -720,7 +714,8 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       })()
     : null);
 
-  const isAboveVwap = currentLTP > 0 && currentVWAP > 0 && currentLTP >= currentVWAP;
+  const vwapBenchmark = spotEquivalentVWAP > 0 ? spotEquivalentVWAP : currentVWAP;
+  const isAboveVwap = currentLTP > 0 && vwapBenchmark > 0 && currentLTP >= vwapBenchmark;
 
   return (
     <div className="flex flex-col bg-white border-b border-slate-200 h-full overflow-hidden select-none font-mono">
@@ -898,7 +893,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
               </span>
             )}
             <span className={`font-bold ${isAboveVwap ? "text-emerald-700" : "text-rose-600"}`}>
-              ({isAboveVwap ? "+" : ""}{(currentLTP - currentVWAP).toFixed(1)} pts)
+              ({isAboveVwap ? "+" : ""}{(currentLTP - vwapBenchmark).toFixed(1)} pts)
             </span>
           </div>
         )}

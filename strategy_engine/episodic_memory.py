@@ -264,9 +264,9 @@ class QuantEpisodicMemoryRAG:
             multi_day = state_dict.get("multi_day_memory", {}).get("anchors", {})
             exp_ctx = state_dict.get("expiry_context", {}) or {}
 
-            # 1. Spot vs VWAP
+            # 1. Spot vs VWAP (prefer Spot-Equivalent VWAP when provided by StateBuilder)
             spot = float(nifty.get("ltp") or 0.0)
-            vwap = float(nifty.get("vwap") or spot)
+            vwap = float(nifty.get("spot_eq_vwap") or nifty.get("vwap") or spot)
             diff_vwap = (spot - vwap) / (spot * 0.005) if spot > 0 else 0.0  # ~0.5% normalized ATR
             dim_0 = float(np.clip(diff_vwap, -1.0, 1.0))
 

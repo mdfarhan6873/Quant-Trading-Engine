@@ -1,5 +1,31 @@
 import { MarketStateData, DimensionHealthItem, OptionContractData } from "@/types/market";
 
+/** Projects Futures VWAP into Spot-equivalent level when futures_premium is material. */
+export function resolveSpotEqVwap(idx?: {
+  ltp?: number;
+  vwap?: number;
+  spot_eq_vwap?: number;
+  futures_ltp?: number;
+  futures_premium?: number;
+} | null): number {
+  if (!idx) return 0;
+  if (typeof idx.spot_eq_vwap === "number" && idx.spot_eq_vwap > 0) return idx.spot_eq_vwap;
+  const vwap = idx.vwap ?? 0;
+  const ltp = idx.ltp ?? 0;
+  if (vwap <= 0 || ltp <= 0) return vwap;
+  const prem =
+    typeof idx.futures_premium === "number"
+      ? idx.futures_premium
+      : (idx.futures_ltp ?? 0) > 0
+        ? (idx.futures_ltp ?? 0) - ltp
+        : 0;
+  if (Math.abs(prem) > 5) {
+    const shifted = vwap - prem;
+    if (shifted > 0 && Math.abs(shifted - ltp) < ltp * 0.08) return Number(shifted.toFixed(2));
+  }
+  return vwap;
+}
+
 /** Finds the closest Call/Put pair to current Nifty spot instead of picking an arbitrary edge strike. */
 export function findNearestATMOptions(
   chain: Record<string, OptionContractData> | undefined,
@@ -145,12 +171,15 @@ export function evaluate32DimensionsHealth(state?: MarketStateData | null): Dime
       name: "VWAP Trend & Distance",
       keyPath: "indices.NIFTY50.vwap",
       status: nifty?.vwap && nifty.vwap > 0 ? "OK" : "FAIL",
-      valueFormatted: nifty?.vwap
-        ? `₹${nifty.vwap.toLocaleString("en-IN", { minimumFractionDigits: 1 })} (${spot - nifty.vwap >= 0 ? "+" : ""}${(spot - nifty.vwap).toFixed(1)} pts)`
-        : "Unavailable",
+      valueFormatted: (() => {
+        const refVwap = resolveSpotEqVwap(nifty);
+        if (!(refVwap > 0)) return "Unavailable";
+        const diff = typeof nifty?.dist_to_vwap === "number" ? nifty.dist_to_vwap : spot - refVwap;
+        return `₹${refVwap.toLocaleString("en-IN", { minimumFractionDigits: 1 })} (${diff >= 0 ? "+" : ""}${diff.toFixed(1)} pts)`;
+      })(),
       latencyMs: 25,
       source: "Exchange Turnover VWAP",
-      message: nifty?.vwap ? "Volume-weighted fair value anchor active" : "VWAP offline",
+      message: nifty?.vwap ? "Spot-Eq volume-weighted fair value anchor active" : "VWAP offline",
     },
     {
       id: 5,

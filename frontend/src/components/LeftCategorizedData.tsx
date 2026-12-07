@@ -6,7 +6,7 @@ import {
   Newspaper, Zap, Database
 } from "lucide-react";
 import { MarketStateData, LLMDecisionContract } from "@/types/market";
-import { findNearestATMOptions } from "@/utils/healthEvaluator";
+import { findNearestATMOptions, resolveSpotEqVwap } from "@/utils/healthEvaluator";
 
 interface LeftCategorizedDataProps {
   marketState?: MarketStateData | null;
@@ -48,8 +48,13 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
   const engineExp = multiDay?.engine_experience;
 
   const niftySpot = nifty?.ltp || 0;
-  const niftyVwap = nifty?.vwap || 0;
-  const vwapSpread = niftySpot > 0 && niftyVwap > 0 ? niftySpot - niftyVwap : null;
+  const niftyVwap = resolveSpotEqVwap(nifty);
+  const vwapSpread =
+    typeof nifty?.dist_to_vwap === "number"
+      ? nifty.dist_to_vwap
+      : niftySpot > 0 && niftyVwap > 0
+        ? niftySpot - niftyVwap
+        : null;
 
   // Find true closest ATM Call & Put strikes
   const niftyChain = opt?.chain?.NIFTY || {};
@@ -310,7 +315,7 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                   </div>
                   <div className="flex items-center justify-between mt-1">
                     <span className="text-slate-900 font-bold">
-                      VWAP: {niftyVwap > 0 ? `₹${fmt(niftyVwap, 1)}` : "—"}
+                      {nifty?.vwap && Math.abs(nifty.vwap - niftyVwap) > 5 ? "SpotEq" : "VWAP"}: {niftyVwap > 0 ? `₹${fmt(niftyVwap, 1)}` : "—"}
                     </span>
                     <span className={`font-bold text-[11px] ${vwapSpread !== null && vwapSpread >= 0 ? "text-emerald-700" : "text-rose-600"}`}>
                       {vwapSpread !== null ? `${vwapSpread >= 0 ? "+" : ""}${vwapSpread.toFixed(1)} pts` : "—"}

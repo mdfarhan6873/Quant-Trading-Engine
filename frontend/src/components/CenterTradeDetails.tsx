@@ -5,6 +5,7 @@ import {
   Briefcase, ShieldCheck, CheckCircle2, Target, XCircle, FileText, PauseCircle
 } from "lucide-react";
 import { API_CONFIG } from "@/config/api";
+import { resolveSpotEqVwap } from "@/utils/healthEvaluator";
 import {
   Position,
   LLMDecisionContract,
@@ -382,11 +383,15 @@ export function CenterTradeDetails({
               </p>
 
               <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[10px]">
-                {nifty && nifty.ltp > 0 && nifty.vwap > 0 && (
-                  <span className={`px-2 py-0.5 rounded border font-semibold ${nifty.ltp >= nifty.vwap ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-rose-50 text-rose-700 border-rose-200"}`}>
-                    Spot vs VWAP: {nifty.ltp >= nifty.vwap ? "+" : ""}{(nifty.ltp - nifty.vwap).toFixed(1)} pts
-                  </span>
-                )}
+                {nifty && nifty.ltp > 0 && resolveSpotEqVwap(nifty) > 0 && (() => {
+                  const refVwap = resolveSpotEqVwap(nifty);
+                  const diff = typeof nifty.dist_to_vwap === "number" ? nifty.dist_to_vwap : nifty.ltp - refVwap;
+                  return (
+                    <span className={`px-2 py-0.5 rounded border font-semibold ${diff >= 0 ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-rose-50 text-rose-700 border-rose-200"}`}>
+                      Spot vs VWAP: {diff >= 0 ? "+" : ""}{diff.toFixed(1)} pts
+                    </span>
+                  );
+                })()}
                 {vix && vix.ltp > 0 && (
                   <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
                     India VIX: {vix.ltp.toFixed(2)}
