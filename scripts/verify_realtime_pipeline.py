@@ -364,6 +364,61 @@ def run_offline_unit_checks():
         assert qi["hw_weighted_chg_pct"] == 0.6, f"Weighted HW return mismatch: {qi}"
         assert "quant_intel" in payload_parsed["part_b_current_market_state"]
 
+        # Verify 15m strike-matched Option OI Unwind & Post-Compression ORB Breakout Override exposure
+        sb_local._oi_history_snapshots.clear()
+        sb_local._compute_15m_oi_unwind(
+            {"25800CE": {"delta_oi": 15_190_000}, "25800PE": {"delta_oi": 12_000_000}},
+            nifty_spot=25775.0,
+            now_ts=base_ts,
+        )
+        ce_sh15, pe_sh15 = sb_local._compute_15m_oi_unwind(
+            {"25800CE": {"delta_oi": 8_460_000}, "25800PE": {"delta_oi": 12_500_000}},
+            nifty_spot=25809.2,
+            now_ts=base_ts + 900.0,
+        )
+        assert ce_sh15 == -6_730_000 and pe_sh15 == 500_000, f"15m OI shift mismatch: ce={ce_sh15}, pe={pe_sh15}"
+        qi_unwind = compute_institutional_quant_intel({
+            "indices": {
+                "NIFTY50": {
+                    "ltp": 25809.2,
+                    "day_change_pct": 0.4,
+                    "short_term": {
+                        "orb_state": "ABOVE_ORB_HIGH",
+                        "ema_cross_5m": "BULLISH",
+                        "market_structure": "HH_HL_UPTREND",
+                        "short_term_regime": "BULLISH_IMPULSE",
+                        "momentum_5m_pts": 35.2,
+                        "momentum_15m_pts": 66.5,
+                        "rsi14_5m": 68.4,
+                        "adx14_5m": 16.8,
+                    },
+                },
+                "BANKNIFTY": {"day_change_pct": -0.25},
+                "INDIAVIX": {"pct_change": -0.3},
+            },
+            "options_data": {
+                "NIFTY_GEX": -268e9,
+                "NIFTY_MAXPAIN": 25750.0,
+                "NIFTY_CE_OI_SHIFT_15M": ce_sh15,
+                "NIFTY_PE_OI_SHIFT_15M": pe_sh15,
+                "chain": {
+                    "NIFTY": {
+                        "25800CE": {"ltp": 118.0, "delta_oi": 8_460_000},
+                        "25800PE": {"ltp": 95.0, "delta_oi": 12_500_000},
+                    }
+                },
+            },
+            "heavyweights": {},
+            "orderflow": {"delta_nifty_cvd_1m": 85020},
+        })
+        assert qi_unwind["oi_unwind_signal"] == "CALL_WRITERS_UNWINDING", f"Bad oi_unwind_signal: {qi_unwind}"
+        assert qi_unwind["oi_flow_bias"] == "CALL_SHORT_COVERING", f"Expected CALL_SHORT_COVERING: {qi_unwind}"
+        assert qi_unwind["breakout_momentum_override"] == "CALL_BREAKOUT_ADX_WAIVED", f"Expected CALL_BREAKOUT_ADX_WAIVED: {qi_unwind}"
+        assert "CALL_BREAKOUT_ADX_WAIVED" in payload_parsed["part_d_cognitive_instructions"]["patience_rule"]
+        assert "late_call_chase==false" in payload_parsed["part_d_cognitive_instructions"]["anti_late_chase_rule"]
+        sys_prompt_open = await sb_local.get_system_prompt(is_open=True, session_ctx=get_market_session_context())
+        assert "CALL_BREAKOUT_ADX_WAIVED" in sys_prompt_open and "oi_unwind_signal" in sys_prompt_open
+
         lmp = LiveMarketPoller()
         bars_1m = [
             {"timestamp": base_ts + i * 60, "open": 25900.0 + i, "high": 25905.0 + i, "low": 25898.0 + i, "close": 25901.0 + i, "volume": 1000}
@@ -1661,6 +1716,108 @@ def run_offline_unit_checks():
                 has_open_position=True,
             )
             assert hold_c1["action"] == "HOLD" and hold_c1["stop_loss"] == 162.5 and hold_c1["take_profit"] == 205.0, f"HOLD SL/TP stripped: {hold_c1}"
+
+            # 6b) 2026-12-07 14:55 -> 15:06 IST Afternoon Compression-Breakout Regression Replay
+            mon_afternoon = {
+                "is_market_open": True,
+                "market_session": "AFTERNOON_SESSION",
+                "new_entries_allowed": True,
+                "market_time": "14:59:09",
+                "session_note": "Afternoon breakout test",
+            }
+            mon_closing = {
+                "is_market_open": True,
+                "market_session": "CLOSING_WINDOW",
+                "new_entries_allowed": False,
+                "market_time": "15:06:27",
+                "session_note": "Closing embargo test",
+            }
+            audit_100_bull = {
+                "summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 100.0, "dominant_bias": "BULLISH", "critical_failures": 0},
+                "factors": [{"id": i, "status": "AVAILABLE", "evidence": "BULLISH", "critical": True} for i in range(1, 33)],
+            }
+            # 14:55 chop inside ORB must still be vetoed
+            veto_1455 = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25700CE", {
+                "confidence": 90,
+                "_short_term": {
+                    "adx14_5m": 13.9,
+                    "orb_state": "INSIDE_ORB",
+                    "ema_cross_5m": "FLAT",
+                    "market_structure": "COMPRESSION",
+                    "momentum_5m_pts": 0.25,
+                    "momentum_15m_pts": 15.0,
+                    "late_call_chase": False,
+                },
+                "_orderflow": {"delta_nifty_cvd_1m": -715},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR", "seller_trap_risk": "LOW"},
+            }, is_scalp_setup=False)
+            assert veto_1455 is not None, f"14:55 INSIDE_ORB chop should stay blocked, got {veto_1455}"
+
+            # 14:59:09 DEC_145909 ORB/PDH breakout with lagging ADX=16.8 + -6.73M CE short-covering must pass BOTH Contract 1 and RiskManager
+            st_1459 = {
+                "adx14_5m": 16.8,
+                "orb_state": "ABOVE_ORB_HIGH",
+                "ema_cross_5m": "BULLISH",
+                "market_structure": "HH_HL_UPTREND",
+                "short_term_regime": "BULLISH_IMPULSE",
+                "momentum_5m_pts": 35.2,
+                "momentum_15m_pts": 66.5,
+                "rsi14_5m": 68.4,
+                "late_call_chase": False,
+            }
+            qi_1459 = compute_institutional_quant_intel({
+                "indices": {"NIFTY50": {"ltp": 25809.2, "day_change_pct": 0.43, "short_term": st_1459}, "BANKNIFTY": {"day_change_pct": -0.25}, "INDIAVIX": {"pct_change": -0.3}},
+                "options_data": {"NIFTY_GEX": -268e9, "NIFTY_MAXPAIN": 25750.0, "NIFTY_CE_OI_SHIFT_15M": -6_730_000, "NIFTY_PE_OI_SHIFT_15M": 400_000, "chain": {"NIFTY": {"25800CE": {"ltp": 118.0, "delta_oi": 8_460_000}, "25800PE": {"ltp": 95.0, "delta_oi": 14_200_000}}}},
+                "heavyweights": {},
+                "orderflow": {"delta_nifty_cvd_1m": 85020},
+            })
+            assert qi_1459["breakout_momentum_override"] == "CALL_BREAKOUT_ADX_WAIVED" and qi_1459["oi_unwind_signal"] == "CALL_WRITERS_UNWINDING"
+            c1_1459 = llm_chk._enforce_contract1(
+                {"action": "ENTER_CALL", "direction": "BULLISH", "symbol": "OPT:NIFTY:25700CE", "confidence": 92, "entry_confidence": 92, "lots": 1},
+                session_ctx=mon_afternoon,
+                server_factor_audit=audit_100_bull,
+                has_open_position=False,
+            )
+            assert c1_1459["action"] == "ENTER_CALL" and c1_1459["risk_controls"]["execution_authorized"] is True, f"Contract 1 blocked 14:59 breakout: {c1_1459}"
+            rm_1459 = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25700CE", {
+                "confidence": 92,
+                "_short_term": st_1459,
+                "_orderflow": {"delta_nifty_cvd_1m": 85020},
+                "_quant_intel": qi_1459,
+                "_vix_chg_pct": -0.3,
+                "_vix_ltp": 15.05,
+                "factor_audit": audit_100_bull,
+            }, is_scalp_setup=False)
+            assert rm_1459 is None, f"14:59 breakout unexpectedly vetoed by RiskManager: {rm_1459}"
+
+            # 15:01:11 DEC_150111 follow-through (ADX=16.9, rsi=70.5, mom5=43.0, mom15=66.7, dcvd=+25740) must pass RiskManager
+            rm_1501 = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25700CE", {
+                "confidence": 92,
+                "_short_term": {**st_1459, "adx14_5m": 16.9, "momentum_5m_pts": 43.0, "momentum_15m_pts": 66.7, "rsi14_5m": 70.5},
+                "_orderflow": {"delta_nifty_cvd_1m": 25740},
+                "_quant_intel": qi_1459,
+                "_vix_chg_pct": -0.2,
+                "_vix_ltp": 15.01,
+                "factor_audit": audit_100_bull,
+            }, is_scalp_setup=False)
+            assert rm_1501 is None, f"15:01 breakout unexpectedly vetoed by RiskManager: {rm_1501}"
+
+            # 15:04:35 stalled 5m tape (mom5=1.6) and 15:06:27 CLOSING_WINDOW must still be blocked
+            veto_1504 = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25700CE", {
+                "confidence": 92,
+                "_short_term": {**st_1459, "adx14_5m": 19.4, "momentum_5m_pts": 1.6, "momentum_15m_pts": 60.5},
+                "_orderflow": {"delta_nifty_cvd_1m": 5000},
+                "_quant_intel": qi_1459,
+                "factor_audit": audit_100_bull,
+            }, is_scalp_setup=False)
+            assert veto_1504 == "SNIPER_WEAK_MOMENTUM:CALL_UNCONFIRMED", f"Expected 15:04 weak momentum block, got {veto_1504}"
+            c1_1506 = llm_chk._enforce_contract1(
+                {"action": "ENTER_CALL", "direction": "BULLISH", "symbol": "OPT:NIFTY:25700CE", "confidence": 95, "entry_confidence": 95, "lots": 1},
+                session_ctx=mon_closing,
+                server_factor_audit=audit_100_bull,
+                has_open_position=False,
+            )
+            assert c1_1506["action"] == "OBSERVE" and c1_1506["risk_controls"]["execution_authorized"] is False, f"15:06 closing window leak: {c1_1506}"
 
             # 7) Full PAPER <-> LIVE Mode Toggle Isolation (daily counters, halts, multi_day engine_experience, zero-rupee margin & /api/trades)
             iso_db = os.path.join(tmp_dir, "iso_records.db")

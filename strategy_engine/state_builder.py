@@ -783,13 +783,30 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
             elif k.endswith("PE"):
                 pe_doi_core += doi
 
-    if ce_doi_core < -150_000 and pe_doi_core > 0:
+    ce_oi_shift_15m = int(opt.get("NIFTY_CE_OI_SHIFT_15M") or 0)
+    pe_oi_shift_15m = int(opt.get("NIFTY_PE_OI_SHIFT_15M") or 0)
+    ce_unwinding_15m = ce_oi_shift_15m <= -500_000
+    pe_unwinding_15m = pe_oi_shift_15m <= -500_000
+    if ce_unwinding_15m and pe_unwinding_15m:
+        oi_unwind_signal = "TWO_SIDED_UNWIND"
+    elif ce_unwinding_15m:
+        oi_unwind_signal = "CALL_WRITERS_UNWINDING"
+    elif pe_unwinding_15m:
+        oi_unwind_signal = "PUT_WRITERS_UNWINDING"
+    else:
+        oi_unwind_signal = "NONE"
+
+    if (ce_doi_core < -150_000 and pe_doi_core > 0) or (
+        ce_oi_shift_15m <= -1_000_000 and pe_doi_core >= 0 and ce_oi_shift_15m < pe_oi_shift_15m
+    ):
         oi_flow_bias = "CALL_SHORT_COVERING"
-    elif pe_doi_core < -150_000 and ce_doi_core > 0:
+    elif (pe_doi_core < -150_000 and ce_doi_core > 0) or (
+        pe_oi_shift_15m <= -1_000_000 and ce_doi_core >= 0 and pe_oi_shift_15m < ce_oi_shift_15m
+    ):
         oi_flow_bias = "PUT_UNWINDING_CAPITULATION"
-    elif ce_doi_core > 200_000 and ce_doi_core >= max(pe_doi_core * 1.45, pe_doi_core + 200_000):
+    elif ce_doi_core > 200_000 and ce_doi_core >= max(pe_doi_core * 1.45, pe_doi_core + 200_000) and not ce_unwinding_15m:
         oi_flow_bias = "CALL_WRITING_CAP"
-    elif pe_doi_core > 200_000 and pe_doi_core >= max(ce_doi_core * 1.45, ce_doi_core + 200_000):
+    elif pe_doi_core > 200_000 and pe_doi_core >= max(ce_doi_core * 1.45, ce_doi_core + 200_000) and not pe_unwinding_15m:
         oi_flow_bias = "PUT_WRITING_FLOOR"
     elif ce_doi_core > 250_000 and pe_doi_core > 250_000:
         oi_flow_bias = "STRADDLE_WRITING_PIN"
@@ -801,12 +818,14 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     bounce_day_lo = float(st.get("bounce_from_day_low_pts") or 0.0)
     if gamma_regime == "LONG_GAMMA_PIN" and oi_flow_bias == "STRADDLE_WRITING_PIN":
         seller_trap_risk = "HIGH_STRADDLE_PIN"
-    elif (oi_flow_bias == "PUT_WRITING_FLOOR" and gamma_regime == "LONG_GAMMA_PIN") or (
-        pe_doi_core >= 5_000_000 and drop_day_hi >= 220.0 and vix_chg_pct <= 0.5
+    elif not pe_unwinding_15m and (
+        (oi_flow_bias == "PUT_WRITING_FLOOR" and gamma_regime == "LONG_GAMMA_PIN")
+        or (pe_doi_core >= 5_000_000 and drop_day_hi >= 220.0 and vix_chg_pct <= 0.5)
     ):
         seller_trap_risk = "HIGH_PUT_WRITER_FLOOR"
-    elif (oi_flow_bias == "CALL_WRITING_CAP" and gamma_regime == "LONG_GAMMA_PIN") or (
-        ce_doi_core >= 5_000_000 and bounce_day_lo >= 220.0 and vix_chg_pct <= 0.5
+    elif not ce_unwinding_15m and (
+        (oi_flow_bias == "CALL_WRITING_CAP" and gamma_regime == "LONG_GAMMA_PIN")
+        or (ce_doi_core >= 5_000_000 and bounce_day_lo >= 220.0 and vix_chg_pct <= 0.5)
     ):
         seller_trap_risk = "HIGH_CALL_WRITER_CAP"
     else:
@@ -854,6 +873,37 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     else:
         playbook = "PATIENT_STRUCTURE_MONITOR"
 
+    # Mirror RiskManager's v_rev_call / v_rev_put post-compression ORB breakout exception
+    ema_c_brk = str(st.get("ema_cross_5m") or "").upper()
+    mkt_st_brk = str(st.get("market_structure") or "").upper()
+    mom5_brk = float(st.get("momentum_5m_pts") or 0.0)
+    mom15_brk = float(st.get("momentum_15m_pts") or 0.0)
+    rsi_brk = float(st.get("rsi14_5m") or 50.0)
+    if (
+        orb_state == "ABOVE_ORB_HIGH"
+        and ema_c_brk == "BULLISH"
+        and mkt_st_brk == "HH_HL_UPTREND"
+        and mom15_brk >= 40.0
+        and 10.0 <= mom5_brk < 55.0
+        and rsi_brk < 76.0
+        and dcvd >= 2000
+        and seller_trap_risk == "LOW"
+    ):
+        breakout_override = "CALL_BREAKOUT_ADX_WAIVED"
+    elif (
+        orb_state == "BELOW_ORB_LOW"
+        and ema_c_brk == "BEARISH"
+        and mkt_st_brk == "LH_LL_DOWNTREND"
+        and mom15_brk <= -40.0
+        and -55.0 < mom5_brk <= -10.0
+        and rsi_brk > 24.0
+        and dcvd <= -2000
+        and seller_trap_risk == "LOW"
+    ):
+        breakout_override = "PUT_BREAKOUT_ADX_WAIVED"
+    else:
+        breakout_override = "NONE"
+
     return {
         "gamma_regime": gamma_regime,
         "max_pain_dist_pts": mp_dist,
@@ -867,8 +917,12 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
         "expected_lower": round(spot - implied_move, 1) if (spot > 0 and implied_move > 0) else 0.0,
         "ce_oi_delta_core": ce_doi_core,
         "pe_oi_delta_core": pe_doi_core,
+        "ce_oi_shift_15m": ce_oi_shift_15m,
+        "pe_oi_shift_15m": pe_oi_shift_15m,
+        "oi_unwind_signal": oi_unwind_signal,
         "oi_flow_bias": oi_flow_bias,
         "seller_trap_risk": seller_trap_risk,
+        "breakout_momentum_override": breakout_override,
         "hw_weighted_chg_pct": hw_weighted_chg,
         "banknifty_rel_strength_pct": bn_rel_strength,
         "orb_state": orb_state,
@@ -1403,8 +1457,67 @@ class StateBuilder:
     def __init__(self):
         self.prev_state: Optional[Dict[str, Any]] = None
         self._history_snapshots: deque = deque(maxlen=60)
+        self._oi_history_snapshots: deque = deque(maxlen=240)
         self.memory_engine = MultiDayMemoryEngine()
         self.rag_engine = QuantEpisodicMemoryRAG()
+
+    def _compute_15m_oi_unwind(
+        self,
+        nifty_chain: Dict[str, Any],
+        nifty_spot: float,
+        now_ts: float,
+    ) -> tuple[int, int]:
+        """Computes rolling ~15m strike-matched CE/PE delta_oi shift across ATM±3 Nifty strikes."""
+        if nifty_spot <= 0 or not isinstance(nifty_chain, dict) or not nifty_chain:
+            return 0, 0
+
+        current_doi_map: Dict[str, int] = {}
+        for contract, metrics in nifty_chain.items():
+            if isinstance(metrics, dict):
+                current_doi_map[str(contract)] = int(metrics.get("delta_oi") or 0)
+        if not current_doi_map:
+            return 0, 0
+
+        baseline_doi_map: Optional[Dict[str, int]] = None
+        best_diff = float("inf")
+        for snap_ts, snap_doi in self._oi_history_snapshots:
+            age = now_ts - snap_ts
+            if 300.0 <= age <= 1200.0:
+                diff = abs(age - 900.0)
+                if diff < best_diff:
+                    best_diff = diff
+                    baseline_doi_map = snap_doi
+
+        if baseline_doi_map is None:
+            max_warmup_age = 0.0
+            for snap_ts, snap_doi in self._oi_history_snapshots:
+                age = now_ts - snap_ts
+                if 60.0 <= age < 300.0 and age > max_warmup_age:
+                    max_warmup_age = age
+                    baseline_doi_map = snap_doi
+
+        ce_shift_15m = 0
+        pe_shift_15m = 0
+        if baseline_doi_map:
+            atm = int(round(nifty_spot / 50.0)) * 50
+            core_set = {atm + (i * 50) for i in range(-3, 4)}
+            for contract, cur_doi in current_doi_map.items():
+                if contract not in baseline_doi_map:
+                    continue
+                digits = "".join(ch for ch in contract if ch.isdigit())
+                strike = int(digits) if digits else 0
+                if strike not in core_set:
+                    continue
+                shift = cur_doi - int(baseline_doi_map[contract] or 0)
+                if contract.endswith("CE"):
+                    ce_shift_15m += shift
+                elif contract.endswith("PE"):
+                    pe_shift_15m += shift
+
+        if not self._oi_history_snapshots or abs(now_ts - self._oi_history_snapshots[-1][0]) >= 15.0:
+            self._oi_history_snapshots.append((now_ts, current_doi_map))
+
+        return ce_shift_15m, pe_shift_15m
 
     def _get_baseline_snapshot(self, now_ts: float, target_age_sec: float = 60.0) -> Optional[Dict[str, Any]]:
         """Finds a baseline state ~60s old for true 1-minute delta math, falling back to oldest usable snapshot."""
@@ -1792,6 +1905,12 @@ class StateBuilder:
                     macro_markets["GIFT_implied_gap_pts"] = imp_gap
                     macro_markets["GIFT_implied_gap_pct"] = round((imp_gap / fut_ref) * 100.0, 2)
 
+            nifty_ce_oi_shift_15m, nifty_pe_oi_shift_15m = self._compute_15m_oi_unwind(
+                option_chain.get("NIFTY", {}),
+                nifty_spot,
+                now_ts,
+            )
+
             state: Dict[str, Any] = {
                 "market_time": market_time,
                 "ist_datetime": session_ctx["ist_datetime"],
@@ -1908,6 +2027,8 @@ class StateBuilder:
                     "NIFTY_MAXPAIN": float(nifty_maxpain_val),
                     "BANKNIFTY_GEX": float(banknifty_gex_val),
                     "BANKNIFTY_MAXPAIN": float(banknifty_maxpain_val),
+                    "NIFTY_CE_OI_SHIFT_15M": nifty_ce_oi_shift_15m,
+                    "NIFTY_PE_OI_SHIFT_15M": nifty_pe_oi_shift_15m,
                     "chain": option_chain,
                 },
                 "heavyweights": heavyweights,
@@ -2058,6 +2179,8 @@ class StateBuilder:
                 "NIFTY_MAXPAIN": state_dict.get("options_data", {}).get("NIFTY_MAXPAIN", 0.0),
                 "BANKNIFTY_GEX": state_dict.get("options_data", {}).get("BANKNIFTY_GEX", 0.0),
                 "BANKNIFTY_MAXPAIN": state_dict.get("options_data", {}).get("BANKNIFTY_MAXPAIN", 0.0),
+                "NIFTY_CE_OI_SHIFT_15M": state_dict.get("options_data", {}).get("NIFTY_CE_OI_SHIFT_15M", 0),
+                "NIFTY_PE_OI_SHIFT_15M": state_dict.get("options_data", {}).get("NIFTY_PE_OI_SHIFT_15M", 0),
                 "chain": self._compress_option_chain_for_llm(state_dict),
             },
             "heavyweights_top8": top_heavyweights,
@@ -2092,7 +2215,7 @@ class StateBuilder:
                 "continuity_rule": "Cite exact regime shift, session change, or metric delta vs part_a_previous_decision before altering conviction or action.",
                 "audit_rule": "Verify against factor_scorecard_summary (32 dimensions evaluated on server). Keep total_factors_evaluated=32.",
                 "patience_rule": (
-                    f"SNIPER PATIENCE MANDATE (PAPER & LIVE): Zero obligation to trade. Default to OBSERVE when flat unless >= {min_conf}% conviction, >=74% 32-factor alignment, ADX>=20, Spot outside INSIDE_ORB chop, non-climax 5m tape, confirming 1m CVD, and clean Deep ITM structure all agree simultaneously."
+                    f"SNIPER PATIENCE MANDATE (PAPER & LIVE): Zero obligation to trade. Keep INSIDE_ORB chop and weak drift in OBSERVE. Execute ENTER_CALL/ENTER_PUT ONLY when >= {min_conf}% conviction, >=74% 32-factor alignment, Spot outside INSIDE_ORB chop, non-climax 5m tape (<55 pts), confirming 1m CVD, clean Deep ITM structure, AND either ADX>=20 OR quant_intel.breakout_momentum_override in ('CALL_BREAKOUT_ADX_WAIVED','PUT_BREAKOUT_ADX_WAIVED') (post-compression ORB breakout where ema_cross_5m + HH_HL/LH_LL + |mom15|>=40 + 10<=|mom5|<55 + |CVD|>=2000 + seller_trap_risk==LOW align while 14-period ADX is still catching up)."
                 ),
                 "hold_vs_observe_rule": (
                     "STRICT: Output HOLD or EXIT ONLY when open_positions in part_c is non-empty; when flat output OBSERVE/MARKET_CLOSED/ANALYSIS. When holding an active position: output EXIT IMMEDIATELY (never wait for Hard SL) if 15m momentum, EMA9, and 1m CVD flip decisively against the position; otherwise if holding in profit >=+10 pts (+8.5%), ALWAYS set tightened `stop_loss` at cost+3.5 (or higher, +5.0 BankNifty) — never leave stop_loss null during drift."
@@ -2104,7 +2227,7 @@ class StateBuilder:
                     "Post-trade cooldown is SITUATIONAL and decided by YOU via Contract 1 `cooldown_seconds` (int 0..1800), using `last_exit_context` and `cooldown_remaining_seconds` in part_c. After >=60s post-exit, set `cooldown_seconds: 0` when a clear breakout/reversal confirms with >=min_conf% & fresh CVD; set `180-480`s to let post-trend dust settle; set `600-1200`s after whipsaw SL losses in RANGE_CHOP or LONG_GAMMA_PIN."
                 ),
                 "anti_late_chase_rule": (
-                    "NEVER trigger ENTER_PUT when short_term.late_put_chase is true (already down >=135 pts into Day Low exhaustion with PDL unbroken), and NEVER trigger ENTER_CALL when short_term.late_call_chase is true."
+                    "NEVER trigger ENTER_PUT when short_term.late_put_chase is true (already down >=135 pts into Day Low exhaustion with PDL unbroken), and NEVER trigger ENTER_CALL when short_term.late_call_chase is true. CONVERSELY, when late_call_chase==false (or late_put_chase==false) on a fresh post-compression ABOVE_ORB_HIGH/PDH (or BELOW_ORB_LOW/PDL) breakout where narrow midday vwap_sigma_pts inflates vwap_zscore to 2.5-3.2, NEVER invent a price-extension override to veto the trade while |momentum_5m_pts|<55 and rsi14_5m is not overextended (<76 CALL / >24 PUT)."
                 ),
                 "scalp_reversal_rule": (
                     "If 5m/15m momentum or staircase EMA grind confirms a sustained intraday move (short_term_regime in {'BULLISH_REVERSAL_SCALP','BULLISH_TREND_GRIND'} or {'BEARISH_REJECTION_SCALP','BEARISH_TREND_GRIND'}) with BOTH aligned 5m & 15m flow (CALL: mom_5m>=20 AND mom_15m>=0; PUT: mom_5m<=-20 AND mom_15m<=0), >=35 pts runway to VWAP, and confirming 1m CVD + option flow, use setup='SCALP_BOUNCE_CALL' or 'SCALP_REJECTION_PUT'. NEVER buy counter-trend dead-cat bounces during GAP_UP_FILLING/GAP_DOWN_FILLING or against LONG_GAMMA_PIN MaxPain headwinds."
@@ -2113,7 +2236,7 @@ class StateBuilder:
                     "Check Direction-Isolated, sample_count, and advisory_only tags in quant_rag_context: NEVER reject a confirmed CALL reversal because an earlier PUT lost money, and NEVER let advisory_only=true (weak sim or N=1 anecdote) override live quant_intel/orderflow."
                 ),
                 "multi_regime_playbook_rule": (
-                    "Exploit quant_intel.orb_state (ABOVE_ORB_HIGH / BELOW_ORB_LOW), gap_type (GAP_UP_AND_GO / GAP_UP_FILLING / GAP_DOWN_AND_GO / GAP_DOWN_FILLING), adx_5m (>=20 = real trend vs <16 = chop), market_structure (HH_HL_UPTREND / LH_LL_DOWNTREND), vwap_zscore, and iv_skew_pct across both NIFTY50 and BANKNIFTY."
+                    "Exploit quant_intel.orb_state (ABOVE_ORB_HIGH / BELOW_ORB_LOW), breakout_momentum_override, oi_unwind_signal (CALL_WRITERS_UNWINDING / PUT_WRITERS_UNWINDING), gap_type (GAP_UP_AND_GO / GAP_UP_FILLING / GAP_DOWN_AND_GO / GAP_DOWN_FILLING), adx_5m (>=20 = real trend vs <16 = chop unless breakout_momentum_override fires), market_structure (HH_HL_UPTREND / LH_LL_DOWNTREND), vwap_zscore, and iv_skew_pct across both NIFTY50 and BANKNIFTY. When NIFTY50 clears all 32-factor (>=74% & >=90% conviction), ORB breakout, mom5/mom15, and CVD gates, do NOT veto Nifty ENTER_CALL/PUT solely because BANKNIFTY lags or sector leadership is concentrated."
                 ),
                 "pcr_terminology_rule": (
                     "PCR = Put_OI / Call_OI. PCR < 0.85 is CALL-HEAVY overhead resistance (bearish cap; NEVER write 'put-heavy' for PCR < 1.0). PCR > 1.15 is PUT-HEAVY support."
@@ -2181,18 +2304,18 @@ class StateBuilder:
         return (
             "You are an elite institutional quantitative reasoning engine specializing in Indian Index Options (Nifty 50 and Bank Nifty).\n"
             f"SESSION CONTEXT: Today is {day_name}, {trade_date} | Phase: {market_session} | Mins to 15:40 F&O Close: {mins_to_close} | Entries Allowed: {new_entries_allowed}.\n"
-            "CORE DIRECTIVE (INSTITUTIONAL SNIPER MODE — BOTH PAPER & LIVE): Quality >> Quantity. Wait patiently in 'OBSERVE' for hours or an entire choppy day if needed. "
-            f"ONLY execute ENTER_CALL or ENTER_PUT (0-3 A++ sniper trades/day, max 5) when 32-factor net_alignment >= 74%, dominance matches direction, ADX >= 20, Spot is outside INSIDE_ORB chop (no >=55pt spike chasing), 1m Futures CVD & 27-Heavyweights confirm, AND conviction reaches >= {min_conf}%."
+            "CORE DIRECTIVE (INSTITUTIONAL SNIPER MODE — BOTH PAPER & LIVE): Quality >> Quantity. Wait patiently in 'OBSERVE' for hours or an entire choppy day inside INSIDE_ORB chop. "
+            f"ONLY execute ENTER_CALL or ENTER_PUT (0-3 A++ sniper trades/day, max 5) when 32-factor net_alignment >= 74%, dominance matches direction, Spot is outside INSIDE_ORB chop (no >=55pt spike chasing), 1m Futures CVD & 27-Heavyweights confirm, conviction reaches >= {min_conf}%, AND either (a) ADX >= 20 OR (b) Python's Post-Compression ORB Breakout Exception fires (`quant_intel.breakout_momentum_override` is `'CALL_BREAKOUT_ADX_WAIVED'` / `'PUT_BREAKOUT_ADX_WAIVED'`: fresh ABOVE_ORB_HIGH/BELOW_ORB_LOW breakout + matching ema_cross_5m + HH_HL_UPTREND/LH_LL_DOWNTREND + |mom15| >= 40 + 10 <= |mom5| < 55 + confirming 1m CVD >= 2000 / <= -2000 + seller_trap_risk == 'LOW' — because 14-period Wilder ADX lags 15-30m right out of tight compression ranges; DO NOT sit in OBSERVE waiting for ADX >= 20 once all breakout gates fire!). When NIFTY50 clears all gates under SHORT_GAMMA_ACCELERATOR, do NOT veto solely for BankNifty lag or sector rotation concentration."
             f"{phase_directive}\n"
             "INDIAN MARKET CALIBRATION:\n"
             "- Monthly Nifty/BankNifty Futures cost-of-carry scales with days left (`dte_nifty_fut` * ~6.75%/365 — e.g. ~125-135 pts on day 1 of expiry vs ~40 pts mid-cycle); treat adjusted basis & tightening/widening delta as the signal, NEVER raw positive points as bullish. Compare Cash Spot `ltp` strictly against `spot_eq_vwap` / `dist_to_vwap` (also supplied as `indices.*.vwap` in part_b), NEVER against `futures_vwap`.\n"
             "- PCR DEFINITIONS (`orderflow.NIFTY_PCR` = Put OI / Call OI): PCR < 0.85 means **Call-heavy overhead resistance** (calls exceed puts — NEVER call it 'put-heavy'); PCR > 1.15 means Put-heavy downside support.\n"
             "- Yesterday's EOD FII cash (`FII_DII_DATA`) is a lagging contextual factor (`critical: false`): NEVER veto a live -0.6%+ intraday breakdown solely because yesterday's FII figure was net positive.\n"
             "- Orderly trend breakdowns/breakouts often occur with flat/drifting VIX (`14-18`). Strong Spot vs `spot_eq_vwap` (`dist_to_vwap`) + PDL/PDH break + broad Heavyweight alignment + negative/positive CVD + skewed A/D (<0.45 or >2.0) is sufficient for conviction >= 80%.\n"
-            "- ANTI-LATE-CHASE: NEVER output ENTER_PUT when `indices.NIFTY50.short_term.late_put_chase == true` (day already dropped >=135 pts into Day Low exhaustion with PDL unbroken and no waterfall crash), and NEVER output ENTER_CALL when `late_call_chase == true`.\n"
+            "- ANTI-LATE-CHASE: NEVER output ENTER_PUT when `indices.NIFTY50.short_term.late_put_chase == true` (day already dropped >=135 pts into Day Low exhaustion with PDL unbroken and no waterfall crash), and NEVER output ENTER_CALL when `late_call_chase == true`. When `late_call_chase == false` (or `late_put_chase == false`) on a fresh post-compression ORB/PDH (or PDL) escape, tight midday `vwap_sigma_pts` naturally inflates `vwap_zscore` (2.5-3.2σ) — NEVER fabricate a price-extension override of `late_call_chase == false` while `|momentum_5m_pts| < 55` and `rsi14_5m < 76` (`> 24` for puts).\n"
             "- SHORT-TERM REVERSAL / STAIRCASE TREND SCALP: When `indices.NIFTY50.short_term.short_term_regime` is `'BULLISH_REVERSAL_SCALP'` (+22/+35 pt 5m/15m impulse) OR `'BULLISH_TREND_GRIND'` (sustained `ema9_5m > ema21_5m` staircase climb >=65 pt off low), you MAY trigger `ENTER_CALL` with `setup='SCALP_BOUNCE_CALL'` ONLY IF ALL 4 confirm: (1) `orderflow.delta_nifty_cvd_1m > 0`, (2) BOTH `momentum_5m_pts >= 20` AND `momentum_15m_pts >= 0` with `runway_to_vwap_pts >= 35` & `spot >= ema9_5m`, (3) ATM option flow genuinely supports calls (note: high `+delta_oi` at ATM/OTM strikes under CALL-HEAVY `PCR < 0.85` often represents call WRITING resistance, NOT call buying), and (4) NOT fading into `LONG_GAMMA_PIN` MaxPain headwind or `GAP_UP_FILLING` with weak `<75%` alignment. Mirror symmetrically for `SCALP_REJECTION_PUT`. NEVER scalp low-velocity sideways noise or single-candle dead-cat bounces.\n"
             "- 0-DTE EXPIRY RULE: Check `expiry_context.is_nifty_expiry_day` and contract `theta`. On expiry days (DTE < 0.6), ATM Theta burn is extreme (-200+/d); demand crisp 5m velocity and avoid chop (RiskManager auto-upgrades ATM to 1-strike ITM when quoted).\n"
-            "- INSTITUTIONAL DESK QUANT INTEL & SELLER-DOMINANCE RULE: Option SELLERS dominate NSE index strikes. Remember POSITIVE `+delta_oi` at ATM/round strikes is FRESH OPTION WRITING defense (`PUT_WRITING_FLOOR` supports downside; `CALL_WRITING_CAP` caps upside — NEVER misread positive `+delta_oi` as writer capitulation; capitulation is NEGATIVE `-delta_oi` unwind). Avoid buying options into `STRADDLE_WRITING_PIN`, `seller_trap_risk != LOW`, or `LONG_GAMMA_PIN` unless VIX is expanding (>+2%), ADX >= 22, and crisp CVD confirms. Treat `quant_rag_context` with `advisory_only=true` strictly as non-binding context.\n"
+            "- INSTITUTIONAL DESK QUANT INTEL & SELLER-DOMINANCE RULE: Option SELLERS dominate NSE index strikes. Distinguish cumulative day OI from real-time 15m short covering: check `quant_intel.oi_unwind_signal` and `ce_oi_shift_15m` / `pe_oi_shift_15m` (`<= -500k` means writers are actively unwinding right now — e.g. cumulative day `+8.46M` at an ATM CE strike after dropping from `+15.19M` 15m earlier is `-6.73M` LIVE CALL SHORT COVERING fueling a squeeze, NOT fresh resistance!). Only treat positive `+delta_oi` WITH non-negative 15m shift as active writing defense (`PUT_WRITING_FLOOR` supports downside; `CALL_WRITING_CAP` caps upside). Avoid buying options into `STRADDLE_WRITING_PIN`, `seller_trap_risk != LOW`, or `LONG_GAMMA_PIN` unless VIX is expanding (>+2%), ADX >= 22, and crisp CVD confirms. Treat `quant_rag_context` with `advisory_only=true` strictly as non-binding context.\n"
             "- ONLY output 'HOLD' or 'EXIT' if part_c_current_execution_state.open_positions has an active position! When flat (0 open positions), output 'OBSERVE'. If open position edge flips against you (15m momentum + EMA9 + 1m CVD opposite), output 'EXIT' immediately to protect capital.\n"
             "- SITUATIONAL COOLDOWN: Check `part_c.cooldown_remaining_seconds` & `part_c.last_exit_context`. Output `cooldown_seconds` (`0-1800`) to set or override cooldown based on live regime (`0` to re-enter once >=60s elapsed on a confirmed reversal/continuation; `180-480` in trending consolidation; `600-1200` after whipsaw chop loss).\n"
             "- DEEP ITM OPTION SELECTION (NEVER OTM): When triggering ENTER_CALL or ENTER_PUT, set `symbol` to a liquid **1-2 strikes ITM** contract (`Target Delta 0.60-0.75`, e.g., `CE` strike below Spot or `PE` strike above Spot), NEVER OTM/far-OTM (RiskManager enforces ITM and blocks OTM).\n"
