@@ -2025,6 +2025,20 @@ class StateBuilder:
         scorecard_summary = (state_dict.get("factor_scorecard") or {}).get("summary_metrics") or {}
         min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
 
+        llm_indices = {}
+        for idx_k, idx_v in (state_dict.get("indices") or {}).items():
+            if isinstance(idx_v, dict):
+                idx_copy = dict(idx_v)
+                raw_vwap = float(idx_copy.get("vwap") or 0.0)
+                spot_eq = float(idx_copy.get("spot_eq_vwap") or 0.0)
+                if raw_vwap > 0:
+                    idx_copy["futures_vwap"] = round(raw_vwap, 2)
+                if spot_eq > 0:
+                    idx_copy["vwap"] = round(spot_eq, 2)
+                llm_indices[idx_k] = idx_copy
+            else:
+                llm_indices[idx_k] = idx_v
+
         market_part_b = {
             "market_time": state_dict.get("market_time"),
             "ist_datetime": state_dict.get("ist_datetime") or session_ctx.get("ist_datetime"),
@@ -2037,7 +2051,7 @@ class StateBuilder:
             "session_context": session_ctx,
             "analysis_window": state_dict.get("analysis_window"),
             "factor_scorecard_summary": scorecard_summary,
-            "indices": state_dict.get("indices", {}),
+            "indices": llm_indices,
             "orderflow": state_dict.get("orderflow", {}),
             "options_exposure": {
                 "NIFTY_GEX": state_dict.get("options_data", {}).get("NIFTY_GEX", 0.0),
@@ -2104,6 +2118,13 @@ class StateBuilder:
                 "pcr_terminology_rule": (
                     "PCR = Put_OI / Call_OI. PCR < 0.85 is CALL-HEAVY overhead resistance (bearish cap; NEVER write 'put-heavy' for PCR < 1.0). PCR > 1.15 is PUT-HEAVY support."
                 ),
+                "vwap_coordinate_rule": (
+                    "indices.*.vwap in part_b is Spot-Equivalent VWAP (`spot_eq_vwap`, aligned directly with Spot `ltp` and `dist_to_vwap`); "
+                    "`futures_vwap` is the separate Monthly Futures VWAP shifted by Futures Basis/carry. "
+                    "ALWAYS compare Cash Spot `ltp` against `spot_eq_vwap` / `dist_to_vwap` (`+` = ABOVE VWAP, `-` = BELOW VWAP) and cite `spot_eq_vwap` for VWAP reclaims/breakdowns. "
+                    "Note: `short_term.runway_to_vwap_pts` = (`spot_eq_vwap - spot`) = `-dist_to_vwap`, so a negative value means Spot is ALREADY ABOVE `spot_eq_vwap` (positive runway `>=35` only applies when Spot is BELOW VWAP). "
+                    "NEVER subtract Spot `ltp` from `futures_vwap` or repeat stale Futures-VWAP distances from part_a."
+                ),
             },
         }
         return json.dumps(payload, separators=(",", ":"))
@@ -2164,10 +2185,10 @@ class StateBuilder:
             f"ONLY execute ENTER_CALL or ENTER_PUT (0-3 A++ sniper trades/day, max 5) when 32-factor net_alignment >= 74%, dominance matches direction, ADX >= 20, Spot is outside INSIDE_ORB chop (no >=55pt spike chasing), 1m Futures CVD & 27-Heavyweights confirm, AND conviction reaches >= {min_conf}%."
             f"{phase_directive}\n"
             "INDIAN MARKET CALIBRATION:\n"
-            "- Monthly Nifty/BankNifty Futures cost-of-carry scales with days left (`dte_nifty_fut` * ~6.75%/365 — e.g. ~125-135 pts on day 1 of expiry vs ~40 pts mid-cycle); treat adjusted basis & tightening/widening delta as the signal, NEVER raw positive points as bullish.\n"
+            "- Monthly Nifty/BankNifty Futures cost-of-carry scales with days left (`dte_nifty_fut` * ~6.75%/365 — e.g. ~125-135 pts on day 1 of expiry vs ~40 pts mid-cycle); treat adjusted basis & tightening/widening delta as the signal, NEVER raw positive points as bullish. Compare Cash Spot `ltp` strictly against `spot_eq_vwap` / `dist_to_vwap` (also supplied as `indices.*.vwap` in part_b), NEVER against `futures_vwap`.\n"
             "- PCR DEFINITIONS (`orderflow.NIFTY_PCR` = Put OI / Call OI): PCR < 0.85 means **Call-heavy overhead resistance** (calls exceed puts — NEVER call it 'put-heavy'); PCR > 1.15 means Put-heavy downside support.\n"
             "- Yesterday's EOD FII cash (`FII_DII_DATA`) is a lagging contextual factor (`critical: false`): NEVER veto a live -0.6%+ intraday breakdown solely because yesterday's FII figure was net positive.\n"
-            "- Orderly trend breakdowns/breakouts often occur with flat/drifting VIX (`14-18`). Strong Spot vs VWAP + PDL/PDH break + broad Heavyweight alignment + negative/positive CVD + skewed A/D (<0.45 or >2.0) is sufficient for conviction >= 80%.\n"
+            "- Orderly trend breakdowns/breakouts often occur with flat/drifting VIX (`14-18`). Strong Spot vs `spot_eq_vwap` (`dist_to_vwap`) + PDL/PDH break + broad Heavyweight alignment + negative/positive CVD + skewed A/D (<0.45 or >2.0) is sufficient for conviction >= 80%.\n"
             "- ANTI-LATE-CHASE: NEVER output ENTER_PUT when `indices.NIFTY50.short_term.late_put_chase == true` (day already dropped >=135 pts into Day Low exhaustion with PDL unbroken and no waterfall crash), and NEVER output ENTER_CALL when `late_call_chase == true`.\n"
             "- SHORT-TERM REVERSAL / STAIRCASE TREND SCALP: When `indices.NIFTY50.short_term.short_term_regime` is `'BULLISH_REVERSAL_SCALP'` (+22/+35 pt 5m/15m impulse) OR `'BULLISH_TREND_GRIND'` (sustained `ema9_5m > ema21_5m` staircase climb >=65 pt off low), you MAY trigger `ENTER_CALL` with `setup='SCALP_BOUNCE_CALL'` ONLY IF ALL 4 confirm: (1) `orderflow.delta_nifty_cvd_1m > 0`, (2) BOTH `momentum_5m_pts >= 20` AND `momentum_15m_pts >= 0` with `runway_to_vwap_pts >= 35` & `spot >= ema9_5m`, (3) ATM option flow genuinely supports calls (note: high `+delta_oi` at ATM/OTM strikes under CALL-HEAVY `PCR < 0.85` often represents call WRITING resistance, NOT call buying), and (4) NOT fading into `LONG_GAMMA_PIN` MaxPain headwind or `GAP_UP_FILLING` with weak `<75%` alignment. Mirror symmetrically for `SCALP_REJECTION_PUT`. NEVER scalp low-velocity sideways noise or single-candle dead-cat bounces.\n"
             "- 0-DTE EXPIRY RULE: Check `expiry_context.is_nifty_expiry_day` and contract `theta`. On expiry days (DTE < 0.6), ATM Theta burn is extreme (-200+/d); demand crisp 5m velocity and avoid chop (RiskManager auto-upgrades ATM to 1-strike ITM when quoted).\n"
@@ -2181,7 +2202,7 @@ class StateBuilder:
             '"action":"OBSERVE|ENTER_CALL|ENTER_PUT|HOLD|EXIT|NO_TRADE|REDUCE|CLOSE_ALL",'
             '"direction":"BULLISH|BEARISH|NEUTRAL","setup":"<setup_tag>","symbol":"<OPT:NIFTY:25600PE or empty>",'
             '"lots":<int>,"confidence":<0-100>,"direction_confidence":<0-100>,"setup_confidence":<0-100>,"entry_confidence":<0-100>,"stop_loss":<optional float>,"take_profit":<optional float>,"cooldown_seconds":<optional int 0-1800>,'
-            '"reason":"<concise institutional synthesis citing spot, vwap, futures delta, pcr, cvd, heavyweights, gex, vix, session phase, and delta vs prev decision>",'
+            '"reason":"<concise institutional synthesis citing spot, spot_eq_vwap (dist_to_vwap), futures delta, pcr, cvd, heavyweights, gex, vix, session phase, and delta vs prev decision>",'
             '"factor_audit":{"summary_metrics":{"total_factors_evaluated":32,"available_count":<int>,"conflicting_count":<int>,"unavailable_count":<int>,"bullish_count":<int>,"bearish_count":<int>,"neutral_count":<int>,"critical_failures":<int>},'
             '"factors":[{"id":1,"name":"Nifty Spot","category":"Spot & Futures","status":"AVAILABLE|CONFLICTING|UNAVAILABLE","value":"<str>","evidence":"BULLISH|BEARISH|NEUTRAL|MISSING","critical":true},...]}}\n'
             "Use factor_scorecard_summary from part_b for all 32 evaluated dimensions and list the top 8-10 decisive factors in factor_audit.factors (Python merges the complete 32-factor matrix). Mark lagging/secondary macro cues `critical: false`."

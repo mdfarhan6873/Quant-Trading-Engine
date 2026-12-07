@@ -2009,7 +2009,7 @@ class RiskManager:
                     red_or_giveback = (ltp <= avg_price * 0.985) or (ltp < avg_price and (float(pos["highest_price"]) - ltp) >= 8.0)
                     if fresh_state and red_or_giveback and spot_now > 0 and ema9_v is not None:
                         sym_u_pos = symbol.upper()
-                        vwap_v = float(idx_quote.get("vwap") or 0.0)
+                        vwap_v = float(idx_quote.get("spot_eq_vwap") or idx_quote.get("vwap") or 0.0)
                         red_deep = ltp <= avg_price * 0.96
                         put_vwap_flip = vwap_v > 0 and spot_now > (vwap_v + 4.0 * sc_idx) and red_deep and mom5_v >= (18.0 * sc_idx)
                         call_vwap_flip = vwap_v > 0 and spot_now < (vwap_v - 4.0 * sc_idx) and red_deep and mom5_v <= (-18.0 * sc_idx)

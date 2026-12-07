@@ -329,6 +329,18 @@ def run_offline_unit_checks():
         assert top_names[0] == "AXISBANK", f"Weighted heavyweight sorting failed: {top_names}"
         assert scorecard["summary_metrics"]["conflicting_count"] == 0, f"Unexpected stale conflict in scorecard: {scorecard['summary_metrics']}"
 
+        # Verify LLM Tripartite payload exposes Spot-Equivalent VWAP as `vwap` and preserves `futures_vwap` without mutating state_dict
+        vwap_state = dict(weighted_state)
+        vwap_state["indices"] = {
+            "NIFTY50": {"ltp": 25740.10, "vwap": 25874.88, "spot_eq_vwap": 25727.08, "dist_to_vwap": 13.02},
+            "BANKNIFTY": {"ltp": 63821.60, "vwap": 64255.10, "spot_eq_vwap": 63939.08, "dist_to_vwap": -117.48},
+        }
+        vwap_payload = json.loads(sb_local.build_tripartite_llm_payload(vwap_state))
+        llm_nif = vwap_payload["part_b_current_market_state"]["indices"]["NIFTY50"]
+        assert llm_nif["vwap"] == 25727.08 and llm_nif["futures_vwap"] == 25874.88, f"LLM VWAP alignment failed: {llm_nif}"
+        assert "vwap_coordinate_rule" in vwap_payload["part_d_cognitive_instructions"]
+        assert vwap_state["indices"]["NIFTY50"]["vwap"] == 25874.88, "Caller state_dict was unexpectedly mutated"
+
         # Institutional Quant Intel & Fast Candle Resampling verification
         qi_state = {
             "indices": {"NIFTY50": {"ltp": 25910.0, "day_change_pct": -0.2, "short_term": {"short_term_regime": "RANGE_CHOP", "momentum_5m_pts": 2.0}}, "BANKNIFTY": {"day_change_pct": 0.4}},
@@ -1520,6 +1532,31 @@ def run_offline_unit_checks():
 
             tight_ok = await quant_rm._apply_target_updates_unlocked(symbol="OPT:NIFTY:25650PE", stop_loss=152.8, ai_tighten_only=True)
             assert tight_ok.get("position", {}).get("custom_stop_loss") == 152.8, f"Expected AI SL tighten to 152.8: {tight_ok}"
+
+            # Spot-Equivalent VWAP parity inside Thesis Invalidation Guard:
+            # With Futures VWAP=25874 vs SpotEq VWAP=25735 and Spot=25748 (+13 ABOVE SpotEq VWAP) + mom15=-5,
+            # a transient -4.4% option dip MUST NOT falsely trigger call_vwap_flip against raw Futures VWAP.
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "data_sources": {"last_poll_ts": time.time()},
+                "indices": {"NIFTY50": {"ltp": 25748.0, "vwap": 25874.0, "spot_eq_vwap": 25735.0, "short_term": {"ema9_5m": 25752.0, "momentum_5m_pts": -19.0, "momentum_15m_pts": -5.0, "atr_5m_pts": 20.0}}},
+                "orderflow": {"delta_nifty_cvd_1m": -4000},
+            })
+            await redis_db.set_json("PAPER_POSITIONS", {
+                "OPT:NIFTY:25650CE": {"net_qty": 65, "avg_price": 158.0, "highest_price": 161.0, "entry_time": time.time() - 120.0}
+            })
+            await redis_db.set_json("LTP:OPT:NIFTY:25650CE", {"ltp": 151.00, "bid": 150.80, "ask": 151.20, "timestamp": time.time()})
+            await quant_rm.paper_trader.hydrate_from_redis()
+            no_false_inv = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
+            assert no_false_inv is None, f"False Thesis Invalidation against raw Futures VWAP: {no_false_inv}"
+
+            # Now break genuinely below SpotEq VWAP (25729 < 25735 - 4) -> must fire Thesis Invalidation Exit
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "data_sources": {"last_poll_ts": time.time()},
+                "indices": {"NIFTY50": {"ltp": 25729.0, "vwap": 25874.0, "spot_eq_vwap": 25735.0, "short_term": {"ema9_5m": 25752.0, "momentum_5m_pts": -19.0, "momentum_15m_pts": -5.0, "atr_5m_pts": 20.0}}},
+                "orderflow": {"delta_nifty_cvd_1m": -4000},
+            })
+            true_inv = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
+            assert true_inv and "Thesis Invalidation Exit" in true_inv.get("reason", ""), f"Expected SpotEq VWAP Thesis Invalidation Exit, got {true_inv}"
 
             # Seller-Dominance Shield (compute_institutional_quant_intel + _check_anti_late_chase) & LLM EXIT/HOLD contract
             trap_state = {
