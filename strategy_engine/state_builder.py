@@ -2520,7 +2520,16 @@ class StateBuilder:
             pe_wings = []
             for contract, metrics in idx_chain.items():
                 if contract in core_strikes:
-                    tier1[contract] = metrics
+                    tier1[contract] = {
+                        "ltp": metrics.get("ltp", 0.0),
+                        "d1m": metrics.get("delta_ltp_1m", 0.0),
+                        "oi": metrics.get("oi", 0),
+                        "doi": metrics.get("delta_oi", 0),
+                        "iv": metrics.get("iv", 0.0),
+                        "delta": metrics.get("delta", 0.0),
+                        "theta": metrics.get("theta", 0.0),
+                        "sprd": metrics.get("bid_ask_spread", 0.0),
+                    }
                 else:
                     compact = {
                         "ltp": metrics.get("ltp", 0.0),
@@ -2719,7 +2728,7 @@ class StateBuilder:
                 f"CRITICAL SESSION CONTEXT: Today is {day_name}, {trade_date}. Current phase: {market_session}. "
                 f"NSE Equity & Derivatives markets are CURRENTLY CLOSED (last settle date: {last_td}; next session opens: {next_open}).\n"
                 "NEVER output ENTER_CALL, ENTER_PUT, or HOLD while the market is closed. Quotes in state_dict reflect the last settled session plus live global cues (GIFT Nifty, DXY, Crude, US10Y, News).\n"
-                "Summarize closing market structure, key PDH/PDL/MaxPain levels, and overnight global bias for the next open.\n"
+                "Summarize closing market structure, key PDH/PDL/MaxPain levels, and overnight global bias for the next open in <= 120 words.\n"
                 "Output EXACTLY one valid JSON object with NO markdown fences:\n"
                 f'{{"decision_id":"DEC_CLOSED","action":"MARKET_CLOSED","direction":"BULLISH|BEARISH|NEUTRAL","setup":"SESSION_{market_session}","symbol":"","lots":0,"confidence":0,"direction_confidence":<0-100>,"setup_confidence":0,"entry_confidence":0,"reason":"<clear weekend/after-hours/holiday briefing citing {day_name} {trade_date}, {last_td} close levels, global cues, and {next_open} outlook>"}}'
             )

@@ -816,7 +816,7 @@ class LLMClient:
         base_payload: Dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 550,
+            "max_tokens": 1500,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
