@@ -2,7 +2,7 @@ import asyncio
 import logging
 import time
 import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import pytz
 from core.config import settings
 from strategy_engine.state_builder import (
@@ -29,16 +29,105 @@ class StrategyBrain:
         self.polling_interval = 15.0  # Adapted dynamically: 2s open market, 15s off-hours
         self.is_running = False
         self._monitor_task = None
+        self._state_publisher_task = None
+        self._latest_state_dict: Dict[str, Any] = {}
+        self._latest_state_ts: float = 0.0
         self.last_state_hash: str = ""
         self.last_llm_call: float = 0.0
         self.last_closed_llm_call: float = 0.0
         self.closed_llm_interval_seconds: float = 3600.0  # Strict 1-hour cadence during closed market
         self._last_failed_window_ts: Dict[str, float] = {}
         self._was_breakout_hot: bool = False
-        
+        self._last_fasttrack_ts: float = 0.0
+        self.fasttrack_enabled: bool = True
+        self.fasttrack_llm_timeout_s: float = 4.0
+
         self.state_builder = StateBuilder()
         self.llm_client = LLMClient()
         self.risk_manager = RiskManager(mode=self.mode)
+
+    def _build_quant_fasttrack_decision(
+        self,
+        state_dict: Dict[str, Any],
+        session_ctx: Dict[str, Any],
+        server_factor_audit: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Dual-Index (NIFTY50 + BANKNIFTY) Sub-Second QuantAlpha Fast-Track:
+        Synthesizes an immediate (<5ms) Contract-1 deterministic decision when EITHER index
+        triggers an A++ breakout or reversal (>=94% conviction, zero breaking news, zero macro
+        embargo, fresh feed), selecting whichever index has the stronger edge & cleaner structure!
+        """
+        if not self.fasttrack_enabled or not isinstance(state_dict, dict):
+            return None
+        if not session_ctx.get("is_market_open") or not session_ctx.get("new_entries_allowed"):
+            return None
+        if (state_dict.get("macro_embargo") or {}).get("embargo_active"):
+            return None
+        if state_dict.get("breaking_news"):
+            return None
+        data_age = (state_dict.get("data_sources") or {}).get("data_age_seconds")
+        if data_age is not None and float(data_age) > 30.0:
+            return None
+
+        candidates: List[tuple[int, float, str, str, int, Dict[str, Any], Dict[str, Any]]] = []
+        indices = state_dict.get("indices") or {}
+        for idx_k, opt_pfx, step, sig_key in (
+            ("NIFTY50", "NIFTY", 50, "quant_signal"),
+            ("BANKNIFTY", "BANKNIFTY", 100, "quant_signal_banknifty"),
+        ):
+            qsig = state_dict.get(sig_key) or {}
+            rec_act = str(qsig.get("recommended_action") or "OBSERVE").upper()
+            sig_conf = int(qsig.get("signal_confidence") or 0)
+            idx_doc = indices.get(idx_k) or {}
+            spot = float(idx_doc.get("ltp") or 0.0)
+            if rec_act in ("ENTER_CALL", "ENTER_PUT") and sig_conf >= 94 and spot > 0:
+                score_rank = abs(float(qsig.get("micro_score") or 0.0)) + (10.0 if idx_k == "NIFTY50" else 0.0)
+                candidates.append((sig_conf, score_rank, idx_k, opt_pfx, step, qsig, idx_doc))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        sig_conf, _, idx_k, opt_pfx, step, qsig, idx_doc = candidates[0]
+        rec_action = str(qsig["recommended_action"]).upper()
+        spot = float(idx_doc["ltp"])
+        opt_side = "CE" if rec_action == "ENTER_CALL" else "PE"
+        atm = int(round(spot / float(step))) * step
+        itm_strike = (atm - (2 * step)) if opt_side == "CE" else (atm + (2 * step))
+        symbol = f"OPT:{opt_pfx}:{itm_strike}{opt_side}"
+        is_rev = bool(qsig.get("is_reversal_play"))
+        playbook = str(qsig.get("playbook") or "QUANT_ALPHA")
+        setup_tag = (
+            "REVERSAL_TOP_FADE_PUT"
+            if (is_rev and opt_side == "PE")
+            else ("REVERSAL_BOTTOM_FADE_CALL" if is_rev else playbook)
+        )
+        ev_tags = ", ".join(str(x) for x in (qsig.get("evidence") or [])[:5])
+        raw_dec = {
+            "instrument": idx_k,
+            "timeframe": "1m",
+            "action": rec_action,
+            "direction": "BULLISH" if opt_side == "CE" else "BEARISH",
+            "setup": setup_tag,
+            "symbol": symbol,
+            "lots": 2 if sig_conf >= 95 else 1,
+            "confidence": sig_conf,
+            "direction_confidence": sig_conf,
+            "setup_confidence": sig_conf,
+            "entry_confidence": sig_conf,
+            "provider": "quant_alpha_fasttrack",
+            "reason": (
+                f"[FAST-TRACK {idx_k} {playbook}] {rec_action} {symbol} (conf={sig_conf}%, micro={qsig.get('micro_score')}, "
+                f"rev={qsig.get('reversal_detected')}, spot={spot:.1f} vs VWAP {idx_doc.get('spot_eq_vwap', 0)}): {ev_tags}"
+            ),
+        }
+        return self.llm_client._enforce_contract1(
+            raw_dec,
+            session_ctx=session_ctx,
+            server_factor_audit=server_factor_audit,
+            has_open_position=False,
+        )
 
     @staticmethod
     def compute_live_eval_timing(
@@ -56,6 +145,7 @@ class StrategyBrain:
             return False, 10.0 if has_open_positions else 35.0
 
         qi = state_dict.get("quant_intel") or {}
+        qsig = state_dict.get("quant_signal") or {}
         of = state_dict.get("orderflow") or {}
         indices = state_dict.get("indices") or {}
         summary = ((state_dict.get("factor_scorecard") or {}).get("summary_metrics") or {})
@@ -64,6 +154,8 @@ class StrategyBrain:
         brk_ovr = str(qi.get("breakout_momentum_override") or "NONE").upper()
         gamma_reg = str(qi.get("gamma_regime") or "").upper()
         score_conv = float(summary.get("quant_conviction_score") or 0.0)
+        alpha_action = str(qsig.get("recommended_action") or "OBSERVE").upper()
+        rev_det = str(qsig.get("reversal_detected") or "NONE").upper()
 
         idx_hot = False
         for idx_key, cvd_key, scale in (("NIFTY50", "delta_nifty_cvd_1m", 1.0), ("BANKNIFTY", "delta_banknifty_cvd_1m", 2.5)):
@@ -76,7 +168,9 @@ class StrategyBrain:
                 break
 
         breakout_hot = (
-            oi_unwind in ("CALL_WRITERS_UNWINDING", "PUT_WRITERS_UNWINDING")
+            alpha_action in ("ENTER_CALL", "ENTER_PUT")
+            or rev_det != "NONE"
+            or oi_unwind in ("CALL_WRITERS_UNWINDING", "PUT_WRITERS_UNWINDING")
             or brk_ovr in ("CALL_BREAKOUT_ADX_WAIVED", "PUT_BREAKOUT_ADX_WAIVED")
             or gamma_reg == "SHORT_GAMMA_ACCELERATOR"
             or score_conv >= 88.0
@@ -146,6 +240,10 @@ class StrategyBrain:
         if self._monitor_task is None or self._monitor_task.done():
             self._monitor_task = asyncio.create_task(self.risk_manager.monitor_open_positions())
 
+        # Start non-blocking FULL_MARKET_STATE publisher so Redis & Dashboard stay 1.5s live during LLM awaits
+        if self._state_publisher_task is None or self._state_publisher_task.done():
+            self._state_publisher_task = asyncio.create_task(self._state_publisher_loop())
+
         import json
         import hashlib
 
@@ -153,8 +251,14 @@ class StrategyBrain:
             try:
                 start_time = time.time()
 
-                # 1. State Compression (Eyes)
-                state_dict = await self.state_builder.build_market_state_dict()
+                # 1. Reuse latest sub-2s snapshot from background publisher if fresh, else build immediately
+                if self._latest_state_dict and (time.time() - self._latest_state_ts) <= 2.5:
+                    state_dict = self._latest_state_dict
+                else:
+                    state_dict = await self.state_builder.build_market_state_dict()
+                    if state_dict:
+                        self._latest_state_dict = state_dict
+                        self._latest_state_ts = time.time()
                 market_state = json.dumps(state_dict, separators=(",", ":")) if state_dict else "{}"
                 await redis_db.redis.set("FULL_MARKET_STATE", market_state)
 
@@ -163,7 +267,7 @@ class StrategyBrain:
                 is_active_win, secs_to_active = get_active_market_window_status()
                 analysis_window = state_dict.get("analysis_window", None)
                 server_factor_audit = state_dict.get("factor_scorecard")
-                self.polling_interval = 2.0 if is_active_win else 15.0
+                self.polling_interval = 1.0 if is_active_win else 15.0
 
                 system_prompt = await self.state_builder.get_system_prompt(
                     is_open=is_open,
@@ -315,9 +419,56 @@ class StrategyBrain:
                         logger.debug(f"Market closed ({cur_session_name}). Skipping LLM call (next 1h briefing in ~{next_mins}m).")
                 else:
                     breakout_hot, eval_interval = self.compute_live_eval_timing(state_dict, has_open_positions)
-                    just_ignited = (not self._was_breakout_hot) and breakout_hot and time_since_last_call >= 8.0
+                    just_ignited = (not self._was_breakout_hot) and breakout_hot and time_since_last_call >= 3.0
                     self._was_breakout_hot = breakout_hot
-                    if decision_stale or time_since_last_call >= eval_interval or just_ignited:
+
+                    # Sub-Second QuantAlpha Fast-Track for A++ breakouts & reversals (>=94% conviction):
+                    # Races LLM confirmation with a tight 4.0s timeout so 15s free-LLM lag never misses fast moves!
+                    fast_cand = None
+                    cd_rem_now = int((exec_state or {}).get("cooldown_remaining_seconds") or 0)
+                    if (
+                        not has_open_positions
+                        and cd_rem_now <= 0
+                        and (time.time() - self._last_fasttrack_ts) >= 20.0
+                    ):
+                        fast_cand = self._build_quant_fasttrack_decision(state_dict, session_ctx, server_factor_audit)
+
+                    if fast_cand and (fast_cand.get("risk_controls") or {}).get("execution_authorized"):
+                        should_call_llm = True
+                        self.last_state_hash = state_hash
+                        self.last_llm_call = time.time()
+                        self._last_fasttrack_ts = time.time()
+                        llm_fast: Optional[Dict[str, Any]] = None
+                        try:
+                            llm_fast = await asyncio.wait_for(
+                                self.llm_client.get_decision(
+                                    system_prompt,
+                                    tripartite_payload,
+                                    session_ctx=session_ctx,
+                                    server_factor_audit=server_factor_audit,
+                                    has_open_position=False,
+                                ),
+                                timeout=self.fasttrack_llm_timeout_s,
+                            )
+                        except asyncio.TimeoutError:
+                            logger.info(
+                                f"Fast-Track QuantAlpha: LLM > {self.fasttrack_llm_timeout_s:.1f}s — executing verified "
+                                f"{fast_cand['action']} {fast_cand['symbol']} ({fast_cand['confidence']}%) without latency drift!"
+                            )
+                        except Exception as ft_err:
+                            logger.debug(f"Fast-Track LLM confirmation notice: {ft_err}")
+
+                        if (
+                            llm_fast
+                            and str(llm_fast.get("action") or "").upper() == fast_cand["action"]
+                            and (llm_fast.get("risk_controls") or {}).get("execution_authorized")
+                        ):
+                            decision = llm_fast
+                        elif llm_fast is None or int(fast_cand.get("confidence") or 0) >= 95:
+                            decision = fast_cand
+                        else:
+                            decision = llm_fast
+                    elif decision_stale or time_since_last_call >= eval_interval or just_ignited:
                         should_call_llm = True
                         self.last_state_hash = state_hash
                         self.last_llm_call = time.time()
@@ -341,9 +492,11 @@ class StrategyBrain:
                         decision["_ref_opt_quotes"] = ref_opt_quotes
                         decision["_short_term"] = ((state_dict.get("indices") or {}).get(idx_k) or {}).get("short_term") or {}
                         decision["_quant_intel"] = state_dict.get("quant_intel") or {}
+                        decision["_quant_signal"] = state_dict.get("quant_signal_banknifty" if idx_k == "BANKNIFTY" else "quant_signal") or {}
+                        decision["_macro_embargo"] = state_dict.get("macro_embargo") or {}
                         decision["_orderflow"] = state_dict.get("orderflow") or {}
                         await self.risk_manager.process_decision(decision)
-                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_quant_intel", "_orderflow"):
+                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow"):
                             decision.pop(tmp_k, None)
                         if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not (decision.get("risk_controls") or {}).get("execution_authorized"):
                             decision["blocked_action"] = orig_action
@@ -407,14 +560,37 @@ class StrategyBrain:
                 logger.error(f"Strategy Brain Exception: {e}")
                 await asyncio.sleep(self.polling_interval)
 
+    async def _state_publisher_loop(self):
+        """Continuously publishes FULL_MARKET_STATE every 1.5s (open) so UI/WS never freeze during LLM calls."""
+        import json
+
+        while self.is_running:
+            t0 = time.time()
+            try:
+                st_doc = await self.state_builder.build_market_state_dict()
+                if st_doc:
+                    self._latest_state_dict = st_doc
+                    self._latest_state_ts = time.time()
+                    await redis_db.redis.set("FULL_MARKET_STATE", json.dumps(st_doc, separators=(",", ":")))
+                is_active_win, _ = get_active_market_window_status()
+                interval = 1.0 if is_active_win else 10.0
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"Background state publisher notice: {e}")
+                interval = 3.0
+            elapsed = time.time() - t0
+            await asyncio.sleep(max(0.25, interval - elapsed))
+
     async def stop(self):
         self.is_running = False
-        if self._monitor_task and not self._monitor_task.done():
-            self._monitor_task.cancel()
-            try:
-                await self._monitor_task
-            except asyncio.CancelledError:
-                pass
+        for task_ref in (self._monitor_task, self._state_publisher_task):
+            if task_ref and not task_ref.done():
+                task_ref.cancel()
+                try:
+                    await task_ref
+                except asyncio.CancelledError:
+                    pass
         await self.risk_manager.shutdown()
         await self.llm_client.shutdown()
         logger.info("AI Brain Offline.")

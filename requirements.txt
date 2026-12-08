@@ -18,3 +18,4 @@ curl-cffi
 nsepython
 pyotp
 upstox-python-sdk
+growwapi

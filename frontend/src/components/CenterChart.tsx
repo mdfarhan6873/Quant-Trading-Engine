@@ -325,7 +325,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       void fetchCandles(activeTab, timeframe, range, false);
     }, 0);
 
-    const refreshMs = isLongTerm ? 120000 : 15000;
+    const refreshMs = isLongTerm ? 120000 : 5000;
     const pollId = setInterval(() => {
       void fetchCandles(activeTab, timeframe, range, true);
     }, refreshMs);

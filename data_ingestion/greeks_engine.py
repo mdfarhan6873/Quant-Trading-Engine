@@ -52,6 +52,36 @@ class GreeksEngine:
         remaining_secs = (expiry_dt - now).total_seconds()
         return max(remaining_secs / 86400.0, 0.005)
 
+    @staticmethod
+    def estimate_synthetic_forward(
+        spot_price: float,
+        strike_prices: Dict[float, Dict[str, float]],
+    ) -> float:
+        """
+        Estimates true market-implied Forward price F = median(K + C - P) across liquid
+        ATM strikes via Put-Call Parity so 0-DTE Black-76 Greeks never suffer from carry/rate bias.
+        """
+        if spot_price <= 0 or not strike_prices:
+            return spot_price
+        candidates: list[tuple[float, float]] = []
+        for strike, legs in strike_prices.items():
+            ce_p = float(legs.get("CE") or 0.0)
+            pe_p = float(legs.get("PE") or 0.0)
+            if ce_p > 1.0 and pe_p > 1.0:
+                dist = abs(strike - spot_price)
+                if dist <= max(250.0, spot_price * 0.01):
+                    syn_f = strike + (ce_p - pe_p)
+                    if abs(syn_f - spot_price) <= spot_price * 0.025:
+                        candidates.append((dist, syn_f))
+        if not candidates:
+            return spot_price
+        candidates.sort(key=lambda x: x[0])
+        top_fs = sorted(f for _, f in candidates[:5])
+        mid_i = len(top_fs) // 2
+        if len(top_fs) % 2 == 1:
+            return round(top_fs[mid_i], 2)
+        return round((top_fs[mid_i - 1] + top_fs[mid_i]) * 0.5, 2)
+
     def solve_greeks_sync(
         self,
         symbol: str,
@@ -59,8 +89,15 @@ class GreeksEngine:
         spot_price: float,
         expiry_days: float,
         provided_iv: float = 0.0,
+        forward_price: float = 0.0,
+        prefer_market_iv: bool = False,
     ) -> Dict[str, Any]:
-        """Synchronous Black-Scholes solver returning IV, Delta, Gamma, Theta, Vega, Rho."""
+        """
+        Synchronous Black-Scholes / Black-76 solver returning IV, Delta, Gamma, Theta, Vega, Rho.
+        When `prefer_market_iv=True` (0-DTE / near-expiry live chains), solves IV directly from
+        live option mid/LTP against Synthetic Forward (r=0 Black-76) instead of trusting NSE's
+        calendar-day-normalized IV that severely distorts Delta, Gamma, Theta, and GEX.
+        """
         if ltp <= 0 or spot_price <= 0:
             return {}
 
@@ -77,20 +114,34 @@ class GreeksEngine:
             flag = "c" if strike_type.endswith("CE") else "p"
             t = max(expiry_days / 365.0, 1.0 / (365.0 * 24.0))
 
-            sigma = (provided_iv / 100.0) if provided_iv and provided_iv > 1.0 else 0.0
+            use_fwd = forward_price > 0.0
+            ref_px = forward_price if use_fwd else spot_price
+            r_eff = 0.0 if (use_fwd or (prefer_market_iv and expiry_days < 0.75)) else self.risk_free_rate
+
+            sigma = 0.0
+            if prefer_market_iv:
+                try:
+                    intrinsic = max(0.0, (ref_px - strike) if flag == "c" else (strike - ref_px))
+                    if ltp > intrinsic + 0.20:
+                        sigma = float(iv_solver.implied_volatility(ltp, ref_px, strike, t, r_eff, flag))
+                except Exception:
+                    sigma = 0.0
+
+            if sigma <= 0.01:
+                sigma = (provided_iv / 100.0) if provided_iv and provided_iv > 1.0 else 0.0
             if sigma <= 0.01:
                 try:
-                    sigma = iv_solver.implied_volatility(ltp, spot_price, strike, t, self.risk_free_rate, flag)
+                    sigma = float(iv_solver.implied_volatility(ltp, ref_px, strike, t, r_eff, flag))
                 except Exception:
                     # Fallback estimate when option trades purely at intrinsic or deep ITM/OTM
                     sigma = 0.16
 
-            sigma = max(0.03, min(sigma, 2.5))
-            delta = greeks_calc.delta(flag, spot_price, strike, t, self.risk_free_rate, sigma)
-            gamma = greeks_calc.gamma(flag, spot_price, strike, t, self.risk_free_rate, sigma)
-            theta = greeks_calc.theta(flag, spot_price, strike, t, self.risk_free_rate, sigma)
-            vega = greeks_calc.vega(flag, spot_price, strike, t, self.risk_free_rate, sigma)
-            rho = greeks_calc.rho(flag, spot_price, strike, t, self.risk_free_rate, sigma)
+            sigma = max(0.04, min(sigma, 2.5))
+            delta = float(greeks_calc.delta(flag, ref_px, strike, t, r_eff, sigma))
+            gamma = float(greeks_calc.gamma(flag, ref_px, strike, t, r_eff, sigma))
+            theta = float(greeks_calc.theta(flag, ref_px, strike, t, r_eff, sigma))
+            vega = float(greeks_calc.vega(flag, ref_px, strike, t, r_eff, sigma))
+            rho = float(greeks_calc.rho(flag, ref_px, strike, t, r_eff, sigma))
 
             return {
                 "iv": round(sigma * 100.0, 2),
@@ -99,7 +150,7 @@ class GreeksEngine:
                 "theta": round(theta, 2),
                 "vega": round(vega, 2),
                 "rho": round(rho, 3),
-                "source": "black_scholes_vollib",
+                "source": "black76_parity" if (prefer_market_iv and use_fwd) else "black_scholes_vollib",
             }
         except Exception as e:
             logger.debug(f"Greeks calc skipped for {symbol}: {e}")
@@ -292,6 +343,11 @@ class GreeksEngine:
             greek_docs = await redis_db.mget_json(greek_keys)
 
             total_gex = 0.0
+            total_abs_gex = 0.0
+            by_strike_net: Dict[float, float] = {}
+            call_gex_by_strike: Dict[float, float] = {}
+            put_gex_by_strike: Dict[float, float] = {}
+
             for symbol, greeks, ltp_data in zip(symbols, greek_docs, valid_ltp_docs):
                 if not greeks or not ltp_data:
                     continue
@@ -299,12 +355,56 @@ class GreeksEngine:
                 oi = float(ltp_data.get("oi", 0) or 0)
                 if oi > 0 and gamma > 0:
                     exposure = gamma * oi * (spot_price ** 2) * 0.01
+                    total_abs_gex += exposure
+                    parts = symbol.split(":")
+                    strike = 0.0
+                    if len(parts) >= 3:
+                        try:
+                            strike = float(parts[2][:-2])
+                        except Exception:
+                            strike = 0.0
                     if symbol.endswith("CE"):
                         total_gex += exposure
+                        if strike > 0:
+                            by_strike_net[strike] = by_strike_net.get(strike, 0.0) + exposure
+                            call_gex_by_strike[strike] = call_gex_by_strike.get(strike, 0.0) + exposure
                     else:
                         total_gex -= exposure
+                        if strike > 0:
+                            by_strike_net[strike] = by_strike_net.get(strike, 0.0) - exposure
+                            put_gex_by_strike[strike] = put_gex_by_strike.get(strike, 0.0) + exposure
 
-            await redis_db.set_json(f"METRIC:GEX:{prefix}", {"total_gex": round(total_gex, 2)})
+            gex_ratio = round(total_gex / total_abs_gex, 4) if total_abs_gex > 0 else 0.0
+            call_gamma_wall = max(call_gex_by_strike.items(), key=lambda kv: kv[1])[0] if call_gex_by_strike else 0.0
+            put_gamma_wall = max(put_gex_by_strike.items(), key=lambda kv: kv[1])[0] if put_gex_by_strike else 0.0
+
+            # Zero-Gamma Flip strike: strike nearest spot where strike-level net GEX flips sign
+            zero_gamma_strike = 0.0
+            sorted_strikes = sorted(by_strike_net.keys())
+            best_flip_dist = float("inf")
+            for idx_s in range(1, len(sorted_strikes)):
+                s_lo, s_hi = sorted_strikes[idx_s - 1], sorted_strikes[idx_s]
+                v_lo, v_hi = by_strike_net[s_lo], by_strike_net[s_hi]
+                if (v_lo <= 0 < v_hi) or (v_hi <= 0 < v_lo):
+                    denom = abs(v_hi - v_lo)
+                    frac = abs(v_lo) / denom if denom > 1e-9 else 0.5
+                    flip_px = round(s_lo + frac * (s_hi - s_lo), 1)
+                    d_spot = abs(flip_px - spot_price)
+                    if d_spot < best_flip_dist:
+                        best_flip_dist = d_spot
+                        zero_gamma_strike = flip_px
+
+            await redis_db.set_json(
+                f"METRIC:GEX:{prefix}",
+                {
+                    "total_gex": round(total_gex, 2),
+                    "total_abs_gex": round(total_abs_gex, 2),
+                    "gex_ratio": gex_ratio,
+                    "zero_gamma_strike": zero_gamma_strike,
+                    "call_gamma_wall": call_gamma_wall,
+                    "put_gamma_wall": put_gamma_wall,
+                },
+            )
         except Exception as e:
             logger.error(f"Error calculating GEX: {e}")
 

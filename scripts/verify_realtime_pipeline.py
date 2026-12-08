@@ -2062,10 +2062,211 @@ def run_offline_unit_checks():
             assert (not hot_chop) and int_chop == 35.0, f"Expected (False, 35.0), got {(hot_chop, int_chop)}"
             hot_brk, int_brk = StrategyBrain.compute_live_eval_timing({"quant_intel": {"oi_unwind_signal": "CALL_WRITERS_UNWINDING"}, "indices": {"NIFTY50": {"short_term": {"orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 22.0}}}, "orderflow": {"delta_nifty_cvd_1m": 9000}}, False)
             assert hot_brk and int_brk == 12.0, f"Expected (True, 12.0), got {(hot_brk, int_brk)}"
+            hot_rev, int_rev = StrategyBrain.compute_live_eval_timing({"quant_signal": {"recommended_action": "ENTER_PUT", "reversal_detected": "BEARISH_TOP_REVERSAL"}}, False)
+            assert hot_rev and int_rev == 12.0, f"Expected reversal wake-up (True, 12.0), got {(hot_rev, int_rev)}"
             _, int_open = StrategyBrain.compute_live_eval_timing({}, True)
             assert int_open == 10.0, f"Expected 10.0s when holding open position, got {int_open}"
 
-            print("  Orderflow rollover, Super-Quant, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
+            # (j) Super-Quant 4-Pillar Regression Suite:
+            # 1. Black-76 Synthetic Forward Put-Call Parity Greeks (fixes 0-DTE NSE 1d-IV distortion)
+            ge_b76 = GreeksEngine()
+            syn_f = ge_b76.estimate_synthetic_forward(26042.05, {26000.0: {"CE": 69.30, "PE": 29.45}, 26050.0: {"CE": 41.20, "PE": 52.15}})
+            assert 26038.0 <= syn_f <= 26041.0, f"Bad synthetic forward: {syn_f}"
+            g_26050c = ge_b76.solve_greeks_sync("OPT:NIFTY:26050CE", 41.20, 26042.05, 0.127, provided_iv=10.61, forward_price=syn_f, prefer_market_iv=True)
+            g_26050p = ge_b76.solve_greeks_sync("OPT:NIFTY:26050PE", 52.15, 26042.05, 0.127, provided_iv=6.76, forward_price=syn_f, prefer_market_iv=True)
+            g_26100p = ge_b76.solve_greeks_sync("OPT:NIFTY:26100PE", 85.15, 26042.05, 0.127, provided_iv=5.68, forward_price=syn_f, prefer_market_iv=True)
+            g_26150p = ge_b76.solve_greeks_sync("OPT:NIFTY:26150PE", 123.15, 26042.05, 0.127, provided_iv=27.34, forward_price=syn_f, prefer_market_iv=True)
+            assert abs((g_26050c["delta"] - g_26050p["delta"]) - 1.0) < 0.015, f"Put-call delta parity broken: {g_26050c} vs {g_26050p}"
+            assert abs(g_26150p["delta"]) > abs(g_26100p["delta"]) > abs(g_26050p["delta"]), f"Non-monotonic Put deltas: {g_26050p['delta']}, {g_26100p['delta']}, {g_26150p['delta']}"
+            assert g_26050c["theta"] < -140.0, f"Expected true 0-DTE theta <-140, got {g_26050c['theta']}"
+
+            # 2. Normalized GEX Ratio + Live 15m Call Writing Dominance (Dec 8 12:37 +9.44M CE vs +0.33M PE -> CALL_WRITING_CAP, NOT STRADDLE_PIN!)
+            qi_dec8 = compute_institutional_quant_intel({
+                "indices": {
+                    "NIFTY50": {"ltp": 26042.05, "day_change_pct": 0.47, "short_term": {"drop_from_day_high_pts": 15.0, "bounce_from_day_low_pts": 168.0, "orb_state": "ABOVE_ORB_HIGH", "ema_cross_5m": "BEARISH", "ema9_dist_pts": -8.0}},
+                    "BANKNIFTY": {"ltp": 64470.0, "day_change_pct": 0.10, "dist_to_vwap": -45.0, "short_term": {"drop_from_day_high_pts": 238.0, "bounce_from_day_low_pts": 180.0, "ema9_dist_pts": -30.0}},
+                    "INDIAVIX": {"ltp": 14.5, "pct_change": -3.07},
+                },
+                "options_data": {
+                    "NIFTY_GEX": 184e9,
+                    "NIFTY_TOTAL_ABS_GEX": 5000e9,
+                    "NIFTY_GEX_RATIO": 0.0368,
+                    "NIFTY_MAXPAIN": 26000,
+                    "NIFTY_CE_OI_SHIFT_15M": 9_438_650,
+                    "NIFTY_PE_OI_SHIFT_15M": 325_455,
+                    "chain": {"NIFTY": {"26050CE": {"ltp": 41.2, "delta_oi": 18_789_485, "iv": 23.9}, "26050PE": {"ltp": 52.15, "delta_oi": 17_787_445, "iv": 24.1}}},
+                },
+                "expiry_context": {"dte_nifty": 0.127},
+                "orderflow": {"delta_nifty_cvd_1m": -5500},
+                "heavyweights": {},
+            })
+            assert qi_dec8["gamma_regime"] == "NEUTRAL_GAMMA", f"Expected normalized small GEX ratio -> NEUTRAL_GAMMA, got {qi_dec8['gamma_regime']}"
+            assert qi_dec8["oi_flow_bias"] == "CALL_WRITING_CAP", f"Expected 29:1 15m Call writing -> CALL_WRITING_CAP, got {qi_dec8['oi_flow_bias']}"
+            assert qi_dec8["smt_divergence"] == "BEARISH_SMT_DIVERGENCE", f"Expected BankNifty -238pt lower high -> BEARISH_SMT_DIVERGENCE, got {qi_dec8['smt_divergence']}"
+
+            # 3. QuantAlpha Top-Reversal Detection + Dual-Horizon LLMClient & RiskManager Reversal Unblocking (even while full-day scorecard is still BULLISH!)
+            from strategy_engine.quant_alpha import evaluate_quant_alpha
+            rev_state = {
+                "market_time": "11:50:00",
+                "session_context": {"market_time": "11:50:00", "is_market_open": True, "new_entries_allowed": True, "market_session": "MIDDAY_CONSOLIDATION"},
+                "indices": {
+                    "NIFTY50": {
+                        "ltp": 26095.0, "day_change_pct": 0.67, "vwap": 26042.0, "spot_eq_vwap": 26042.0, "dist_to_vwap": 53.0,
+                        "futures_ltp": 26245.0, "futures_premium": 150.0, "volume": 2400000, "delta_volume": 25000, "delta_price_1m": -8.0,
+                        "short_term": {
+                            "momentum_5m_pts": -16.0, "momentum_15m_pts": -32.5, "ema9_5m": 26106.0, "ema21_5m": 26074.0,
+                            "ema9_dist_pts": -11.0, "ema9_slope_pts": -3.2, "ema_cross_5m": "BULLISH", "atr_5m_pts": 22.0,
+                            "adx14_5m": 32.0, "rsi14_5m": 58.0, "rsi_divergence": "BEARISH_DIV", "market_structure": "BEARISH_CHOCH",
+                            "orb_state": "ABOVE_ORB_HIGH", "drop_from_30m_high_pts": 47.0, "drop_from_day_high_pts": 47.0,
+                            "bounce_from_day_low_pts": 221.0, "runway_to_vwap_pts": -53.0, "late_put_chase": False, "late_call_chase": False,
+                        },
+                    },
+                    "BANKNIFTY": {
+                        "ltp": 64355.0, "day_change_pct": 0.14, "dist_to_vwap": -120.0,
+                        "short_term": {"momentum_5m_pts": -85.0, "momentum_15m_pts": -150.0, "drop_from_day_high_pts": 353.0, "bounce_from_day_low_pts": 150.0, "ema9_dist_pts": -60.0},
+                    },
+                    "NIFTYIT": {"ltp": 34900.0, "day_change_pct": 1.3},
+                    "INDIAVIX": {"ltp": 14.6, "pct_change": -2.4},
+                },
+                "orderflow": {"NIFTY_CVD": 380000, "delta_nifty_cvd_1m": -4200, "NIFTY_PCR": 1.15, "AD_RATIO": 2.1, "AD_ADVANCES": 34, "AD_DECLINES": 16},
+                "options_data": {
+                    "NIFTY_GEX": 184e9, "NIFTY_TOTAL_ABS_GEX": 5000e9, "NIFTY_GEX_RATIO": 0.037, "NIFTY_MAXPAIN": 26000,
+                    "NIFTY_CE_OI_SHIFT_15M": 4_500_000, "NIFTY_PE_OI_SHIFT_15M": -600_000,
+                    "chain": {"NIFTY": {"26100CE": {"ltp": 58.0, "delta_ltp_1m": -5.2, "oi": 37_000_000, "delta_oi": 15_000_000, "delta": 0.45, "iv": 24.0, "theta": -160.0, "vega": 1.8, "bid": 57.8, "ask": 58.1, "bid_ask_spread": 0.3, "tbq": 200000, "tsq": 180000}, "26100PE": {"ltp": 64.0, "delta_ltp_1m": 6.5, "oi": 30_000_000, "delta_oi": 10_000_000, "delta": -0.55, "iv": 24.2, "theta": -162.0, "vega": 1.8, "bid": 63.8, "ask": 64.1, "bid_ask_spread": 0.3, "tbq": 220000, "tsq": 150000}}},
+                },
+                "prev_ohlc": {"NIFTY50": {"pdh": 25921.2, "pdl": 25677.0}},
+                "heavyweights": {f"S{k}": {"day_change_pct": 0.8, "weight": 3.0, "imbalance": 0.7} for k in range(12)},
+                "heavyweights_meta": {"count": 12, "hw_momentum_5m_pct": -0.18, "hw_momentum_15m_pct": -0.32},
+                "expiry_context": {"dte_nifty": 0.16},
+            }
+            rev_state["quant_intel"] = compute_institutional_quant_intel(rev_state)
+            rev_qsig = evaluate_quant_alpha(rev_state, "NIFTY50")
+            rev_state["quant_signal"] = rev_qsig
+            rev_audit = compute_32_factor_audit(rev_state)
+            assert rev_qsig["reversal_detected"] == "BEARISH_TOP_REVERSAL" and rev_qsig["recommended_action"] == "ENTER_PUT", f"Expected BEARISH_TOP_REVERSAL PUT: {rev_qsig}"
+            # Verify LLMClient._enforce_contract1 authorizes the verified reversal PUT even though full-day scorecard is still BULLISH/NEUTRAL!
+            rev_c1 = llm_chk._enforce_contract1(
+                {"action": "ENTER_PUT", "direction": "BEARISH", "setup": "REVERSAL_TOP_FADE_PUT", "symbol": "OPT:NIFTY:26200PE", "lots": 1, "confidence": 94, "entry_confidence": 94, "reason": "Confirmed double-top SMT + CHoCH reversal"},
+                session_ctx=rev_state["session_context"],
+                server_factor_audit=rev_audit,
+                has_open_position=False,
+            )
+            assert rev_c1["action"] == "ENTER_PUT" and rev_c1["risk_controls"]["execution_authorized"] is True, f"Verified reversal PUT must NOT be killed by morning bias_mismatch_32: {rev_c1}"
+            # Verify RiskManager ALSO approves the reversal PUT (above ORB high, EMA21 still bullish, scorecard morning-biased!)
+            rev_veto = await quant_rm._check_anti_late_chase(
+                "ENTER_PUT",
+                "OPT:NIFTY:26200PE",
+                {
+                    "confidence": 94, "entry_confidence": 94, "setup": "REVERSAL_TOP_FADE_PUT",
+                    "factor_audit": rev_audit,
+                    "_short_term": rev_state["indices"]["NIFTY50"]["short_term"],
+                    "_quant_intel": rev_state["quant_intel"],
+                    "_quant_signal": rev_qsig,
+                    "_orderflow": rev_state["orderflow"],
+                    "_vix_chg_pct": -2.4, "_vix_ltp": 14.6,
+                },
+                is_scalp_setup=False,
+            )
+            assert rev_veto is None, f"Verified top-reversal PUT must pass RiskManager, got veto={rev_veto}"
+
+            # 4. Block buying CALL into Bearish SMT/RSI double-top trap (Dec 8 11:30:24 exact trap!)
+            top_trap_veto = await quant_rm._check_anti_late_chase(
+                "ENTER_CALL",
+                "OPT:NIFTY:26050CE",
+                {
+                    "confidence": 92, "entry_confidence": 92, "setup": "SCALP_BOUNCE_CALL",
+                    "factor_audit": {"summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 85.0, "dominant_bias": "BULLISH"}},
+                    "_short_term": {"adx14_5m": 32.0, "orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 18.0, "momentum_15m_pts": 28.0, "ema_cross_5m": "BULLISH", "rsi14_5m": 73.4, "rsi_divergence": "BEARISH_DIV", "drop_from_day_high_pts": 8.0, "bounce_from_day_low_pts": 255.0, "runway_to_vwap_pts": -95.0},
+                    "_quant_intel": {"gamma_regime": "NEUTRAL_GAMMA", "oi_flow_bias": "BALANCED_FLOW", "seller_trap_risk": "LOW", "oi_unwind_signal": "NONE", "smt_divergence": "BEARISH_SMT_DIVERGENCE"},
+                    "_orderflow": {"delta_nifty_cvd_1m": 3500},
+                    "_vix_chg_pct": -2.0, "_vix_ltp": 14.5,
+                },
+                is_scalp_setup=False,
+            )
+            assert top_trap_veto == "SMART_MONEY_TOP_TRAP:BEARISH_DIVERGENCE", f"Expected 11:30 double-top CALL trap blocked, got {top_trap_veto}"
+
+            # 5. Session-isolated RSI (yesterday's vertical close RSI=84 must NOT contaminate today's 09:30 open as RSI=89!)
+            yest_ts = 1796615100  # 2026-12-07 09:15 IST
+            today_ts = 1796701500  # 2026-12-08 09:15 IST
+            prior_climax = [{"timestamp": yest_ts + k * 60, "open": 25680.0 + k * 2.5, "high": 25684.0 + k * 2.5, "low": 25678.0 + k * 2.5, "close": 25682.0 + k * 2.5} for k in range(100)]
+            today_open_b = [{"timestamp": today_ts + k * 60, "open": 25900.0 + k * 1.2, "high": 25904.0 + k * 1.2, "low": 25898.0 + k * 1.2, "close": 25901.0 + k * 1.2} for k in range(25)]
+            st_iso = compute_short_term_technicals(prior_climax + today_open_b, spot=25930.0, vwap=25915.0, prev_close=25921.2, is_open=True, session_date="2026-12-08")
+            assert st_iso["rsi14_5m"] is not None and st_iso["rsi14_5m"] < 75.0, f"Yesterday's climax contaminated today's RSI: {st_iso['rsi14_5m']}"
+
+            # 6. Smoothed Basis in StateBuilder prevents dist_to_vwap from freezing when futures timestamp hasn't moved
+            sb_basis = StateBuilder()
+            b1 = sb_basis._update_smoothed_basis("NIFTY50", 167.3, fut_ts=1000.0)
+            b2 = sb_basis._update_smoothed_basis("NIFTY50", 157.9, fut_ts=1000.0)  # stale fut_ts -> basis must hold!
+            assert b1 == 167.3 and b2 == 167.3, f"Stale futures tick shifted smoothed basis: {b1} -> {b2}"
+
+            # (k) 92+/100 Institutional Upgrade Verification Suite:
+            # 1. GrowwFeedNode 5-level buyBook/sellBook normalization & groww_ws freshness shield
+            from data_ingestion.groww_feed_node import GrowwFeedNode
+            gfn = GrowwFeedNode()
+            d_list, b_bid, b_ask, s_bq, s_aq = GrowwFeedNode.normalize_groww_depth_book({
+                "buyBook": {"1": {"price": 26100.0, "qty": 500}, "2": {"price": 26099.5, "qty": 900}},
+                "sellBook": {"1": {"price": 26101.0, "qty": 300}, "2": {"price": 26101.5, "qty": 400}},
+            })
+            assert len(d_list) == 2 and b_bid == 26100.0 and b_ask == 26101.0 and s_bq == 1400 and s_aq == 700, f"Bad Groww depth norm: {d_list}"
+            g_tick = await gfn.process_groww_quote_payload(
+                "FUT:NIFTY:CURR",
+                {"last_price": 26100.5, "average_price": 26050.0, "volume": 1200000, "buyBook": {"1": {"price": 26100.0, "qty": 1200}}, "sellBook": {"1": {"price": 26101.0, "qty": 400}}},
+                source="groww_ws",
+            )
+            assert g_tick and g_tick["source"] == "groww_ws" and g_tick["vwap"] == 26050.0 and g_tick["imbalance"] == 3.0
+            lmp_gws = LiveMarketPoller()
+            assert await lmp_gws._is_upstox_ws_fresh("LTP:FUT:NIFTY:CURR") is True, "LiveMarketPoller must protect sub-second groww_ws ticks!"
+
+            # 2. L2 Orderbook Absorption Detector (BULLISH_ABSORPTION & BEARISH_ABSORPTION)
+            oe_abs = OrderflowEngine()
+            t_abs = time.time()
+            abs_res = None
+            for step_i in range(6):
+                abs_res = await oe_abs._update_l2_absorption("NIFTY50", t_abs + step_i, 26000.0 - (step_i * 0.2), 5000, -4500, 18000, 9000, 2.0)
+            assert abs_res and abs_res["signal"] == "BULLISH_ABSORPTION" and abs_res["strength"] >= 60, f"Expected BULLISH_ABSORPTION: {abs_res}"
+            oe_abs2 = OrderflowEngine()
+            abs_bear = None
+            for step_i in range(6):
+                abs_bear = await oe_abs2._update_l2_absorption("NIFTY50", t_abs + step_i, 26140.0 + (step_i * 0.2), 5000, +4500, 8000, 18000, 0.44)
+            assert abs_bear and abs_bear["signal"] == "BEARISH_ABSORPTION" and abs_bear["strength"] >= 60, f"Expected BEARISH_ABSORPTION: {abs_bear}"
+
+            # 3. Institutional Multi-Day Volume Profile (POC/VAH/VAL + VAH_REJECTION 80% rule)
+            from strategy_engine.market_profile import compute_volume_profile, evaluate_macro_event_embargo
+            vp_bars = (
+                [{"timestamp": yest_ts + k * 60, "open": 25900.0, "high": 25920.0, "low": 25880.0, "close": 25905.0, "volume": 25000} for k in range(30)]
+                + [{"timestamp": today_ts + k * 60, "open": 25915.0, "high": 25935.0 if k == 10 else 25920.0, "low": 25905.0, "close": 25912.0, "volume": 20000} for k in range(15)]
+            )
+            vp_doc = compute_volume_profile(vp_bars, spot=25905.0, session_date="2026-12-08", is_banknifty=False)
+            assert vp_doc["prev_poc"] > 0 and vp_doc["prev_vah"] >= vp_doc["prev_poc"] >= vp_doc["prev_val"] > 0, f"Bad Volume Profile: {vp_doc}"
+            assert vp_doc["va_state"] == "VAH_REJECTION", f"Expected VAH_REJECTION after failed poke above VAH: {vp_doc}"
+
+            # 4. Automated Macro-Event Calendar (Dec 4 RBI MPC 10:00) & 1m Flash-Shock Bar Embargo
+            rbi_dt = rm_mod.IST.localize(rm_mod.datetime.datetime(2026, 12, 4, 10, 0, 0))
+            emb_rbi = evaluate_macro_event_embargo(now_ist=rbi_dt)
+            assert emb_rbi["embargo_active"] is True and "RBI_MPC_POLICY" in str(emb_rbi["reason"]), f"Expected RBI MPC embargo: {emb_rbi}"
+            shock_bars = [{"open": 25650, "high": 25660, "low": 25645, "close": 25655}] * 14 + [{"open": 25658, "high": 25659, "low": 25522, "close": 25531}]
+            emb_shock = evaluate_macro_event_embargo(now_ist=rm_mod.IST.localize(rm_mod.datetime.datetime(2026, 12, 8, 10, 15, 0)), candles=shock_bars, atr_5m_pts=20.0)
+            assert emb_shock["embargo_active"] is True and "FLASH_SHOCK" in str(emb_shock["reason"]), f"Expected flash-shock embargo: {emb_shock}"
+            emb_veto = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25600CE", {"confidence": 95, "_short_term": {"momentum_5m_pts": 20.0, "momentum_15m_pts": 30.0}, "_quant_intel": {"macro_embargo_active": True, "macro_embargo_reason": "MACRO_EVENT_EMBARGO:RBI_MPC_POLICY"}})
+            assert emb_veto == "MACRO_EVENT_EMBARGO:RBI_MPC_POLICY", f"Expected RiskManager macro embargo veto, got {emb_veto}"
+
+            # 5. Dual-Index Fast-Track (automatically picks BANKNIFTY when BankNifty fires A++ signal & NIFTY is flat!)
+            brain_ft = StrategyBrain(mode="PAPER")
+            ft_bn = brain_ft._build_quant_fasttrack_decision(
+                {
+                    "data_sources": {"data_age_seconds": 1.0},
+                    "macro_embargo": {"embargo_active": False},
+                    "breaking_news": [],
+                    "indices": {"NIFTY50": {"ltp": 26000.0}, "BANKNIFTY": {"ltp": 64200.0, "spot_eq_vwap": 64400.0}},
+                    "quant_signal": {"recommended_action": "OBSERVE", "signal_confidence": 0},
+                    "quant_signal_banknifty": {"recommended_action": "ENTER_PUT", "signal_confidence": 95, "micro_score": -82.0, "is_reversal_play": True, "playbook": "REVERSAL_EXHAUSTION_FADE", "reversal_detected": "BEARISH_TOP_REVERSAL", "evidence": ["L2_ASK_ABSORB", "VAH_80PCT_REJECT"]},
+                },
+                session_ctx={"is_market_open": True, "new_entries_allowed": True, "market_session": "MIDDAY_CONSOLIDATION"},
+                server_factor_audit=None,
+            )
+            assert ft_bn and ft_bn["action"] == "ENTER_PUT" and ft_bn["instrument"] == "BANKNIFTY" and ft_bn["symbol"] == "OPT:BANKNIFTY:64400PE", f"Bad Dual-Index Fast-Track: {ft_bn}"
+
+            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

@@ -3,6 +3,7 @@ import datetime
 import json
 import logging
 import time
+from collections import deque
 from typing import Any, Dict
 import pytz
 from core.redis_client import redis_db
@@ -12,11 +13,11 @@ logger = logging.getLogger(__name__)
 
 class OrderflowEngine:
     """
-    Computes real-time Orderflow metrics from raw tick data:
+    Computes real-time institutional Orderflow & Microstructure metrics from live tick data:
     1. Cumulative Volume Delta (CVD) with strict IST daily rollover reset & L1 Lee-Ready classification
     2. VWAP (Volume Weighted Average Price)
-    3. Advance/Decline (A/D) Ratio
-    4. Order Book Imbalance (OBI)
+    3. L2 Orderbook Absorption / Institutional Distribution & OBI Velocity (sub-second WS depth)
+    4. Advance/Decline (A/D) Ratio & Order Book Imbalance (OBI)
     """
 
     def __init__(self):
@@ -27,6 +28,10 @@ class OrderflowEngine:
         self.vwap_state = {
             "NIFTY50": {"cumulative_pv": 0.0, "cumulative_vol": 0},
             "BANKNIFTY": {"cumulative_pv": 0.0, "cumulative_vol": 0},
+        }
+        self._l2_windows: Dict[str, deque] = {
+            "NIFTY50": deque(maxlen=180),
+            "BANKNIFTY": deque(maxlen=180),
         }
 
     @staticmethod
@@ -134,7 +139,7 @@ class OrderflowEngine:
         prev_payload["trade_date"] = today_ist
         await redis_db.set_json(f"PREV_TICK:{symbol}", prev_payload)
 
-        # 3. Order Book Imbalance (Top 5 Bid/Ask or TBQ/TSQ)
+        # 3. Order Book Imbalance (Top 5 Bid/Ask or TBQ/TSQ) + L2 Orderbook Absorption Detector
         depth = tick.get("bid_ask", {}).get("depth", [])
         total_bid_qty = sum(float(b.get("bidQ") or b.get("bq") or 0) for b in depth)
         total_ask_qty = sum(float(a.get("askQ") or a.get("aq") or 0) for a in depth)
@@ -143,9 +148,84 @@ class OrderflowEngine:
             total_bid_qty = float(tick.get("tbq", 0) or 0)
             total_ask_qty = float(tick.get("tsq", 0) or 0)
 
+        imbalance = round(total_bid_qty / total_ask_qty, 2) if total_ask_qty > 0 else 1.0
         if total_ask_qty > 0:
-            imbalance = round(total_bid_qty / total_ask_qty, 2)
             await redis_db.set_json(f"METRIC:IMBALANCE:{symbol}", {"ratio": imbalance})
+
+        if symbol in ("FUT:NIFTY:CURR", "FUT:BANKNIFTY:CURR"):
+            m_key = "NIFTY50" if symbol == "FUT:NIFTY:CURR" else "BANKNIFTY"
+            aggr_dir = self._classify_aggressor(ltp, prev_ltp, tick) if (prev_tick_str and same_day and tick_volume > 0) else 0
+            signed_v = aggr_dir * tick_volume
+            await self._update_l2_absorption(
+                m_key,
+                now_ts=now_ts,
+                ltp=ltp,
+                tick_vol=tick_volume,
+                signed_vol=signed_v,
+                bid_q=total_bid_qty,
+                ask_q=total_ask_qty,
+                obi=imbalance,
+            )
+
+    async def _update_l2_absorption(
+        self,
+        metric_key: str,
+        now_ts: float,
+        ltp: float,
+        tick_vol: int,
+        signed_vol: int,
+        bid_q: float,
+        ask_q: float,
+        obi: float,
+    ) -> Dict[str, Any]:
+        """
+        Detects real-time L2 Orderbook Absorption & OBI Velocity across a rolling 60-90s window:
+          - BEARISH_ABSORPTION: Heavy aggressive buying (+delta) absorbed at resistance with stalled price & heavy ask book
+          - BULLISH_ABSORPTION: Heavy aggressive selling (-delta) absorbed at support with resilient price & heavy bid book
+        """
+        win = self._l2_windows.setdefault(metric_key, deque(maxlen=180))
+        win.append((now_ts, ltp, tick_vol, signed_vol, bid_q, ask_q, obi))
+        cutoff = now_ts - 90.0
+        while len(win) > 2 and win[0][0] < cutoff:
+            win.popleft()
+
+        sc = 2.5 if metric_key == "BANKNIFTY" else 1.0
+        vol_thresh = 8000 if metric_key == "BANKNIFTY" else 20000
+        delta_thresh = 3500 if metric_key == "BANKNIFTY" else 8000
+
+        tot_vol = sum(x[2] for x in win)
+        net_delta = sum(x[3] for x in win)
+        first_ltp = win[0][1] if win else ltp
+        px_move = round(ltp - first_ltp, 2)
+        obis = [x[6] for x in win if x[6] > 0]
+        avg_obi = round(sum(obis) / len(obis), 2) if obis else 1.0
+        obi_vel = round(obi - win[0][6], 2) if len(win) >= 3 else 0.0
+
+        signal = "NONE"
+        strength = 0
+        if tot_vol >= vol_thresh:
+            # Aggressive selling absorbed without breaking down -> institutional bid support
+            if net_delta <= -delta_thresh and px_move >= (-4.5 * sc) and (avg_obi >= 1.12 or obi_vel >= 0.18):
+                signal = "BULLISH_ABSORPTION"
+                strength = min(100, int(55 + (abs(net_delta) / max(1.0, delta_thresh)) * 20 + max(0.0, avg_obi - 1.0) * 25))
+            # Aggressive buying absorbed without breaking out -> institutional ask distribution
+            elif net_delta >= delta_thresh and px_move <= (4.5 * sc) and (avg_obi <= 0.88 or obi_vel <= -0.18):
+                signal = "BEARISH_ABSORPTION"
+                strength = min(100, int(55 + (abs(net_delta) / max(1.0, delta_thresh)) * 20 + max(0.0, 1.0 - avg_obi) * 25))
+
+        doc = {
+            "signal": signal,
+            "strength": strength,
+            "window_vol": int(tot_vol),
+            "window_delta": int(net_delta),
+            "price_move_pts": px_move,
+            "obi": round(obi, 2),
+            "avg_obi": avg_obi,
+            "obi_velocity": obi_vel,
+            "updated_at": now_ts,
+        }
+        await redis_db.set_json(f"METRIC:ABSORPTION:{metric_key}", doc)
+        return doc
 
     async def calculate_adv_dec(self):
         """Calculates Advance/Decline Ratio from fresh NSE 50-stock breadth or real-time Upstox EQ ticks."""

@@ -32,6 +32,10 @@ class GrowwRouter:
     TERMINAL_FILLED_STATUSES = {"EXECUTED", "COMPLETED", "COMPLETE", "FILLED", "TRADED"}
     TERMINAL_FAILED_STATUSES = {"REJECTED", "CANCELLED", "CANCELED", "FAILED", "EXPIRED"}
     FAILED_API_STATUSES = {"ERROR", "FAILURE"}
+    # Process-wide daily JWT cache shared across GrowwFeedNode & RiskManager so two routers never race token approval
+    _shared_token: Optional[str] = None
+    _shared_token_date: str = ""
+    _shared_key_sig: str = ""
 
     def __init__(self):
         self.api_key = (getattr(settings, "GROWW_API_KEY", "") or "").strip()
@@ -88,9 +92,13 @@ class GrowwRouter:
             self.sync_credentials_from_env()
             tok = await self._exchange_key_secret_token()
             if tok:
+                cur_d = self._current_session_day()
                 self.session_token = tok
                 self.access_token = tok
-                self._token_date = self._current_session_day()
+                self._token_date = cur_d
+                GrowwRouter._shared_token = tok
+                GrowwRouter._shared_token_date = cur_d
+                GrowwRouter._shared_key_sig = f"{self.api_key}:{self.api_secret[:8]}" if (self.api_key and self.api_secret) else tok[:16]
             return tok
 
     async def _ensure_valid_token(self) -> bool:
@@ -220,8 +228,16 @@ class GrowwRouter:
         try:
             self.sync_credentials_from_env()
             logger.info("Authenticating & verifying session with Groww Trade API v1...")
+            cur_day = self._current_session_day()
+            key_sig = f"{self.api_key}:{self.api_secret[:8]}" if (self.api_key and self.api_secret) else self.access_token[:16]
             candidates: List[str] = []
-            if self.api_key and self.api_secret:
+            if (
+                GrowwRouter._shared_token
+                and GrowwRouter._shared_token_date == cur_day
+                and GrowwRouter._shared_key_sig == key_sig
+            ):
+                candidates.append(GrowwRouter._shared_token)
+            if self.api_key and self.api_secret and not candidates:
                 exchanged = await self._exchange_key_secret_token()
                 if exchanged:
                     candidates.append(exchanged)
@@ -234,7 +250,10 @@ class GrowwRouter:
                 if await self._verify_token_live(tok):
                     self.session_token = tok
                     self.access_token = tok
-                    self._token_date = self._current_session_day()
+                    self._token_date = cur_day
+                    GrowwRouter._shared_token = tok
+                    GrowwRouter._shared_token_date = cur_day
+                    GrowwRouter._shared_key_sig = key_sig
                     await self.load_instruments()
                     logger.info("Groww Trade API v1 verified & armed.")
                     return True
@@ -865,6 +884,7 @@ class GrowwRouter:
                 internal_sym = self.map_broker_to_internal(tsym)
                 avg_px = float(
                     pos.get("net_price")
+                    or (pos.get("debit_price") if net_qty > 0 else pos.get("credit_price"))
                     or (pos.get("credit_price") if net_qty > 0 else pos.get("debit_price"))
                     or 0.0
                 )

@@ -46,6 +46,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from core.redis_client import redis_db
 from strategy_engine.episodic_memory import QuantEpisodicMemoryRAG
 from strategy_engine.llm_client import LLMClient
+from strategy_engine.market_profile import compute_volume_profile, evaluate_macro_event_embargo
+from strategy_engine.quant_alpha import evaluate_quant_alpha
 from strategy_engine.risk_manager import RiskManager
 from strategy_engine.state_builder import (
     compute_32_factor_audit,
@@ -471,6 +473,9 @@ def _build_bar_state_dict(
     max_pain: float,
     pcr_val: float,
     session_ctx: Dict[str, Any],
+    bn_st: Optional[Dict[str, Any]] = None,
+    bn_spot_val: float = 0.0,
+    bn_vwap_val: float = 0.0,
 ) -> Dict[str, Any]:
     """Builds a full 32-dimension state_dict matching StateBuilder schema for real factor auditing."""
     bar = sess["bars"][idx]
@@ -504,6 +509,15 @@ def _build_bar_state_dict(
     }
 
     macro_bias = 1.0 if is_bull_tape else (-1.0 if is_bear_tape else 0.0)
+    bn_ltp = round(bn_spot_val, 2) if bn_spot_val > 0 else round(spot * 2.46, 2)
+    bn_doc: Dict[str, Any] = {"ltp": bn_ltp, "day_change_pct": bn_chg}
+    if bn_vwap_val > 0:
+        bn_doc["vwap"] = round(bn_vwap_val, 2)
+        bn_doc["spot_eq_vwap"] = round(bn_vwap_val, 2)
+        bn_doc["dist_to_vwap"] = round(bn_ltp - bn_vwap_val, 2)
+    if bn_st:
+        bn_doc["short_term"] = bn_st
+
     return {
         "market_time": session_ctx["market_time"],
         "is_market_open": True,
@@ -517,6 +531,7 @@ def _build_bar_state_dict(
                 "ltp": spot,
                 "day_change_pct": day_chg,
                 "vwap": round(vwap, 2),
+                "spot_eq_vwap": round(vwap, 2),
                 "dist_to_vwap": round(spot - vwap, 2),
                 "futures_ltp": round(spot + m["fut_prem"], 2),
                 "futures_premium": m["fut_prem"],
@@ -525,25 +540,32 @@ def _build_bar_state_dict(
                 "delta_price_1m": d_price,
                 "short_term": st,
             },
-            "BANKNIFTY": {"ltp": round(spot * 2.46, 2), "day_change_pct": bn_chg},
+            "BANKNIFTY": bn_doc,
             "NIFTYIT": {"ltp": 32500.0, "day_change_pct": it_chg},
             "INDIAVIX": {"ltp": m["vix"], "pct_change": m["vix_chg_pct"]},
         },
         "options_data": {
             "NIFTY_GEX": gex_val,
             "NIFTY_MAXPAIN": max_pain,
+            "NIFTY_CE_OI_SHIFT_15M": int(m.get("ce_oi_shift_15m", 0)),
+            "NIFTY_PE_OI_SHIFT_15M": int(m.get("pe_oi_shift_15m", 0)),
             "chain": {"NIFTY": chain},
         },
         "orderflow": {
             "NIFTY_CVD": cvd,
             "delta_nifty_cvd_1m": dcvd,
+            "delta_nifty_cvd_3m": m.get("dcvd_3m"),
             "NIFTY_PCR": pcr_val,
             "AD_RATIO": ad_ratio,
             "AD_ADVANCES": 38 if ad_ratio > 1.5 else (12 if ad_ratio < 0.6 else 25),
             "AD_DECLINES": 12 if ad_ratio > 1.5 else (38 if ad_ratio < 0.6 else 25),
         },
         "heavyweights": heavyweights,
-        "heavyweights_meta": {"count": 6},
+        "heavyweights_meta": {
+            "count": 6,
+            "hw_momentum_5m_pct": float(m.get("hw_mom_5m_pct", 0.0)),
+            "hw_momentum_15m_pct": float(m.get("hw_mom_15m_pct", 0.0)),
+        },
         "macro": {
             "GIFT_NIFTY": round(spot + (65.0 * macro_bias), 1),
             "GIFT_NIFTY_change": round(55.0 * macro_bias, 1),
@@ -574,6 +596,7 @@ def _passes_risk_entry_gates(
     orb_state: str,
     vix_chg_pct: float = 0.0,
     vix_ltp: float = 15.0,
+    qsig: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Applies exact production RiskManager entry guardrails; returns None if authorized or veto reason."""
     if data_age_sec > 120.0:
@@ -594,6 +617,43 @@ def _passes_risk_entry_gates(
 
     mom_5m = float(st.get("momentum_5m_pts") or 0.0)
     mom_15m = float(st.get("momentum_15m_pts") or 0.0)
+    summary = ((decision.get("factor_audit") or {}).get("summary_metrics") or {})
+    total_eval = int(summary.get("total_factors_evaluated") or 0)
+    net_align = float(summary.get("net_alignment_pct") or 0.0)
+    entry_conf = float(decision.get("entry_confidence") if decision.get("entry_confidence") is not None else (decision.get("confidence") or 0.0))
+    has_cvd = "delta_nifty_cvd_1m" in of
+    dcvd_1m = int(of.get("delta_nifty_cvd_1m") or 0)
+    dcvd_3m = of.get("delta_nifty_cvd_3m")
+    dcvd = int(round(0.55 * dcvd_1m + 0.45 * (float(dcvd_3m) / 3.0))) if dcvd_3m is not None else dcvd_1m
+
+    squeeze_unwind_ok = RiskManager.is_verified_squeeze_breakout(
+        is_call=is_call,
+        is_put=is_put,
+        orb_state=orb_state,
+        mom_5m_signed=mom_5m,
+        mom_15m_signed=mom_15m,
+        dcvd=dcvd,
+        has_cvd=has_cvd,
+        qi=qi,
+        entry_conf=entry_conf,
+        net_align=net_align,
+        total_eval=total_eval,
+        idx_scale_v=1.0,
+    )
+    mean_rev_fade_ok = RiskManager.is_verified_mean_reversion_fade(
+        is_call=is_call,
+        is_put=is_put,
+        orb_state=orb_state,
+        st=st,
+        qi=qi,
+        mom_5m_signed=mom_5m,
+        mom_15m_signed=mom_15m,
+        dcvd=dcvd,
+        has_cvd=has_cvd,
+        idx_scale_v=1.0,
+        qsig=qsig,
+    )
+
     if is_call and (mom_5m < 5.0 or mom_15m < 15.0):
         return "SNIPER_WEAK_MOMENTUM"
     if is_put and (mom_5m > -5.0 or mom_15m > -15.0):
@@ -601,24 +661,23 @@ def _passes_risk_entry_gates(
 
     runway = float(st.get("runway_to_vwap_pts") or 0.0)
     is_counter_vwap = (is_call and runway >= 35.0) or (is_put and runway <= -35.0)
-    if is_counter_vwap:
+    if is_counter_vwap and not mean_rev_fade_ok:
         if is_call and (mom_5m < 15.0 or mom_15m < 0.0):
             return "COUNTER_TREND_UNCONFIRMED"
         if is_put and (mom_5m > -15.0 or mom_15m > 0.0):
             return "COUNTER_TREND_UNCONFIRMED"
 
-    dcvd = int(of.get("delta_nifty_cvd_1m") or 0)
     if is_call and dcvd < 1500:
         return "SNIPER_CVD_UNCONFIRMED"
     if is_put and dcvd > -1500:
         return "SNIPER_CVD_UNCONFIRMED"
 
     adx_val = st.get("adx14_5m")
-    if adx_val is not None and float(adx_val) < 20.0:
+    if adx_val is not None and float(adx_val) < 20.0 and not mean_rev_fade_ok:
         ema_c_adx = str(st.get("ema_cross_5m") or "").upper()
         mkt_st_adx = str(st.get("market_structure") or "").upper()
-        v_rev_call = is_call and ema_c_adx == "BULLISH" and mkt_st_adx == "HH_HL_UPTREND" and orb_state == "ABOVE_ORB_HIGH" and mom_15m >= 40.0 and mom_5m >= 10.0 and dcvd >= 2000
-        v_rev_put = is_put and ema_c_adx == "BEARISH" and mkt_st_adx == "LH_LL_DOWNTREND" and orb_state == "BELOW_ORB_LOW" and mom_15m <= -40.0 and mom_5m <= -10.0 and dcvd <= -2000
+        v_rev_call = is_call and ema_c_adx == "BULLISH" and mkt_st_adx in ("HH_HL_UPTREND", "BULLISH_CHOCH") and orb_state == "ABOVE_ORB_HIGH" and mom_15m >= 40.0 and mom_5m >= 10.0 and dcvd >= 2000
+        v_rev_put = is_put and ema_c_adx == "BEARISH" and mkt_st_adx in ("LH_LL_DOWNTREND", "BEARISH_CHOCH") and orb_state == "BELOW_ORB_LOW" and mom_15m <= -40.0 and mom_5m <= -10.0 and dcvd <= -2000
         strong_orb = abs(mom_5m) >= 30.0 and abs(mom_15m) >= 35.0 and ((is_call and dcvd >= 2000) or (is_put and dcvd <= -2000))
         if not (strong_orb or v_rev_call or v_rev_put):
             return "LOW_TREND_ADX:CHOP_GUARD"
@@ -636,34 +695,14 @@ def _passes_risk_entry_gates(
     mp_dist = float(qi.get("max_pain_dist_pts") or 0.0)
     seller_trap = str(qi.get("seller_trap_risk") or "")
     strong_ovr = (adx_val is None or float(adx_val) >= 24.0) and abs(mom_5m) >= 30.0
-    if gamma_reg == "LONG_GAMMA_PIN" and oi_bias == "STRADDLE_WRITING_PIN" and not strong_ovr:
+    if gamma_reg == "LONG_GAMMA_PIN" and oi_bias == "STRADDLE_WRITING_PIN" and not strong_ovr and not mean_rev_fade_ok:
         return "SELLER_WALL_TRAP:STRADDLE_PIN"
     if ((is_put and seller_trap == "HIGH_PUT_WRITER_FLOOR") or (is_call and seller_trap == "HIGH_CALL_WRITER_CAP")) and not strong_ovr:
         return "SELLER_WALL_TRAP:WRITER_DEFENSE"
-    if gamma_reg == "LONG_GAMMA_PIN" and pin_risk in ("MODERATE", "HIGH"):
+    if gamma_reg == "LONG_GAMMA_PIN" and pin_risk in ("MODERATE", "HIGH") and not mean_rev_fade_ok:
         opp_pin = (is_call and mp_dist > 10.0) or (is_put and mp_dist < -10.0)
         if opp_pin and not (abs(mom_15m) >= 35.0 and ((is_call and orb_state == "ABOVE_ORB_HIGH") or (is_put and orb_state == "BELOW_ORB_LOW"))):
             return "GAMMA_PIN_HEADWIND"
-
-    summary = ((decision.get("factor_audit") or {}).get("summary_metrics") or {})
-    total_eval = int(summary.get("total_factors_evaluated") or 0)
-    net_align = float(summary.get("net_alignment_pct") or 0.0)
-    entry_conf = float(decision.get("entry_confidence") if decision.get("entry_confidence") is not None else (decision.get("confidence") or 0.0))
-    has_cvd = "delta_nifty_cvd_1m" in of
-    squeeze_unwind_ok = RiskManager.is_verified_squeeze_breakout(
-        is_call=is_call,
-        is_put=is_put,
-        orb_state=orb_state,
-        mom_5m_signed=mom_5m,
-        mom_15m_signed=mom_15m,
-        dcvd=dcvd,
-        has_cvd=has_cvd,
-        qi=qi,
-        entry_conf=entry_conf,
-        net_align=net_align,
-        total_eval=total_eval,
-        idx_scale_v=1.0,
-    )
 
     # Shared VIX-Crush, Event VIX-Spike, Counter-ORB, and High-VIX VWAP-Magnet shields (exact RiskManager parity)
     shield_veto = RiskManager.evaluate_high_precision_entry_shields(
@@ -680,27 +719,26 @@ def _passes_risk_entry_gates(
         runway_to_vwap=st.get("runway_to_vwap_pts"),
         idx_scale_v=1.0,
         squeeze_ok=squeeze_unwind_ok,
+        counter_orb_reversion_ok=mean_rev_fade_ok,
     )
     if shield_veto:
         return shield_veto.split(":")[0]
 
-    # Counter-5m-EMA Structure Guard
-    ema_cross = str(st.get("ema_cross_5m") or "").upper()
-    if is_call and ema_cross == "BEARISH" and not (mom_5m >= 18.0 and mom_15m >= 26.0 and dcvd >= 3000):
-        return "COUNTER_EMA_STRUCTURE"
-    if is_put and ema_cross == "BULLISH" and not (mom_5m <= -18.0 and mom_15m <= -26.0 and dcvd <= -3000):
-        return "COUNTER_EMA_STRUCTURE"
-
-    # Parabolic RSI / VWAP Exhaustion Guard (waived for verified squeeze breakouts)
-    rsi_val = st.get("rsi14_5m")
-    vwap_z = st.get("vwap_zscore")
-    if not squeeze_unwind_ok and rsi_val is not None:
-        rsi_f = float(rsi_val)
-        vwap_z_f = float(vwap_z) if vwap_z is not None else None
-        if is_call and rsi_f >= 76.0 and (vwap_z_f is None or vwap_z_f >= 1.8) and float(st.get("drop_from_30m_high_pts") or 0.0) <= 12.0:
-            return "SNIPER_OVEREXTENDED_EXHAUSTION"
-        if is_put and rsi_f <= 24.0 and (vwap_z_f is None or vwap_z_f <= -1.8) and float(st.get("bounce_from_30m_low_pts") or 0.0) <= 12.0:
-            return "SNIPER_OVEREXTENDED_EXHAUSTION"
+    struct_veto = RiskManager.evaluate_extended_trend_and_flow_guards(
+        is_call=is_call,
+        is_put=is_put,
+        st=st,
+        qi=qi,
+        mom_5m_signed=mom_5m,
+        mom_15m_signed=mom_15m,
+        dcvd=dcvd,
+        has_cvd=has_cvd,
+        squeeze_unwind_ok=squeeze_unwind_ok,
+        mean_rev_fade_ok=mean_rev_fade_ok,
+        idx_scale_v=1.0,
+    )
+    if struct_veto:
+        return struct_veto.split(":")[0]
 
     return None
 
@@ -776,13 +814,22 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
 
             # Causal non-lookahead monitoring: test prior-bar SL/TSL before updating intrabar peak from bar[i] high
             st_live = compute_short_term_technicals(
-                bars[max(0, i - 140) : i + 1], spot=spot, vwap=vwap, pdh=pdh, pdl=pdl, prev_close=prev_close, vix_ltp=vix_now
+                bars[max(0, i - 140) : i + 1], spot=spot, vwap=vwap, pdh=pdh, pdl=pdl, prev_close=prev_close, vix_ltp=vix_now, is_open=True, session_date=str(sess.get("session_date") or "")
             )
             atr_5m = float(st_live.get("atr_5m_pts") or 20.0)
             tight_mode = dte_now < 0.6
             sl_dist = RiskManager.compute_dynamic_sl_distance(entry_opt, abs(open_pos["entry_delta"]), atr_5m, tight_mode=tight_mode)
             hard_sl = max(1.0, round(entry_opt - sl_dist, 2))
-            be_trigger = max(10.0, round(entry_opt * 0.085, 2))
+            ema9_live = st_live.get("ema9_5m")
+            ema9_hold_runner = bool(
+                ema9_live is not None
+                and (
+                    (open_pos["side"] == "CALL" and spot >= float(ema9_live) + 3.0)
+                    or (open_pos["side"] == "PUT" and spot <= float(ema9_live) - 3.0)
+                )
+            )
+            be_pct = 0.14 if ema9_hold_runner else 0.085
+            be_trigger = max(14.0 if ema9_hold_runner else 10.0, round(entry_opt * be_pct, 2))
             be_floor = round(entry_opt + 4.5, 2)
             if open_pos["be_locked"]:
                 hard_sl = max(hard_sl, be_floor)
@@ -794,10 +841,12 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
 
             if bars_held >= 1 and worst_bid <= hard_sl:
                 exit_reason = "BE_COST_LOCK" if (open_pos["be_locked"] and hard_sl >= entry_opt) else "ATR_HARD_SL"
-                exit_px = max(1.0, round(min(hard_sl, worst_bid + 0.25) - slippage, 2))
+                # Exchange resting SL order fills near trigger (capped at worst intrabar bid with realistic slippage)
+                sl_slip = slippage * (1.8 if (hard_sl - worst_bid) >= 25.0 else 1.0)
+                exit_px = max(1.0, round(max(worst_bid, hard_sl - sl_slip), 2))
             elif open_pos["trailing_sl"] > 0 and worst_bid <= open_pos["trailing_sl"]:
                 exit_reason = "TRAILING_SL"
-                exit_px = max(1.0, round(min(open_pos["trailing_sl"], worst_bid + 0.25) - slippage, 2))
+                exit_px = max(1.0, round(max(worst_bid, open_pos["trailing_sl"] - slippage), 2))
             else:
                 open_pos["high_opt"] = max(open_pos["high_opt"], best_bid)
                 open_pos["low_opt"] = min(open_pos["low_opt"], worst_bid)
@@ -817,9 +866,12 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
                     open_pos["partial_taken"] = True
                     open_pos["trailing_sl"] = max(open_pos["trailing_sl"], be_floor)
 
-                if profit_pts >= tsl_trig:
-                    pct_lock = round(entry_opt + max(4.5, profit_pts * 0.48), 2)
-                    open_pos["trailing_sl"] = max(open_pos["trailing_sl"], be_floor, round(open_pos["high_opt"] - tsl_trail, 2), pct_lock)
+                eff_tsl_trig = round(tsl_trig * 1.25, 2) if ema9_hold_runner else tsl_trig
+                if profit_pts >= eff_tsl_trig:
+                    eff_trail = round(tsl_trail * 1.30, 2) if ema9_hold_runner else tsl_trail
+                    lock_ratio = 0.38 if ema9_hold_runner else 0.48
+                    pct_lock = round(entry_opt + max(4.5, profit_pts * lock_ratio), 2)
+                    open_pos["trailing_sl"] = max(open_pos["trailing_sl"], be_floor, round(open_pos["high_opt"] - eff_trail, 2), pct_lock)
 
                 if i >= 355:
                     exit_reason = "EOD_SQUARE_OFF"
@@ -875,10 +927,10 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
                 daily_pnl += net_pnl
                 if net_pnl <= 0:
                     consec_losses += 1
-                    cooldown_until = i + 18
+                    cooldown_until = i + (2 if exit_reason == "THESIS_INVALIDATION" else 14)
                 else:
                     consec_losses = 0
-                    cooldown_until = i + 6
+                    cooldown_until = i + 5
                 if daily_pnl <= -5000.0 or consec_losses >= 3:
                     halted_today = True
                 open_pos = None
@@ -889,6 +941,7 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
 
         # Evaluate every minute once opening range begins or aggressively test proposals
         t0 = time.perf_counter()
+        sess_date_str = str(sess.get("session_date") or "")
         st = compute_short_term_technicals(
             bars[max(0, i - 140) : i + 1],
             spot=spot,
@@ -897,7 +950,27 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
             pdl=pdl,
             prev_close=prev_close,
             vix_ltp=m["vix"],
+            is_open=True,
+            session_date=sess_date_str,
         )
+        bn_bars_s = sess.get("bn_bars")
+        bn_vwaps_s = sess.get("bn_vwap_series")
+        bn_st = None
+        bn_spot_v = 0.0
+        bn_vwap_v = 0.0
+        if bn_bars_s and i < len(bn_bars_s):
+            bn_spot_v = float(bn_bars_s[i]["close"])
+            bn_vwap_v = float(bn_vwaps_s[i]) if (bn_vwaps_s and i < len(bn_vwaps_s)) else bn_spot_v
+            bn_st = compute_short_term_technicals(
+                bn_bars_s[max(0, i - 140) : i + 1],
+                spot=bn_spot_v,
+                vwap=bn_vwap_v,
+                prev_close=float(sess.get("bn_prev_close") or bn_bars_s[0]["open"]),
+                vix_ltp=m["vix"],
+                is_open=True,
+                session_date=sess_date_str,
+            )
+
         # Keep realistic 3-5 bar impulse pacing for proposing entries so we test both good and trap setups cleanly
         mom5 = float(st.get("momentum_5m_pts") or 0.0)
         mom15 = float(st.get("momentum_15m_pts") or 0.0)
@@ -983,15 +1056,50 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
             max_pain = spot
             pcr_val = 0.96
 
-        state_dict = _build_bar_state_dict(sess, i, st, chain, gex_val, max_pain, pcr_val, session_ctx)
+        state_dict = _build_bar_state_dict(
+            sess, i, st, chain, gex_val, max_pain, pcr_val, session_ctx,
+            bn_st=bn_st, bn_spot_val=bn_spot_v, bn_vwap_val=bn_vwap_v,
+        )
+        # Attach real Volume Profile (POC/VAH/VAL) & Macro Event / Flash-Shock Embargo on real NSE replays
+        if sess.get("use_quant_alpha_only"):
+            bar_dt = datetime.datetime.fromtimestamp(int(bar["timestamp"]), IST)
+            state_dict["indices"]["NIFTY50"]["volume_profile"] = compute_volume_profile(
+                bars[max(0, i - 180) : i + 1], spot=spot, session_date=sess_date_str, is_banknifty=False
+            )
+            state_dict["macro_embargo"] = evaluate_macro_event_embargo(
+                now_ist=bar_dt,
+                candles=bars[max(0, i - 25) : i + 1],
+                atr_5m_pts=st.get("atr_5m_pts"),
+                is_banknifty=False,
+            )
         qi = compute_institutional_quant_intel(state_dict)
+        state_dict["quant_intel"] = qi
+        qsig = evaluate_quant_alpha(state_dict, "NIFTY50")
+        state_dict["quant_signal"] = qsig
         audit = compute_32_factor_audit(state_dict)
         last_st_latency_ms_sum += (time.perf_counter() - t0) * 1000.0
         eval_calls += 1
 
-        # Simulate realistic LLM scoring with occasional noisy high/medium confidence
-        align_pct = float(audit["summary_metrics"]["net_alignment_pct"])
-        base_conf = int(min(97, max(78, 65 + (align_pct * 0.30) + rng.randint(-4, 5))))
+        # If deterministic QuantAlphaEngine fires an institutional playbook (including Reversals!), follow it;
+        # otherwise test noisy proposal against all guards (stress-testing trap rejection!)
+        use_alpha_only = bool(sess.get("use_quant_alpha_only", False))
+        if qsig["recommended_action"] in ("ENTER_CALL", "ENTER_PUT"):
+            raw_action = qsig["recommended_action"]
+            raw_dir_side = "CALL" if raw_action == "ENTER_CALL" else "PUT"
+            base_conf = int(qsig["signal_confidence"])
+            setup_tag = (
+                "REVERSAL_TOP_FADE_PUT"
+                if (qsig["is_reversal_play"] and raw_dir_side == "PUT")
+                else ("REVERSAL_BOTTOM_FADE_CALL" if qsig["is_reversal_play"] else qsig["playbook"])
+            )
+        elif use_alpha_only:
+            block_counts["ALPHA_NO_EDGE"] += 1
+            continue
+        else:
+            align_pct = float(audit["summary_metrics"]["net_alignment_pct"])
+            base_conf = int(min(97, max(78, 65 + (align_pct * 0.30) + rng.randint(-4, 5))))
+            setup_tag = "ORB_GAP_GO" if st.get("orb_state") != "INSIDE_ORB" else "SCALP_REVERSAL_WITH_FLOW"
+
         itm_strike = (atm - 100) if raw_dir_side == "CALL" else (atm + 100)
         entry_opt_sym = f"{itm_strike}{'CE' if raw_dir_side == 'CALL' else 'PE'}"
         entry_q = chain.get(entry_opt_sym) or {}
@@ -1001,8 +1109,8 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
             "symbol": f"OPT:NIFTY:{entry_opt_sym}",
             "confidence": base_conf,
             "entry_confidence": base_conf,
-            "lots": 3 if base_conf >= 94 else 2,
-            "setup": "ORB_GAP_GO" if st.get("orb_state") != "INSIDE_ORB" else "SCALP_REVERSAL_WITH_FLOW",
+            "lots": 2 if base_conf >= 94 else 1,
+            "setup": setup_tag,
         }
         validated = llm_guard._enforce_contract1(
             dec,
@@ -1027,18 +1135,19 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
             orb_state=str(st.get("orb_state") or ""),
             vix_chg_pct=float(m.get("vix_chg_pct") or 0.0),
             vix_ltp=float(m.get("vix") or 15.0),
+            qsig=qsig,
         )
         if veto:
             block_counts[veto.split(":")[0]] += 1
             continue
 
-        # Deep ITM target strike (Delta ~0.65-0.75) + Ask/Slippage Entry Fill
+        # Deep ITM target strike (Delta ~0.65-0.75) + Ask/Slippage Entry Fill + Risk-Budget Sizing
         flag = "c" if raw_dir_side == "CALL" else "p"
         entry_mid, entry_dl, _, _, _ = _bs_option_metrics(flag, spot, itm_strike, m["dte"], m["vix"])
         ask_slip = round(m["spread"] * 0.55 + (0.45 if m["vix"] < 20.0 else 0.85), 2)
         entry_fill = round(entry_mid + ask_slip, 2)
         vix_chg_sz = float(m.get("vix_chg_pct") or 0.0)
-        lots = 1 if (m["vix"] >= 22.0 or vix_chg_sz <= -10.0) else (max(1, int(validated["lots"]) // 2) if (m["vix"] >= 18.5 or vix_chg_sz <= -7.0) else min(3, int(validated["lots"])))
+        lots = 1 if (m["vix"] >= 20.5 or vix_chg_sz <= -8.0 or consec_losses >= 1 or daily_pnl < 0.0) else min(2, int(validated["lots"]))
 
         open_pos = {
             "side": raw_dir_side,
@@ -1083,29 +1192,38 @@ def simulate_one_session(args: Tuple[str, int]) -> Dict[str, Any]:
     return evaluate_bar_session(_synthesize_world_session(scenario, seed))
 
 
-def run_real_nse_history_replay() -> Dict[str, Any]:
-    """Fetches real Upstox V3 historical 1m bars for NIFTY50 & INDIAVIX and replays every trading day."""
+def run_real_nse_history_replay(days_back: int = 58) -> Dict[str, Any]:
+    """
+    Fetches up to ~40 real Upstox V3 historical 1m NSE trading days for BOTH NIFTY50 & BANKNIFTY + INDIAVIX
+    and replays EVERY trading day using our real QuantAlphaEngine + RiskManager + Black-Scholes stack!
+    """
     from data_ingestion.live_market_poller import LiveMarketPoller
 
     poller = LiveMarketPoller()
-    nifty_1m = poller._fetch_real_candles_sync("NIFTY50", "1m", "1M")
+    nifty_1m = poller._fetch_upstox_candles_sync("NIFTY50", "1m", days_back, "%H:%M", max_bars=20000)
     if len(nifty_1m) < 300:
-        nifty_1m = poller._fetch_real_candles_sync("NIFTY50", "1m", "5D")
-    vix_1h = poller._fetch_real_candles_sync("INDIAVIX", "1h", "1M")
+        nifty_1m = poller._fetch_real_candles_sync("NIFTY50", "1m", "1M", max_bars=12000)
+    bn_1m = poller._fetch_upstox_candles_sync("BANKNIFTY", "1m", days_back, "%H:%M", max_bars=20000)
+    vix_1h = poller._fetch_upstox_candles_sync("INDIAVIX", "1h", days_back + 5, "%H:%M", max_bars=4000)
     if len(nifty_1m) < 60:
         return {"days": 0, "trades": 0, "net_pnl_inr": 0.0, "win_rate_pct": 0.0, "status": "NO_LIVE_HIST"}
 
     vix_by_ts = [(int(b["timestamp"]), float(b["close"])) for b in vix_1h] if vix_1h else []
     by_day: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    bn_by_day: Dict[str, Dict[int, Dict[str, Any]]] = defaultdict(dict)
     for b in nifty_1m:
         d_key = datetime.datetime.fromtimestamp(int(b["timestamp"]), IST).date().isoformat()
         by_day[d_key].append(b)
+    for b in bn_1m:
+        d_key = datetime.datetime.fromtimestamp(int(b["timestamp"]), IST).date().isoformat()
+        bn_by_day[d_key][int(b["timestamp"])] = b
 
     day_rows: List[Dict[str, Any]] = []
     all_trades: List[Dict[str, Any]] = []
     prev_day_close = 0.0
     prev_day_high = 0.0
     prev_day_low = 0.0
+    bn_prev_close = 0.0
 
     for d_key, raw_bars in sorted(by_day.items()):
         if len(raw_bars) < 60:
@@ -1121,13 +1239,35 @@ def run_real_nse_history_replay() -> Dict[str, Any]:
             }
             for b in raw_bars[:360]
         ]
+        # Align BankNifty bars timestamp-by-timestamp for real SMT divergence
+        bn_map = bn_by_day.get(d_key) or {}
+        bn_bars: List[Dict[str, Any]] = []
+        bn_vwaps: List[float] = []
+        bn_pv, bn_v = 0.0, 0
+        last_bn: Optional[Dict[str, Any]] = None
+        for nb in bars:
+            bb = bn_map.get(int(nb["timestamp"])) or last_bn
+            if bb is not None:
+                last_bn = bb
+                b_vol = max(6000, int(bb.get("volume") or int(8000 + abs(float(bb["close"]) - float(bb["open"])) * 250)))
+                bn_pv += float(bb["close"]) * b_vol
+                bn_v += b_vol
+                bn_bars.append({**bb, "volume": b_vol})
+                bn_vwaps.append(bn_pv / max(1, bn_v))
+
         p_close = prev_day_close if prev_day_close > 0 else float(bars[0]["open"])
         pdh = prev_day_high if prev_day_high > 0 else max(float(b["high"]) for b in bars[:30]) + 60.0
         pdl = prev_day_low if prev_day_low > 0 else min(float(b["low"]) for b in bars[:30]) - 60.0
+        bn_p_close = bn_prev_close if bn_prev_close > 0 else (float(bn_bars[0]["open"]) if bn_bars else 0.0)
+
+        # Realistic NSE Tuesday weekly expiry DTE by day of week (Tue=0.35, Wed=4.5, Thu=3.5, Fri=2.5, Mon=1.3)
+        wd = datetime.date.fromisoformat(d_key).weekday()
+        day_dte_start = {1: 0.35, 2: 4.5, 3: 3.5, 4: 2.5, 0: 1.3}.get(wd, 2.5)
 
         vwap_pv, vwap_v, cvd_acc = 0.0, 0, 0
         vwaps: List[float] = []
         meta: List[Dict[str, Any]] = []
+        dcvd_hist: List[int] = []
         base_vix = 15.0
         if vix_by_ts:
             t0 = int(bars[0]["timestamp"])
@@ -1138,13 +1278,19 @@ def run_real_nse_history_replay() -> Dict[str, Any]:
         for idx_b, b in enumerate(bars):
             px = float(b["close"])
             op = float(b["open"])
+            hi = float(b["high"])
+            lo = float(b["low"])
             vol = int(b["volume"])
             vwap_pv += px * vol
             vwap_v += vol
             vwaps.append(vwap_pv / vwap_v)
             body = px - op
+            # Candle Close-Location-Value (CLV) orderflow proxy for realistic 1m/3m CVD
+            clv = (((px - lo) - (hi - px)) / max(1.0, hi - lo))
             prev3_px = float(bars[max(0, idx_b - 3)]["close"])
-            dcvd = int(max(-9000, min(9000, (body * 750.0) + ((px - prev3_px) * 200.0))))
+            dcvd = int(max(-9000, min(9000, (clv * 4500.0) + (body * 420.0) + ((px - prev3_px) * 140.0))))
+            dcvd_hist.append(dcvd)
+            dcvd_3m = sum(dcvd_hist[-3:])
             cvd_acc += dcvd
             v_now = base_vix
             if vix_by_ts:
@@ -1153,21 +1299,24 @@ def run_real_nse_history_replay() -> Dict[str, Any]:
                 if near_b:
                     v_now = near_b[-1]
             chg_pct = round(((px - p_close) / max(1.0, p_close)) * 100.0, 2)
+            bn_chg = round(((float(bn_bars[idx_b]["close"]) - bn_p_close) / max(1.0, bn_p_close)) * 100.0, 2) if (bn_bars and idx_b < len(bn_bars) and bn_p_close > 0) else chg_pct
             meta.append({
                 "vix": round(v_now, 2),
                 "vix_chg_pct": round(((v_now - base_vix) / max(1.0, base_vix)) * 100.0, 2),
-                "dte": max(0.35, 3.0 - (idx_b / 1440.0)),
+                "dte": max(0.08, day_dte_start - (idx_b / 1440.0)),
                 "dcvd": dcvd,
+                "dcvd_3m": dcvd_3m,
                 "cvd": cvd_acc,
                 "fut_prem": round(35.0 + body * 3.0, 2),
                 "day_chg_pct": chg_pct,
-                "bn_chg_pct": chg_pct,
+                "bn_chg_pct": bn_chg,
                 "spread": 1.6,
                 "stale": False,
             })
 
         res = evaluate_bar_session({
             "scenario": f"REAL_NSE_{d_key}",
+            "session_date": d_key,
             "seed": abs(hash(d_key)) % 100000,
             "base_spot": float(bars[0]["open"]),
             "prev_close": p_close,
@@ -1175,15 +1324,21 @@ def run_real_nse_history_replay() -> Dict[str, Any]:
             "pdl": pdl,
             "bars": bars,
             "vwap_series": vwaps,
+            "bn_bars": bn_bars if len(bn_bars) == len(bars) else None,
+            "bn_vwap_series": bn_vwaps if len(bn_vwaps) == len(bars) else None,
+            "bn_prev_close": bn_p_close,
             "meta": meta,
+            "use_quant_alpha_only": True,
         })
         trs = res["trades"]
         all_trades.extend(trs)
         d_pnl = sum(t["net_pnl_inr"] for t in trs)
-        day_rows.append({"date": d_key, "bars": len(bars), "trades": len(trs), "pnl": round(d_pnl, 2)})
+        day_rows.append({"date": d_key, "bars": len(bars), "trades": len(trs), "pnl": round(d_pnl, 2), "trade_details": trs})
         prev_day_close = float(raw_bars[-1]["close"])
         prev_day_high = max(float(b["high"]) for b in raw_bars)
         prev_day_low = min(float(b["low"]) for b in raw_bars)
+        if bn_bars:
+            bn_prev_close = float(bn_bars[-1]["close"])
 
     n = len(all_trades)
     wins = [t for t in all_trades if t["net_pnl_inr"] > 0]
@@ -1192,12 +1347,22 @@ def run_real_nse_history_replay() -> Dict[str, Any]:
     gl = abs(sum(t["net_pnl_inr"] for t in losses))
     pf = round((gw / gl) if gl > 0 else (99.0 if gw > 0 else 0.0), 2)
     wr = round((len(wins) / n * 100.0) if n else 0.0, 2)
+    eq, pk, mdd = 0.0, 0.0, 0.0
+    for t in all_trades:
+        eq += t["net_pnl_inr"]
+        pk = max(pk, eq)
+        mdd = max(mdd, pk - eq)
     return {
         "days": len(day_rows),
         "trades": n,
+        "wins": len(wins),
+        "losses": len(losses),
         "win_rate_pct": wr,
         "profit_factor": pf,
         "net_pnl_inr": round(sum(t["net_pnl_inr"] for t in all_trades), 2),
+        "max_drawdown_inr": round(mdd, 2),
+        "avg_win_inr": round((gw / len(wins)) if wins else 0.0, 2),
+        "avg_loss_inr": round((gl / len(losses)) if losses else 0.0, 2),
         "per_day": day_rows,
         "status": "OK",
     }

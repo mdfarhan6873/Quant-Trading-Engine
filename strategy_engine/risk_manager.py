@@ -196,10 +196,10 @@ class RiskManager:
         avg_p = max(1.0, float(avg_price or 0.0))
         d_abs = max(0.25, min(0.95, abs(float(delta or 0.5))))
         atr_v = max(8.0, float(atr_5m_pts or 20.0))
-        raw = d_abs * atr_v * (0.85 if tight_mode else 0.98)
-        lo = max(8.0, avg_p * (0.075 if tight_mode else 0.085))
-        max_pct = 0.115 if tight_mode else 0.13
-        hi = max(lo, min(avg_p * max_pct, 20.0 if tight_mode else (24.0 if avg_p < 220.0 else 30.0)))
+        raw = d_abs * atr_v * (0.92 if tight_mode else 0.98)
+        lo = max(8.0, avg_p * (0.095 if tight_mode else 0.10))
+        max_pct = 0.135 if tight_mode else 0.145
+        hi = max(lo, min(avg_p * max_pct, 22.0 if tight_mode else (25.0 if avg_p < 220.0 else 30.0)))
         return round(max(lo, min(hi, raw)), 2)
 
     @staticmethod
@@ -267,6 +267,176 @@ class RiskManager:
         )
 
     @staticmethod
+    def is_verified_mean_reversion_fade(
+        is_call: bool,
+        is_put: bool,
+        orb_state: str,
+        st: Optional[Dict[str, Any]],
+        qi: Optional[Dict[str, Any]],
+        mom_5m_signed: float,
+        mom_15m_signed: float,
+        dcvd: int,
+        has_cvd: bool,
+        idx_scale_v: float = 1.0,
+        qsig: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        True when an extended intraday move fails a top (ABOVE_ORB_HIGH / extended bounce off low,
+        below 5m EMA9, negative 5m/15m velocity & CVD, plus structural CHoCH/SMT/RSI-div/15m-OI catalyst)
+        or capitulates off a bottom (BELOW_ORB_LOW / extended drop off high, reclaiming EMA9, positive
+        velocity & CVD + catalyst). Unlocks institutional reversal entries without waiting for stale
+        morning day-change scorecards, slow EMA21 crosses, or morning ORB breaks!
+        """
+        st_d = st if isinstance(st, dict) else {}
+        qi_d = qi if isinstance(qi, dict) else {}
+        qs_d = qsig if isinstance(qsig, dict) else {}
+
+        rev_det = str(qs_d.get("reversal_detected") or "NONE").upper()
+        rev_score = int(qs_d.get("reversal_score") or 0)
+        if is_put and rev_det == "BEARISH_TOP_REVERSAL" and rev_score >= 68:
+            return True
+        if is_call and rev_det == "BULLISH_BOTTOM_REVERSAL" and rev_score >= 68:
+            return True
+
+        runway = st_d.get("runway_to_vwap_pts")
+        runway_f = float(runway) if runway is not None else 0.0
+        ema9_dist = st_d.get("ema9_dist_pts")
+        oi_unwind = str(qi_d.get("oi_unwind_signal") or "").upper()
+        ce_shift = int(qi_d.get("ce_oi_shift_15m") or 0)
+        pe_shift = int(qi_d.get("pe_oi_shift_15m") or 0)
+        smt_div = str(qi_d.get("smt_divergence") or "NONE").upper()
+        rsi_div = str(st_d.get("rsi_divergence") or "NONE").upper()
+        mkt_struct = str(st_d.get("market_structure") or "").upper()
+
+        if is_put and orb_state == "ABOVE_ORB_HIGH":
+            drop_30m = float(st_d.get("drop_from_30m_high_pts") or 0.0)
+            drop_day = float(st_d.get("drop_from_day_high_pts") or drop_30m)
+            below_ema9 = ema9_dist is None or float(ema9_dist) <= (-2.5 * idx_scale_v)
+            catalyst = (
+                smt_div == "BEARISH_SMT_DIVERGENCE"
+                or rsi_div == "BEARISH_DIV"
+                or mkt_struct in ("BEARISH_CHOCH", "LH_LL_DOWNTREND")
+                or ce_shift >= 1_500_000
+                or oi_unwind == "PUT_WRITERS_UNWINDING"
+                or runway_f <= (-35.0 * idx_scale_v)
+                or abs(mom_5m_signed) >= (20.0 * idx_scale_v)
+            )
+            return (
+                drop_30m >= (22.0 * idx_scale_v)
+                and drop_day <= (135.0 * idx_scale_v)
+                and below_ema9
+                and mom_5m_signed <= (-10.0 * idx_scale_v)
+                and mom_15m_signed <= (-15.0 * idx_scale_v)
+                and (not has_cvd or dcvd <= -1800)
+                and catalyst
+            )
+
+        if is_call and orb_state == "BELOW_ORB_LOW":
+            bounce_30m = float(st_d.get("bounce_from_30m_low_pts") or 0.0)
+            bounce_day = float(st_d.get("bounce_from_day_low_pts") or bounce_30m)
+            above_ema9 = ema9_dist is None or float(ema9_dist) >= (2.5 * idx_scale_v)
+            catalyst = (
+                smt_div == "BULLISH_SMT_DIVERGENCE"
+                or rsi_div == "BULLISH_DIV"
+                or mkt_struct in ("BULLISH_CHOCH", "HH_HL_UPTREND")
+                or pe_shift >= 1_500_000
+                or oi_unwind == "CALL_WRITERS_UNWINDING"
+                or runway_f >= (35.0 * idx_scale_v)
+                or mom_5m_signed >= (20.0 * idx_scale_v)
+            )
+            return (
+                bounce_30m >= (22.0 * idx_scale_v)
+                and bounce_day <= (135.0 * idx_scale_v)
+                and above_ema9
+                and mom_5m_signed >= (10.0 * idx_scale_v)
+                and mom_15m_signed >= (15.0 * idx_scale_v)
+                and (not has_cvd or dcvd >= 1800)
+                and catalyst
+            )
+        return False
+
+    @staticmethod
+    def evaluate_extended_trend_and_flow_guards(
+        is_call: bool,
+        is_put: bool,
+        st: Optional[Dict[str, Any]],
+        qi: Optional[Dict[str, Any]],
+        mom_5m_signed: float,
+        mom_15m_signed: float,
+        dcvd: int,
+        has_cvd: bool,
+        squeeze_unwind_ok: bool,
+        mean_rev_fade_ok: bool,
+        idx_scale_v: float = 1.0,
+    ) -> Optional[str]:
+        """Shared EMA21 structure, active EMA9 rollover, SMT/RSI top-trap, EMA9 stretch, 15m writer distribution, and RSI exhaustion shields."""
+        st_d = st if isinstance(st, dict) else {}
+        qi_d = qi if isinstance(qi, dict) else {}
+        ema_cross = str(st_d.get("ema_cross_5m") or "").upper()
+        ema9_dist = st_d.get("ema9_dist_pts")
+        runway = float(st_d.get("runway_to_vwap_pts") or 0.0)
+        ce_shift_15m = int(qi_d.get("ce_oi_shift_15m") or 0)
+        pe_shift_15m = int(qi_d.get("pe_oi_shift_15m") or 0)
+        smt_div = str(qi_d.get("smt_divergence") or "NONE").upper()
+        rsi_div = str(st_d.get("rsi_divergence") or "NONE").upper()
+        drop_day_hi = float(st_d.get("drop_from_day_high_pts") or 0.0)
+        bounce_day_lo = float(st_d.get("bounce_from_day_low_pts") or 0.0)
+        dist_ema9_atr = st_d.get("dist_from_ema9_atr")
+
+        # 0. Smart-Money Top/Bottom Divergence Trap Guard (blocks buying CALLs into a double-top while BankNifty diverges!)
+        if not squeeze_unwind_ok:
+            if is_call and (smt_div == "BEARISH_SMT_DIVERGENCE" or rsi_div == "BEARISH_DIV") and drop_day_hi <= (25.0 * idx_scale_v) and bounce_day_lo >= (100.0 * idx_scale_v):
+                return "SMART_MONEY_TOP_TRAP:BEARISH_DIVERGENCE"
+            if is_put and (smt_div == "BULLISH_SMT_DIVERGENCE" or rsi_div == "BULLISH_DIV") and bounce_day_lo <= (25.0 * idx_scale_v) and drop_day_hi >= (100.0 * idx_scale_v):
+                return "SMART_MONEY_BOTTOM_TRAP:BULLISH_DIVERGENCE"
+
+        # 0.5 Overextended EMA9 Chase Guard (stops chasing already-extended rallies >= 2.15 ATR above EMA9 without writer unwind)
+        if dist_ema9_atr is not None and not squeeze_unwind_ok and not mean_rev_fade_ok:
+            e9_atr = float(dist_ema9_atr)
+            if is_call and e9_atr >= 2.15 and runway < (-20.0 * idx_scale_v) and bounce_day_lo >= (90.0 * idx_scale_v):
+                return "OVEREXTENDED_EMA9_CHASE:WAIT_PULLBACK"
+            if is_put and e9_atr <= -2.15 and runway > (20.0 * idx_scale_v) and drop_day_hi >= (90.0 * idx_scale_v):
+                return "OVEREXTENDED_EMA9_CHASE:WAIT_PULLBACK"
+
+        # 1. Counter-5m-EMA Structure Guard (waived for verified top/bottom mean-reversion fades)
+        if not mean_rev_fade_ok:
+            if is_call and ema_cross == "BEARISH":
+                if not (mom_5m_signed >= (18.0 * idx_scale_v) and mom_15m_signed >= (26.0 * idx_scale_v) and (dcvd >= 3000 or not has_cvd)):
+                    return "COUNTER_EMA_STRUCTURE:CALL_BELOW_EMA21"
+            if is_put and ema_cross == "BULLISH":
+                if not (mom_5m_signed <= (-18.0 * idx_scale_v) and mom_15m_signed <= (-26.0 * idx_scale_v) and (dcvd <= -3000 or not has_cvd)):
+                    return "COUNTER_EMA_STRUCTURE:PUT_ABOVE_EMA21"
+
+        # 2. Active 5m EMA9 Rollover Guard: catch double-top rollovers before slow EMA21 crosses
+        if ema9_dist is not None and not squeeze_unwind_ok and not mean_rev_fade_ok:
+            e9_d = float(ema9_dist)
+            if is_call and e9_d <= (-5.0 * idx_scale_v) and runway < (35.0 * idx_scale_v) and mom_5m_signed < (18.0 * idx_scale_v):
+                return "COUNTER_EMA9_ROLLOVER:CALL_BELOW_EMA9"
+            if is_put and e9_d >= (5.0 * idx_scale_v) and runway > (-35.0 * idx_scale_v) and mom_5m_signed > (-18.0 * idx_scale_v):
+                return "COUNTER_EMA9_ROLLOVER:PUT_ABOVE_EMA9"
+
+        # 3. Live 15m Writer Distribution Trap: block buying against heavy simultaneous opposing writing + unwinding
+        if is_call and ce_shift_15m >= 2_500_000 and pe_shift_15m <= -500_000:
+            if not (mom_5m_signed >= (28.0 * idx_scale_v) and (not has_cvd or dcvd >= 5000)):
+                return "SELLER_DISTRIBUTION_TRAP:CALL_WRITERS_CAPPING"
+        if is_put and pe_shift_15m >= 2_500_000 and ce_shift_15m <= -500_000:
+            if not (mom_5m_signed <= (-28.0 * idx_scale_v) and (not has_cvd or dcvd <= -5000)):
+                return "SELLER_DISTRIBUTION_TRAP:PUT_WRITERS_SUPPORTING"
+
+        # 4. Parabolic RSI / VWAP Exhaustion Guard (waived only for verified 15m writer-unwinding squeezes)
+        rsi_val = st_d.get("rsi14_5m")
+        vwap_z = st_d.get("vwap_zscore")
+        if not squeeze_unwind_ok and rsi_val is not None:
+            rsi_f = float(rsi_val)
+            vwap_z_f = float(vwap_z) if vwap_z is not None else None
+            if is_call and rsi_f >= 76.0 and (vwap_z_f is None or vwap_z_f >= 1.8) and float(st_d.get("drop_from_30m_high_pts") or 0.0) <= (12.0 * idx_scale_v):
+                return "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_HIGH"
+            if is_put and rsi_f <= 24.0 and (vwap_z_f is None or vwap_z_f <= -1.8) and float(st_d.get("bounce_from_30m_low_pts") or 0.0) <= (12.0 * idx_scale_v):
+                return "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_LOW"
+
+        return None
+
+    @staticmethod
     def evaluate_high_precision_entry_shields(
         is_call: bool,
         is_put: bool,
@@ -281,6 +451,7 @@ class RiskManager:
         runway_to_vwap: Any,
         idx_scale_v: float = 1.0,
         squeeze_ok: bool = False,
+        counter_orb_reversion_ok: bool = False,
     ) -> Optional[str]:
         """Shared structural, VIX-crush, and panic-spike shields used by both live RiskManager and stress tests."""
         def _has_impulse(t5: float, t15: float, tcvd: int) -> bool:
@@ -290,16 +461,26 @@ class RiskManager:
                 return mom_5m_signed <= (-t5 * idx_scale_v) and mom_15m_signed <= (-t15 * idx_scale_v) and (dcvd <= -tcvd or not has_cvd)
             return False
 
-        # Block fading ORB extremes prematurely (PUT above ORB High or CALL below ORB Low) unless explosive velocity confirms
-        if ((is_put and orb_state == "ABOVE_ORB_HIGH") or (is_call and orb_state == "BELOW_ORB_LOW")) and abs(mom_5m_signed) < (30.0 * idx_scale_v):
+        # Block fading ORB extremes prematurely (PUT above ORB High or CALL below ORB Low) unless explosive velocity,
+        # verified top/bottom failure, or decisive VWAP break (spot >=12 pts past VWAP in trade direction) confirms
+        vwap_broken_dir = (
+            runway_to_vwap is not None
+            and (
+                (is_put and float(runway_to_vwap) >= (12.0 * idx_scale_v) and mom_5m_signed <= (-10.0 * idx_scale_v) and mom_15m_signed <= (-18.0 * idx_scale_v))
+                or (is_call and float(runway_to_vwap) <= (-12.0 * idx_scale_v) and mom_5m_signed >= (10.0 * idx_scale_v) and mom_15m_signed >= (18.0 * idx_scale_v))
+            )
+        )
+        if ((is_put and orb_state == "ABOVE_ORB_HIGH") or (is_call and orb_state == "BELOW_ORB_LOW")) and abs(mom_5m_signed) < (30.0 * idx_scale_v) and not counter_orb_reversion_ok and not vwap_broken_dir:
             return "COUNTER_ORB_STRUCTURE:WAIT_BREAK_OR_VWAP"
 
         # Tiered VIX-Crush / IV-Deflation Vega Guard
         if vix_chg_pct <= -8.0 and not _has_impulse(28.0, 42.0, 5000):
             return "VIX_CRUSH_VEGA_HEADWIND:SEVERE_IV_DEFLATION"
         if vix_chg_pct <= -4.5:
-            # Moderate expiry-morning IV decay (-4.5%..-7.9%) is tolerated for verified short-gamma/unwind breakouts with >=22pt 5m velocity & >=5000 CVD
-            if not (_has_impulse(20.0, 30.0, 3200) or (squeeze_ok and _has_impulse(22.0, 15.0, 5000))):
+            # On equity rallies, VIX naturally drops -4.5%..-7.0%; allow strong confirmed CALL breakouts (>=14pt 5m & >=25pt 15m + >=3000 CVD)
+            # and verified writer-unwind squeezes (>=22pt 5m & >=15pt 15m + >=5000 CVD), while keeping strict IV-crush guard on weak entries & PUTs.
+            bull_rally_vol_ok = is_call and vix_chg_pct > -7.2 and _has_impulse(14.0, 25.0, 3000)
+            if not (_has_impulse(20.0, 30.0, 3200) or bull_rally_vol_ok or (squeeze_ok and _has_impulse(22.0, 15.0, 5000))):
                 return "VIX_CRUSH_VEGA_HEADWIND:LOW_VELOCITY"
 
         # Event VIX-Spike / Two-Way Whipsaw Guard (block pre-ADX shock spikes & weak CALLs into panic VIX surges)
@@ -1114,19 +1295,20 @@ class RiskManager:
                     f"Liquidity Guard: {symbol} bid-ask spread ₹{q_ask - q_bid:.2f} > ₹{self.max_entry_spread_pts} or >4.5% mid.",
                 )
 
-            # Conviction + VIX + Capital-affordability lot sizing across ALL entry tiers
-            lots = max(1, int(decision.get("lots") or decision.get("qty") or 1))
-            if confidence >= 97:
-                lots = max(lots, 5)
-            elif confidence >= 95:
-                lots = max(lots, 3)
+            # Risk-budget, Drawdown-Adaptive & VIX-scaled lot sizing
+            # Throttles immediately to 1 lot while in intraday drawdown or after any loss; scales to 2 lots only when green!
+            lots = max(1, min(2, int(decision.get("lots") or decision.get("qty") or 1)))
+            if confidence >= 96 and self.consecutive_losses == 0 and self.daily_pnl >= 0.0:
+                lots = max(lots, 2)
+            if self.consecutive_losses >= 1 or self.daily_pnl < 0.0:
+                lots = 1
 
             vix_tick = await redis_db.get_json("LTP:INDEX:INDIAVIX") or {}
             vix_val = float(vix_tick.get("ltp") or 0.0)
             vix_chg_sz = float(decision.get("_vix_chg_pct") if decision.get("_vix_chg_pct") is not None else (vix_tick.get("pct_change") or 0.0))
-            if vix_val >= 22.0 or vix_chg_sz <= -10.0:
+            if vix_val >= 20.5 or vix_chg_sz <= -8.0:
                 lots = 1
-            elif vix_val >= 18.5 or vix_chg_sz <= -7.0:
+            elif vix_val >= 18.0 or vix_chg_sz <= -5.5:
                 lots = max(1, lots // 2)
             est_px = q_ask if q_ask > 0 else float((q_tick or {}).get("ltp") or 0.0)
             ref_quotes = decision.get("_ref_opt_quotes") or {}
@@ -1145,7 +1327,11 @@ class RiskManager:
                         "INSUFFICIENT_CAPITAL",
                         f"Capital Guard: 1 lot of {symbol} (~₹{est_px * base_lot:.0f}) exceeds available balance ₹{avail_capital:.0f}.",
                     )
-                lots = min(lots, max_affordable_lots)
+                # Cap lot count by per-trade Rupee risk budget (~45% of daily loss limit)
+                est_sl_pts = self.compute_dynamic_sl_distance(est_px, 0.60, 20.0, tight_mode=bool(is_expiry_dte))
+                per_lot_risk = max(1.0, est_sl_pts * base_lot)
+                risk_cap_lots = max(1, int((self.max_daily_loss * 0.50) / per_lot_risk))
+                lots = min(lots, max_affordable_lots, risk_cap_lots)
 
             decision["lots"] = lots
             qty = lots * base_lot
@@ -1342,8 +1528,14 @@ class RiskManager:
                             self.post_trade_cooldown_seconds = 300.0 if trade_pnl < 0 else 180.0
                             self.cooldown_source = "POST_EXIT_BUFFER"
                     else:
-                        self.post_trade_cooldown_seconds = 300.0 if trade_pnl < 0 else 180.0
-                        self.cooldown_source = "POST_EXIT_BUFFER"
+                        is_thesis_inv = "thesis invalidation" in str(reason or "").lower()
+                        if is_thesis_inv:
+                            # Short flip-ready cooldown (60s) after thesis invalidation so a confirmed reversal is not missed!
+                            self.post_trade_cooldown_seconds = self.min_anti_churn_seconds
+                            self.cooldown_source = "REVERSAL_FLIP_READY"
+                        else:
+                            self.post_trade_cooldown_seconds = 300.0 if trade_pnl < 0 else 180.0
+                            self.cooldown_source = "POST_EXIT_BUFFER"
                     self.last_exit_meta = {
                         "symbol": symbol,
                         "pnl": round(trade_pnl, 2),
@@ -1436,6 +1628,7 @@ class RiskManager:
         """
         st = decision.get("_short_term")
         qi = decision.get("_quant_intel")
+        qsig = decision.get("_quant_signal")
         of = decision.get("_orderflow")
         if not isinstance(st, dict) or not st or not isinstance(qi, dict):
             state_doc = await redis_db.get_json("FULL_MARKET_STATE") or {}
@@ -1444,6 +1637,8 @@ class RiskManager:
                 st = ((state_doc.get("indices") or {}).get(idx_key) or {}).get("short_term") or {}
             if not isinstance(qi, dict) or not qi:
                 qi = state_doc.get("quant_intel") or {}
+            if not isinstance(qsig, dict) or not qsig:
+                qsig = state_doc.get("quant_signal_banknifty" if idx_key == "BANKNIFTY" else "quant_signal") or {}
             if not isinstance(of, dict) or not of:
                 of = state_doc.get("orderflow") or {}
         if not st:
@@ -1454,6 +1649,13 @@ class RiskManager:
         is_put = act_u == "ENTER_PUT" or sym_u.endswith("PE")
         is_call = act_u == "ENTER_CALL" or sym_u.endswith("CE")
 
+        # Automated Macro-Event Calendar & Flash-Shock Candle Embargo (RBI MPC, Budget, 3.2*ATR shock bars)
+        if isinstance(qi, dict) and bool(qi.get("macro_embargo_active")):
+            return str(qi.get("macro_embargo_reason") or "MACRO_EVENT_EMBARGO")
+        macro_emb_d = decision.get("_macro_embargo")
+        if isinstance(macro_emb_d, dict) and bool(macro_emb_d.get("embargo_active")):
+            return str(macro_emb_d.get("reason") or "MACRO_EVENT_EMBARGO")
+
         if is_put and bool(st.get("late_put_chase")):
             return "ANTI_LATE_CHASE:PUT_AT_EXHAUSTION"
         if is_call and bool(st.get("late_call_chase")):
@@ -1463,19 +1665,6 @@ class RiskManager:
         mom_15m_signed = float(st.get("momentum_15m_pts") or 0.0)
         mom_5m = abs(mom_5m_signed)
         mom_15m = abs(mom_15m_signed)
-        if is_scalp_setup:
-            if st.get("short_term_regime") == "RANGE_CHOP" and mom_5m < 15.0 and mom_15m < 25.0:
-                return "SCALP_LOW_VELOCITY"
-
-        runway = float(st.get("runway_to_vwap_pts") or 0.0)
-        # Positive runway >= 35 means spot is >= 35 pts BELOW VWAP (counter-trend for CALL)
-        # Negative runway <= -35 means spot is >= 35 pts ABOVE VWAP (counter-trend for PUT)
-        is_counter_vwap = (is_call and runway >= 35.0) or (is_put and runway <= -35.0)
-        if (is_scalp_setup or is_counter_vwap) and st.get("momentum_15m_pts") is not None:
-            if is_call and (mom_5m_signed < 15.0 or mom_15m_signed < 0.0):
-                return "COUNTER_TREND_UNCONFIRMED:CALL_NEG_15M"
-            if is_put and (mom_5m_signed > -15.0 or mom_15m_signed > 0.0):
-                return "COUNTER_TREND_UNCONFIRMED:PUT_POS_15M"
 
         summary = ((decision.get("factor_audit") or {}).get("summary_metrics") or {})
         total_eval = int(summary.get("total_factors_evaluated") or 0)
@@ -1483,14 +1672,60 @@ class RiskManager:
         dom_bias = str(summary.get("dominant_bias") or "").upper()
         entry_conf = float(decision.get("entry_confidence") if decision.get("entry_confidence") is not None else (decision.get("confidence") or 0.0))
 
-        # Block counter-gap-fill fades without strong multi-factor + 15m velocity + CVD confirmation
         gap_type = str(st.get("gap_type") or qi.get("gap_type") or "")
         orb_state = str(st.get("orb_state") or qi.get("orb_state") or "")
         is_bn = "BANK" in (symbol + str(decision.get("instrument") or "")).upper()
         idx_scale_v = 2.5 if is_bn else 1.0
         cvd_key = "delta_banknifty_cvd_1m" if is_bn else "delta_nifty_cvd_1m"
+        cvd_3m_key = "delta_banknifty_cvd_3m" if is_bn else "delta_nifty_cvd_3m"
         has_cvd = isinstance(of, dict) and (cvd_key in of)
-        dcvd = int((of or {}).get(cvd_key) or 0)
+        dcvd_1m = int((of or {}).get(cvd_key) or 0)
+        dcvd_3m = (of or {}).get(cvd_3m_key)
+        dcvd = int(round(0.55 * dcvd_1m + 0.45 * (float(dcvd_3m) / 3.0))) if dcvd_3m is not None else dcvd_1m
+
+        # Pre-evaluate verified Squeeze & Reversal-Fade flags BEFORE day-anchored scorecard/ORB/EMA gates
+        # so confirmed top/bottom reversals are NEVER dead-code-blocked by stale morning bias!
+        squeeze_unwind_ok = self.is_verified_squeeze_breakout(
+            is_call=is_call,
+            is_put=is_put,
+            orb_state=orb_state,
+            mom_5m_signed=mom_5m_signed,
+            mom_15m_signed=mom_15m_signed,
+            dcvd=dcvd,
+            has_cvd=has_cvd,
+            qi=qi,
+            entry_conf=entry_conf,
+            net_align=net_align,
+            total_eval=total_eval,
+            idx_scale_v=idx_scale_v,
+        )
+        mean_rev_fade_ok = self.is_verified_mean_reversion_fade(
+            is_call=is_call,
+            is_put=is_put,
+            orb_state=orb_state,
+            st=st,
+            qi=qi,
+            mom_5m_signed=mom_5m_signed,
+            mom_15m_signed=mom_15m_signed,
+            dcvd=dcvd,
+            has_cvd=has_cvd,
+            idx_scale_v=idx_scale_v,
+            qsig=qsig,
+        )
+
+        if is_scalp_setup and not mean_rev_fade_ok:
+            if st.get("short_term_regime") == "RANGE_CHOP" and mom_5m < 15.0 and mom_15m < 25.0:
+                return "SCALP_LOW_VELOCITY"
+
+        runway = float(st.get("runway_to_vwap_pts") or 0.0)
+        # Positive runway >= 35 means spot is >= 35 pts BELOW VWAP (counter-trend for CALL)
+        # Negative runway <= -35 means spot is >= 35 pts ABOVE VWAP (counter-trend for PUT)
+        is_counter_vwap = (is_call and runway >= 35.0) or (is_put and runway <= -35.0)
+        if not mean_rev_fade_ok and (is_scalp_setup or is_counter_vwap) and st.get("momentum_15m_pts") is not None:
+            if is_call and (mom_5m_signed < 15.0 or mom_15m_signed < 0.0):
+                return "COUNTER_TREND_UNCONFIRMED:CALL_NEG_15M"
+            if is_put and (mom_5m_signed > -15.0 or mom_15m_signed > 0.0):
+                return "COUNTER_TREND_UNCONFIRMED:PUT_POS_15M"
 
         # Sniper Velocity Gate: demand aligned 5m & 15m directional impulse (no flat chop or dead-cat drift)
         if st.get("momentum_5m_pts") is not None and st.get("momentum_15m_pts") is not None:
@@ -1499,7 +1734,7 @@ class RiskManager:
             if is_put and (mom_5m_signed > (-5.0 * idx_scale_v) or mom_15m_signed > (-15.0 * idx_scale_v)):
                 return "SNIPER_WEAK_MOMENTUM:PUT_UNCONFIRMED"
 
-        # Institutional Orderflow (1m Futures CVD) confirmation when telemetry present
+        # Institutional Orderflow (1m/3m Futures CVD) confirmation when telemetry present
         if has_cvd:
             if is_call and dcvd < 1500:
                 return "SNIPER_CVD_UNCONFIRMED:CALL_NEGATIVE_TAPE"
@@ -1515,13 +1750,13 @@ class RiskManager:
 
         # Block low-ADX sideways chop unless high-velocity breakout OR confirmed V-reversal structure
         adx_val = st.get("adx14_5m")
-        if adx_val is not None and float(adx_val) < 20.0:
+        if adx_val is not None and float(adx_val) < 20.0 and not mean_rev_fade_ok:
             ema_c_adx = str(st.get("ema_cross_5m") or "").upper()
             mkt_st_adx = str(st.get("market_structure") or "").upper()
             v_rev_call = (
                 is_call
                 and ema_c_adx == "BULLISH"
-                and mkt_st_adx == "HH_HL_UPTREND"
+                and mkt_st_adx in ("HH_HL_UPTREND", "BULLISH_CHOCH")
                 and orb_state == "ABOVE_ORB_HIGH"
                 and mom_15m_signed >= (40.0 * idx_scale_v)
                 and mom_5m_signed >= (10.0 * idx_scale_v)
@@ -1530,7 +1765,7 @@ class RiskManager:
             v_rev_put = (
                 is_put
                 and ema_c_adx == "BEARISH"
-                and mkt_st_adx == "LH_LL_DOWNTREND"
+                and mkt_st_adx in ("LH_LL_DOWNTREND", "BEARISH_CHOCH")
                 and orb_state == "BELOW_ORB_LOW"
                 and mom_15m_signed <= (-40.0 * idx_scale_v)
                 and mom_5m_signed <= (-10.0 * idx_scale_v)
@@ -1560,7 +1795,7 @@ class RiskManager:
         if abs(mom_5m_signed) >= (55.0 * idx_scale_v):
             return "SNIPER_SPIKE_CHASE:WAIT_PULLBACK"
 
-        # Block option buying into Seller Pin/Wall Defense traps unless ADX >= 24 + explosive impulse confirms
+        # Block option buying into Seller Pin/Wall Defense traps unless ADX >= 24 + explosive impulse or verified reversal confirms
         gamma_reg = str(qi.get("gamma_regime") or "")
         pin_risk = str(qi.get("pin_risk") or "")
         mp_dist = float(qi.get("max_pain_dist_pts") or 0.0)
@@ -1572,25 +1807,26 @@ class RiskManager:
             and adx_ok_break
             and ((is_call and mom_5m_signed >= 30.0 * idx_scale_v) or (is_put and mom_5m_signed <= -30.0 * idx_scale_v))
         )
-        if gamma_reg == "LONG_GAMMA_PIN" and oi_bias == "STRADDLE_WRITING_PIN" and not strong_seller_override:
+        if gamma_reg == "LONG_GAMMA_PIN" and oi_bias == "STRADDLE_WRITING_PIN" and not strong_seller_override and not mean_rev_fade_ok:
             return "SELLER_WALL_TRAP:STRADDLE_PIN"
         if ((is_put and seller_trap == "HIGH_PUT_WRITER_FLOOR") or (is_call and seller_trap == "HIGH_CALL_WRITER_CAP")) and not strong_seller_override:
             return "SELLER_WALL_TRAP:WRITER_DEFENSE"
-        if gamma_reg == "LONG_GAMMA_PIN" and pin_risk in ("MODERATE", "HIGH"):
+        if gamma_reg == "LONG_GAMMA_PIN" and pin_risk in ("MODERATE", "HIGH") and not mean_rev_fade_ok:
             opposing_pin = (is_call and mp_dist > 10.0) or (is_put and mp_dist < -10.0)
             strong_breakout = entry_conf >= 92.0 and ((is_call and orb_state == "ABOVE_ORB_HIGH" and mom_15m_signed >= 35.0) or (is_put and orb_state == "BELOW_ORB_LOW" and mom_15m_signed <= -35.0))
             if opposing_pin and not strong_breakout:
                 return "GAMMA_PIN_HEADWIND:AGAINST_MAXPAIN"
 
         # Strict 32-Factor Alignment & Bias Guard when full scorecard evaluated
-        if total_eval >= 16:
+        # (Waived cleanly for verified top/bottom reversals whose real-time 5m/15m microstructure flipped ahead of yesterday-anchored day_change!)
+        if total_eval >= 16 and not mean_rev_fade_ok:
             if net_align < 74.0:
                 return "SNIPER_LOW_ALIGNMENT"
             if is_call and dom_bias != "BULLISH":
                 return "SCORECARD_BIAS_CONFLICT:NOT_BULLISH"
             if is_put and dom_bias != "BEARISH":
                 return "SCORECARD_BIAS_CONFLICT:NOT_BEARISH"
-        elif summary and entry_conf < 90.0:
+        elif summary and entry_conf < 90.0 and not mean_rev_fade_ok:
             if is_call and dom_bias == "BEARISH" and mom_15m_signed < 35.0:
                 return "SCORECARD_BIAS_CONFLICT:BEARISH_DOMINANT"
             if is_put and dom_bias == "BULLISH" and mom_15m_signed > -35.0:
@@ -1614,20 +1850,6 @@ class RiskManager:
                     vix_ltp_raw = vix_tick_ref.get("ltp")
         vix_chg_pct = float(vix_chg_raw or 0.0)
         vix_ltp_f = float(vix_ltp_raw or 0.0)
-        squeeze_unwind_ok = self.is_verified_squeeze_breakout(
-            is_call=is_call,
-            is_put=is_put,
-            orb_state=orb_state,
-            mom_5m_signed=mom_5m_signed,
-            mom_15m_signed=mom_15m_signed,
-            dcvd=dcvd,
-            has_cvd=has_cvd,
-            qi=qi,
-            entry_conf=entry_conf,
-            net_align=net_align,
-            total_eval=total_eval,
-            idx_scale_v=idx_scale_v,
-        )
         shield_veto = self.evaluate_high_precision_entry_shields(
             is_call=is_call,
             is_put=is_put,
@@ -1642,32 +1864,24 @@ class RiskManager:
             runway_to_vwap=st.get("runway_to_vwap_pts"),
             idx_scale_v=idx_scale_v,
             squeeze_ok=squeeze_unwind_ok,
+            counter_orb_reversion_ok=mean_rev_fade_ok,
         )
         if shield_veto:
             return shield_veto
 
-        # Counter-5m-EMA Structure Guard: block buying weak fakeout pops against the 5m EMA trend
-        ema_cross = str(st.get("ema_cross_5m") or "").upper()
-        if is_call and ema_cross == "BEARISH":
-            if not (mom_5m_signed >= (18.0 * idx_scale_v) and mom_15m_signed >= (26.0 * idx_scale_v) and (dcvd >= 3000 or not has_cvd)):
-                return "COUNTER_EMA_STRUCTURE:CALL_BELOW_EMA21"
-        if is_put and ema_cross == "BULLISH":
-            if not (mom_5m_signed <= (-18.0 * idx_scale_v) and mom_15m_signed <= (-26.0 * idx_scale_v) and (dcvd <= -3000 or not has_cvd)):
-                return "COUNTER_EMA_STRUCTURE:PUT_ABOVE_EMA21"
-
-        # Parabolic RSI / VWAP Exhaustion Guard: avoid chasing vertical blow-offs right into mean-reversion
-        # Wait-free exemption ONLY when institutional short-covering / writer capitulation confirms a live squeeze
-        rsi_val = st.get("rsi14_5m")
-        vwap_z = st.get("vwap_zscore")
-        if not squeeze_unwind_ok and rsi_val is not None:
-            rsi_f = float(rsi_val)
-            vwap_z_f = float(vwap_z) if vwap_z is not None else None
-            if is_call and rsi_f >= 76.0 and (vwap_z_f is None or vwap_z_f >= 1.8) and float(st.get("drop_from_30m_high_pts") or 0.0) <= (12.0 * idx_scale_v):
-                return "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_HIGH"
-            if is_put and rsi_f <= 24.0 and (vwap_z_f is None or vwap_z_f <= -1.8) and float(st.get("bounce_from_30m_low_pts") or 0.0) <= (12.0 * idx_scale_v):
-                return "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_LOW"
-
-        return None
+        return self.evaluate_extended_trend_and_flow_guards(
+            is_call=is_call,
+            is_put=is_put,
+            st=st,
+            qi=qi,
+            mom_5m_signed=mom_5m_signed,
+            mom_15m_signed=mom_15m_signed,
+            dcvd=dcvd,
+            has_cvd=has_cvd,
+            squeeze_unwind_ok=squeeze_unwind_ok,
+            mean_rev_fade_ok=mean_rev_fade_ok,
+            idx_scale_v=idx_scale_v,
+        )
 
     async def _is_symbol_expiry_dte(self, symbol: str, explicit_dte: Any = None) -> bool:
         """Checks if an option symbol is on its expiry day (DTE < 0.6)."""
@@ -1975,7 +2189,25 @@ class RiskManager:
                     hard_sl = max(hard_sl, be_floor)
 
                 profit_pts = float(pos["highest_price"]) - avg_price
-                be_trigger_pts = max(10.0, round(avg_price * 0.085, 2))
+                # Structure-aware runner protection: while live 5m EMA9 holds solidly in our favor,
+                # widen BE trigger from 8.5% -> 14% and trail room by 1.35x so trend winners pay 2R-3R
+                # instead of getting wicked out at +₹285 on normal 15-pt flags!
+                ema9_hold_runner = False
+                if full_state and st_block:
+                    idx_q_run = (full_state.get("indices") or {}).get(idx_key) or {}
+                    sp_run = float(idx_q_run.get("ltp") or 0.0)
+                    e9_run = st_block.get("ema9_5m")
+                    sc_run = 2.5 if is_bank else 1.0
+                    sym_u_run = symbol.upper()
+                    if sp_run > 0 and e9_run is not None:
+                        e9_f = float(e9_run)
+                        if sym_u_run.endswith("CE") and sp_run >= (e9_f + 3.0 * sc_run):
+                            ema9_hold_runner = True
+                        elif sym_u_run.endswith("PE") and sp_run <= (e9_f - 3.0 * sc_run):
+                            ema9_hold_runner = True
+
+                be_pct = 0.14 if ema9_hold_runner else 0.085
+                be_trigger_pts = max(14.0 if ema9_hold_runner else 10.0, round(avg_price * be_pct, 2))
                 if profit_pts >= be_trigger_pts and not pos.get("manual_override"):
                     prev_tsl_val = float(pos.get("trailing_sl") or 0.0)
                     locked_be = max(prev_tsl_val, be_floor)
@@ -2030,9 +2262,12 @@ class RiskManager:
                         "reason": f"Partial Target Scale-Out (+₹{ltp - avg_price:.1f}/pt profit locked)",
                     }
 
-                if profit_pts >= tsl_trigger_pts:
-                    trail_dist = float(pos.get("custom_trailing_offset") or tsl_trail_pts)
-                    pct_lock = round(avg_price + max(be_fee_pad, profit_pts * 0.48), 2)
+                eff_tsl_trig = round(tsl_trigger_pts * 1.25, 2) if ema9_hold_runner else tsl_trigger_pts
+                if profit_pts >= eff_tsl_trig:
+                    base_trail = float(pos.get("custom_trailing_offset") or tsl_trail_pts)
+                    trail_dist = round(base_trail * 1.30, 2) if (ema9_hold_runner and not pos.get("custom_trailing_offset")) else base_trail
+                    lock_ratio = 0.38 if ema9_hold_runner else 0.48
+                    pct_lock = round(avg_price + max(be_fee_pad, profit_pts * lock_ratio), 2)
                     trailing_sl = max(be_floor, round(float(pos["highest_price"]) - trail_dist, 2), pct_lock)
                     prev_tsl = float(pos.get("trailing_sl") or 0.0)
                     if prev_tsl > 0 and not pos.get("manual_override"):

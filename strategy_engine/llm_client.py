@@ -584,8 +584,40 @@ class LLMClient:
             total_eval = int(audit_sm.get("total_factors_evaluated") or 0)
             net_align_v = float(audit_sm.get("net_alignment_pct") or 0.0)
             dom_bias_v = str(audit_sm.get("dominant_bias") or "").upper()
+            micro_bias_v = str(audit_sm.get("micro_bias") or "").upper()
+            micro_align_v = float(audit_sm.get("micro_alignment_pct") or 0.0)
+            rev_det_v = str(audit_sm.get("reversal_detected") or "NONE").upper()
+            setup_u = str(decision.get("setup") or "").upper()
+
+            # Allow verified real-time top/bottom reversals & microstructure flips without waiting for
+            # yesterday-anchored full-day 32-factor scorecard bias to erase the morning's entire gain!
+            verified_reversal_bypass = (
+                (
+                    action == "ENTER_PUT"
+                    and (
+                        rev_det_v == "BEARISH_TOP_REVERSAL"
+                        or (
+                            (setup_u.startswith("REVERSAL_") or setup_u.startswith("SCALP_REJECTION"))
+                            and micro_bias_v == "BEARISH"
+                            and micro_align_v >= 68.0
+                        )
+                    )
+                )
+                or (
+                    action == "ENTER_CALL"
+                    and (
+                        rev_det_v == "BULLISH_BOTTOM_REVERSAL"
+                        or (
+                            (setup_u.startswith("REVERSAL_") or setup_u.startswith("SCALP_BOUNCE"))
+                            and micro_bias_v == "BULLISH"
+                            and micro_align_v >= 68.0
+                        )
+                    )
+                )
+            )
             bias_mismatch_32 = (
                 total_eval >= 16
+                and not verified_reversal_bypass
                 and (
                     net_align_v < 74.0
                     or (action == "ENTER_CALL" and dom_bias_v != "BULLISH")
@@ -784,7 +816,7 @@ class LLMClient:
         base_payload: Dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 1500,
+            "max_tokens": 550,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},

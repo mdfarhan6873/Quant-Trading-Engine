@@ -61,7 +61,10 @@ class LiveMarketPoller:
         self._upstox_backoff_until: float = 0.0
         self._nse_backoff_until: float = 0.0
         self._last_nse_indices_ts: float = 0.0
+        self._last_nse_ad_ts: float = 0.0
         self._last_nse_oc_ts: float = 0.0
+        self._last_upstox_quotes_ts: float = 0.0
+        self._upstox_opt_expiries: Dict[str, str] = {}
         self._last_offhours_http_ts: float = 0.0
         self._fut_bar_vols: Dict[str, Dict[int, int]] = {"NIFTY50": {}, "BANKNIFTY": {}}
         self._fut_vol_track: Dict[str, tuple[str, int]] = {}
@@ -81,15 +84,447 @@ class LiveMarketPoller:
         return self._nse_session
 
     async def _is_upstox_ws_fresh(self, redis_key: str, max_age_sec: float = 5.0) -> bool:
+        """True when ANY sub-second broker WebSocket stream (`upstox_ws` or paid `groww_ws`) updated recently."""
         try:
             existing = await redis_db.get_json(redis_key)
-            if existing and existing.get("source") == "upstox_ws":
+            if existing and existing.get("source") in ("upstox_ws", "groww_ws"):
                 ts = float(existing.get("timestamp", 0) or 0)
                 if (time.time() - ts) < max_age_sec:
                     return True
         except Exception:
             pass
         return False
+
+    async def _is_fast_broker_fresh(self, redis_key: str, max_age_sec: float = 8.0) -> bool:
+        """True when a sub-second/REST broker feed (Upstox WS/REST or Groww WS/Live) updated recently."""
+        try:
+            existing = await redis_db.get_json(redis_key)
+            if existing and existing.get("source") in ("upstox_ws", "groww_ws", "upstox_rest", "groww_live"):
+                ts = float(existing.get("timestamp", 0) or 0)
+                if (time.time() - ts) < max_age_sec:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _fetch_upstox_live_quotes_sync(
+        self,
+        cached_fut_keys: Optional[Dict[str, str]] = None,
+        open_opt_keys: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Single sub-500ms Upstox V2 market-quote batch for Indices + Futures (+ VWAP/OI/Vol)
+        and active Open Position options using read-only UPSTOX_DATA_TOKEN.
+        """
+        out: Dict[str, Any] = {}
+        token = (getattr(settings, "UPSTOX_DATA_TOKEN", "") or "").strip()
+        if not token or time.time() < self._upstox_backoff_until:
+            return out
+
+        key_to_internal: Dict[str, str] = {
+            "NSE_INDEX|Nifty 50": "INDEX:NIFTY50",
+            "NSE_INDEX|Nifty Bank": "INDEX:NIFTYBANK",
+            "NSE_INDEX|Nifty IT": "INDEX:NIFTYIT",
+            "NSE_INDEX|India VIX": "INDEX:INDIAVIX",
+        }
+        fut_keys = cached_fut_keys or {}
+        if fut_keys.get("NIFTY50"):
+            key_to_internal[str(fut_keys["NIFTY50"])] = "FUT:NIFTY:CURR"
+        if fut_keys.get("BANKNIFTY"):
+            key_to_internal[str(fut_keys["BANKNIFTY"])] = "FUT:BANKNIFTY:CURR"
+        for opt_sym, opt_ikey in (open_opt_keys or {}).items():
+            if opt_ikey:
+                key_to_internal[str(opt_ikey)] = str(opt_sym)
+
+        try:
+            r = httpx.get(
+                "https://api.upstox.com/v2/market-quote/quotes",
+                params={"instrument_key": ",".join(key_to_internal.keys())},
+                headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+                timeout=4.0,
+            )
+            if r.status_code == 429:
+                self._upstox_backoff_until = time.time() + 30.0
+                return out
+            if r.status_code != 200:
+                return out
+
+            now_ts = time.time()
+            for raw_k, qv in (r.json().get("data") or {}).items():
+                if not isinstance(qv, dict):
+                    continue
+                inst_tok = str(qv.get("instrument_token") or raw_k or "").strip()
+                internal_sym = key_to_internal.get(inst_tok)
+                if not internal_sym:
+                    continue
+                ltp = float(qv.get("last_price") or 0.0)
+                if ltp <= 0:
+                    continue
+                ohlc = qv.get("ohlc") or {}
+                ohlc_close = float(ohlc.get("close") or ltp)
+                net_chg_raw = qv.get("net_change")
+                if net_chg_raw is not None:
+                    chg = float(net_chg_raw)
+                    prev_close = round(ltp - chg, 2) if abs(ltp - chg) > 0 else ohlc_close
+                else:
+                    prev_close = ohlc_close
+                    chg = round(ltp - prev_close, 2)
+                pct = round((chg / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
+                vol = int(float(qv.get("volume") or 0))
+                oi = int(float(qv.get("oi") or 0))
+                avg_p = float(qv.get("average_price") or 0.0)
+                depth = qv.get("depth") or {}
+                buys = depth.get("buy") or []
+                sells = depth.get("sell") or []
+                best_bid = float(buys[0].get("price") or 0.0) if buys else 0.0
+                best_ask = float(sells[0].get("price") or 0.0) if sells else 0.0
+                tbq = int(float(qv.get("total_buy_quantity") or 0))
+                tsq = int(float(qv.get("total_sell_quantity") or 0))
+
+                tick: Dict[str, Any] = {
+                    "symbol": internal_sym,
+                    "ltp": round(ltp, 2),
+                    "open": round(float(ohlc.get("open") or ltp), 2),
+                    "high": round(float(ohlc.get("high") or ltp), 2),
+                    "low": round(float(ohlc.get("low") or ltp), 2),
+                    "close": round(prev_close, 2),
+                    "change": round(chg, 2),
+                    "pct_change": pct,
+                    "day_change": round(chg, 2),
+                    "day_change_pct": pct,
+                    "volume": vol,
+                    "oi": oi,
+                    "vwap": round(avg_p, 2) if avg_p > 0 else 0.0,
+                    "tbq": tbq,
+                    "tsq": tsq,
+                    "bid": best_bid,
+                    "ask": best_ask,
+                    "bid_ask_spread": round(max(0.0, best_ask - best_bid), 2) if (best_bid > 0 and best_ask > 0) else 0.0,
+                    "bid_ask": {
+                        "depth": (
+                            [{"bidP": best_bid, "bidQ": int(buys[0].get("quantity") or 0), "askP": best_ask, "askQ": int(sells[0].get("quantity") or 0)}]
+                            if (best_bid > 0 and best_ask > 0)
+                            else []
+                        )
+                    },
+                    "source": "upstox_rest",
+                    "timestamp": now_ts,
+                }
+                if internal_sym.startswith("FUT:") and tick["vwap"] <= 0:
+                    tick["vwap"] = round(ltp, 2)
+                out[internal_sym] = tick
+        except Exception as e:
+            logger.debug(f"Upstox REST batch quote notice: {e}")
+        return out
+
+    def _fetch_groww_indices_sync(self, existing_out: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Fast Groww index OHLC fallback (~300-600ms) for NIFTY50, BANKNIFTY, INDIAVIX."""
+        out: Dict[str, Any] = dict(existing_out or {})
+        missing = [
+            (g_sym, internal_sym)
+            for g_sym, internal_sym in (("NIFTY", "INDEX:NIFTY50"), ("BANKNIFTY", "INDEX:NIFTYBANK"), ("INDIAVIX", "INDEX:INDIAVIX"))
+            if internal_sym not in out
+        ]
+        if not missing:
+            return out
+        try:
+            from curl_cffi import requests as creq
+
+            for g_sym, internal_sym in missing:
+                rg = creq.get(
+                    f"https://groww.in/v1/api/stocks_data/v1/accord_points/exchange/NSE/segment/CASH/latest_indices_ohlc/{g_sym}",
+                    impersonate="chrome",
+                    timeout=3.5,
+                )
+                if rg.status_code == 200:
+                    d = rg.json()
+                    val = float(d.get("value", 0.0) or 0.0)
+                    if val > 0:
+                        out[internal_sym] = {
+                            "symbol": internal_sym,
+                            "ltp": round(val, 2),
+                            "open": round(float(d.get("open", val) or val), 2),
+                            "high": round(float(d.get("high", val) or val), 2),
+                            "low": round(float(d.get("low", val) or val), 2),
+                            "close": round(float(d.get("close", val) or val), 2),
+                            "change": round(float(d.get("dayChange", 0.0) or 0.0), 2),
+                            "pct_change": round(float(d.get("dayChangePerc", 0.0) or 0.0), 2),
+                            "volume": 0,
+                            "oi": 0,
+                            "vwap": 0.0,
+                            "bid_ask": {"depth": []},
+                            "source": "groww_live",
+                            "timestamp": time.time(),
+                        }
+        except Exception as e:
+            logger.debug(f"Groww index fallback notice: {e}")
+        return out
+
+    def _recalibrate_chain_greeks(
+        self,
+        options: List[Dict[str, Any]],
+        spot_price: float,
+        dte: float,
+    ) -> None:
+        """
+        Ensures put-call-parity-consistent Black-76 Greeks on live option chains.
+        NSE's 0-DTE IV uses 1 full calendar day & 10% rate, corrupting Delta by 2-3x,
+        Theta by 2.2x, IV skew, and GEX. On DTE < 0.9 or corrupted ATM skew, re-solve
+        cleanly from market mid/LTP against Synthetic Forward F = median(K + C - P).
+        """
+        if not options or spot_price <= 0:
+            return
+        strike_mids: Dict[float, Dict[str, float]] = {}
+        atm_ivs: Dict[str, list[float]] = {"CE": [], "PE": []}
+        step = 100.0 if spot_price > 40000 else 50.0
+        for opt in options:
+            sk = str(opt.get("strike_key") or "")
+            if len(sk) < 3:
+                continue
+            ot = sk[-2:]
+            try:
+                strike = float(sk[:-2])
+            except Exception:
+                continue
+            bid = float(opt.get("bid") or 0.0)
+            ask = float(opt.get("ask") or 0.0)
+            ltp = float(opt.get("ltp") or 0.0)
+            mid = round((bid + ask) * 0.5, 2) if (bid > 0 and ask > bid and (ask - bid) <= max(5.0, ltp * 0.12)) else ltp
+            if mid > 0:
+                strike_mids.setdefault(strike, {})[ot] = mid
+            if abs(strike - spot_price) <= step and float(opt.get("iv") or 0.0) > 0:
+                atm_ivs[ot].append(float(opt["iv"]))
+
+        syn_fwd = self.greeks.estimate_synthetic_forward(spot_price, strike_mids)
+        atm_ce_iv = (sum(atm_ivs["CE"]) / len(atm_ivs["CE"])) if atm_ivs["CE"] else 0.0
+        atm_pe_iv = (sum(atm_ivs["PE"]) / len(atm_ivs["PE"])) if atm_ivs["PE"] else 0.0
+        corrupted_skew = (atm_ce_iv > 0 and atm_pe_iv > 0 and abs(atm_ce_iv - atm_pe_iv) >= 2.8)
+        need_black76 = (dte < 0.9) or corrupted_skew
+        if not need_black76:
+            return
+
+        for opt in options:
+            sym = str(opt.get("symbol") or "")
+            bid = float(opt.get("bid") or 0.0)
+            ask = float(opt.get("ask") or 0.0)
+            ltp = float(opt.get("ltp") or 0.0)
+            px = round((bid + ask) * 0.5, 2) if (bid > 0 and ask > bid and (ask - bid) <= max(5.0, ltp * 0.12)) else ltp
+            if px <= 0:
+                continue
+            solved = self.greeks.solve_greeks_sync(
+                sym,
+                px,
+                spot_price,
+                dte,
+                provided_iv=float(opt.get("iv") or 0.0),
+                forward_price=syn_fwd,
+                prefer_market_iv=True,
+            )
+            if solved:
+                opt["iv"] = solved.get("iv", opt.get("iv", 0.0))
+                opt["delta"] = solved.get("delta", opt.get("delta", 0.0))
+                opt["gamma"] = solved.get("gamma", opt.get("gamma", 0.0))
+                opt["theta"] = solved.get("theta", opt.get("theta", 0.0))
+                opt["vega"] = solved.get("vega", opt.get("vega", 0.0))
+                opt["rho"] = solved.get("rho", opt.get("rho", 0.0))
+
+    def _fetch_upstox_option_chain_fast_sync(self, index_name: str, spot_price: float) -> Dict[str, Any]:
+        """Fetches real-time ATM +/- 6% Option Chain + native Greeks + prev_oi via Upstox REST (~490ms)."""
+        token = (getattr(settings, "UPSTOX_DATA_TOKEN", "") or "").strip()
+        lot_sz = int(self._lot_sizes.get(index_name) or (65 if index_name == "NIFTY" else 30))
+        result: Dict[str, Any] = {"options": [], "expiry": None, "lot_size": lot_sz, "spot": 0.0, "source": "upstox_rest"}
+        if not token or time.time() < self._upstox_backoff_until:
+            return result
+
+        inst_key = "NSE_INDEX|Nifty 50" if index_name == "NIFTY" else "NSE_INDEX|Nifty Bank"
+        today_str = datetime.datetime.now(self.tz).strftime("%Y-%m-%d")
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                exp = self._upstox_opt_expiries.get(index_name, "")
+                if not exp or exp < today_str:
+                    rc = client.get("https://api.upstox.com/v2/option/contract", headers=headers, params={"instrument_key": inst_key})
+                    if rc.status_code == 200:
+                        exps = sorted(
+                            {
+                                str(row.get("expiry"))
+                                for row in (rc.json().get("data") or [])
+                                if isinstance(row, dict) and row.get("expiry") and str(row.get("expiry")) >= today_str
+                            }
+                        )
+                        if exps:
+                            exp = exps[0]
+                            self._upstox_opt_expiries[index_name] = exp
+                if not exp:
+                    return result
+
+                r_oc = client.get(
+                    "https://api.upstox.com/v2/option/chain",
+                    headers=headers,
+                    params={"instrument_key": inst_key, "expiry_date": exp},
+                )
+                if r_oc.status_code == 429:
+                    self._upstox_backoff_until = time.time() + 30.0
+                    return result
+                if r_oc.status_code != 200:
+                    return result
+
+                rows = r_oc.json().get("data") or []
+                if not rows:
+                    return result
+
+                result["expiry"] = exp
+                ref_spot = spot_price
+                for r0 in rows:
+                    if r0.get("underlying_spot_price"):
+                        ref_spot = float(r0["underlying_spot_price"])
+                        result["spot"] = ref_spot
+                        break
+                step = 50 if index_name == "NIFTY" else 100
+                atm = int(round((ref_spot or 25850) / step)) * step
+                min_s = (ref_spot * 0.94) if ref_spot > 0 else (atm - 20 * step)
+                max_s = (ref_spot * 1.06) if ref_spot > 0 else (atm + 20 * step)
+                dte = self.greeks.compute_dte_from_date(exp)
+                now_ts = time.time()
+
+                for row in rows:
+                    strike = float(row.get("strike_price") or 0.0)
+                    if strike < min_s or strike > max_s:
+                        continue
+                    for leg_field, opt_type in (("call_options", "CE"), ("put_options", "PE")):
+                        leg = row.get(leg_field)
+                        if not isinstance(leg, dict):
+                            continue
+                        md = leg.get("market_data") or {}
+                        gk = leg.get("option_greeks") or {}
+                        ltp = float(md.get("ltp") or 0.0)
+                        oi = int(float(md.get("oi") or 0))
+                        prev_oi = int(float(md.get("prev_oi") or 0))
+                        bid_p = float(md.get("bid_price") or 0.0)
+                        ask_p = float(md.get("ask_price") or 0.0)
+                        bid_q = int(float(md.get("bid_qty") or 0))
+                        ask_q = int(float(md.get("ask_qty") or 0))
+                        spread = round(max(0.0, ask_p - bid_p), 2) if (bid_p > 0 and ask_p > 0) else 0.0
+                        sym = f"OPT:{index_name}:{int(strike)}{opt_type}"
+
+                        iv_v = round(float(gk.get("iv") or 0.0), 2)
+                        dl_v = round(float(gk.get("delta") or 0.0), 4)
+                        gm_v = round(float(gk.get("gamma") or 0.0), 5)
+                        th_v = round(float(gk.get("theta") or 0.0), 2)
+                        vg_v = round(float(gk.get("vega") or 0.0), 2)
+                        if ltp > 0 and iv_v <= 0:
+                            solved = self.greeks.solve_greeks_sync(sym, ltp, ref_spot or 25850, dte, 0.0)
+                            iv_v, dl_v, gm_v, th_v, vg_v = (
+                                solved.get("iv", 0.0),
+                                solved.get("delta", 0.0),
+                                solved.get("gamma", 0.0),
+                                solved.get("theta", 0.0),
+                                solved.get("vega", 0.0),
+                            )
+
+                        result["options"].append({
+                            "symbol": sym,
+                            "strike_key": f"{int(strike)}{opt_type}",
+                            "ltp": round(ltp, 2),
+                            "volume": int(float(md.get("volume") or 0)),
+                            "oi": oi,
+                            "prev_oi": prev_oi,
+                            "delta_oi": oi - prev_oi,
+                            "iv": iv_v,
+                            "delta": dl_v,
+                            "gamma": gm_v,
+                            "theta": th_v,
+                            "vega": vg_v,
+                            "rho": round(float(gk.get("rho") or 0.0), 2),
+                            "bid": bid_p,
+                            "ask": ask_p,
+                            "bid_qty": bid_q,
+                            "ask_qty": ask_q,
+                            "tbq": bid_q,
+                            "tsq": ask_q,
+                            "bid_ask_spread": spread,
+                            "bid_ask": {"depth": [{"bidP": bid_p, "bidQ": bid_q, "askP": ask_p, "askQ": ask_q}]},
+                            "expiry_date": exp,
+                            "oi_unit": "shares",
+                            "source": "upstox_rest",
+                            "timestamp": now_ts,
+                        })
+                self._recalibrate_chain_greeks(result["options"], ref_spot or spot_price, dte)
+        except Exception as e:
+            logger.debug(f"Upstox fast OC notice ({index_name}): {e}")
+        return result
+
+    def _fetch_groww_option_chain_sync(self, index_name: str, spot_price: float) -> Dict[str, Any]:
+        """Fast real-time Groww Option Chain fallback (~490ms) matching live Groww terminal prices."""
+        lot_sz = int(self._lot_sizes.get(index_name) or (65 if index_name == "NIFTY" else 30))
+        result: Dict[str, Any] = {"options": [], "expiry": None, "lot_size": lot_sz, "source": "groww_live"}
+        slug = "nifty" if index_name == "NIFTY" else "nifty-bank"
+        try:
+            r = httpx.get(f"https://groww.in/v1/api/option_chain_service/v1/option_chain/{slug}", timeout=4.5)
+            if r.status_code != 200:
+                return result
+            oc = (r.json() or {}).get("optionChain") or {}
+            exp_dto = oc.get("expiryDetailsDto") or {}
+            exp = str(exp_dto.get("currentExpiry") or "")
+            if exp_dto.get("expiryLotSize"):
+                lot_sz = int(exp_dto["expiryLotSize"])
+                result["lot_size"] = lot_sz
+            rows = oc.get("optionChains") or []
+            if not rows:
+                return result
+            result["expiry"] = exp or None
+            step = 50 if index_name == "NIFTY" else 100
+            atm = int(round((spot_price or 25850) / step)) * step
+            min_s = (spot_price * 0.94) if spot_price > 0 else (atm - 20 * step)
+            max_s = (spot_price * 1.06) if spot_price > 0 else (atm + 20 * step)
+            dte = self.greeks.compute_dte_from_date(exp) if exp else 1.0
+            now_ts = time.time()
+
+            for row in rows:
+                strike = float((row.get("strikePrice") or 0) / 100.0)
+                if strike < min_s or strike > max_s:
+                    continue
+                for leg_field, opt_type in (("callOption", "CE"), ("putOption", "PE")):
+                    leg = row.get(leg_field)
+                    if not isinstance(leg, dict):
+                        continue
+                    ltp = float(leg.get("ltp") or 0.0)
+                    lot = int(leg.get("marketLot") or lot_sz)
+                    oi = int(float(leg.get("openInterest") or 0)) * lot
+                    prev_oi = int(float(leg.get("prevOpenInterest") or 0)) * lot
+                    sym = f"OPT:{index_name}:{int(strike)}{opt_type}"
+                    solved = self.greeks.solve_greeks_sync(sym, ltp, spot_price or 25850, dte, 0.0) if ltp > 0 else {}
+                    result["options"].append({
+                        "symbol": sym,
+                        "strike_key": f"{int(strike)}{opt_type}",
+                        "ltp": round(ltp, 2),
+                        "volume": int(float(leg.get("volume") or 0)),
+                        "oi": oi,
+                        "prev_oi": prev_oi,
+                        "delta_oi": oi - prev_oi,
+                        "iv": solved.get("iv", 0.0),
+                        "delta": solved.get("delta", 0.0),
+                        "gamma": solved.get("gamma", 0.0),
+                        "theta": solved.get("theta", 0.0),
+                        "vega": solved.get("vega", 0.0),
+                        "rho": solved.get("rho", 0.0),
+                        "bid": round(ltp, 2),
+                        "ask": round(ltp, 2),
+                        "bid_qty": 0,
+                        "ask_qty": 0,
+                        "tbq": int(float(leg.get("totalBuyQty") or 0)),
+                        "tsq": int(float(leg.get("totalSellQty") or 0)),
+                        "bid_ask_spread": 0.0,
+                        "bid_ask": {"depth": []},
+                        "expiry_date": exp,
+                        "oi_unit": "shares",
+                        "source": "groww_live",
+                        "timestamp": now_ts,
+                    })
+            self._recalibrate_chain_greeks(result["options"], spot_price, dte)
+        except Exception as e:
+            logger.debug(f"Groww fast OC notice ({index_name}): {e}")
+        return result
 
     def _fetch_nse_indices_sync(self) -> Dict[str, Any]:
         """Fetches exact NIFTY 50, NIFTY BANK, NIFTY IT, and INDIA VIX from NSE allIndices."""
@@ -345,6 +780,7 @@ class LiveMarketPoller:
                                 "source": "nse_official",
                                 "timestamp": time.time(),
                             })
+                    self._recalibrate_chain_greeks(result["options"], spot_price or 25850.0, dte)
         except Exception as e:
             logger.warning(f"NSE derivatives fetch error ({index_name}): {e}")
         return result
@@ -716,6 +1152,7 @@ class LiveMarketPoller:
         iv_lower: str,
         req_days: int,
         time_fmt: str,
+        max_bars: int = 2500,
     ) -> List[Dict[str, Any]]:
         """Fetches authoritative exchange OHLC candles via Upstox V3 with historical tail caching & 429 guard."""
         token = getattr(settings, "UPSTOX_DATA_TOKEN", "")
@@ -834,8 +1271,8 @@ class LiveMarketPoller:
         ordered = [by_ts[k] for k in sorted(by_ts.keys())]
         if req_days <= 5 and iv_lower == "1m":
             return ordered[-380:]
-        if len(ordered) > 2500:
-            return ordered[-2500:]
+        if max_bars > 0 and len(ordered) > max_bars:
+            return ordered[-max_bars:]
         return ordered
 
     def _fetch_real_candles_sync(
@@ -843,6 +1280,7 @@ class LiveMarketPoller:
         symbol_key: str,
         interval: Any = "1m",
         range_str: str = "1D",
+        max_bars: int = 2500,
     ) -> List[Dict[str, Any]]:
         """
         Fetches real OHLC candles across intraday (1m..1h) and long-term (1d/1wk across 1M..MAX):
@@ -896,7 +1334,7 @@ class LiveMarketPoller:
         req_days = range_days_map[r_upper]
 
         # 1. Try Upstox V3 Historical/Intraday Candles first
-        upstox_candles = self._fetch_upstox_candles_sync(norm_key, iv_lower, req_days, time_fmt)
+        upstox_candles = self._fetch_upstox_candles_sync(norm_key, iv_lower, req_days, time_fmt, max_bars=max_bars)
         if upstox_candles:
             return upstox_candles
 
@@ -1102,9 +1540,26 @@ class LiveMarketPoller:
             dv = fut_vol - int(prev_f.get("volume") or fut_vol)
             if 0 < dv <= 2500000:
                 base_cvd = int(cvd_doc.get("cvd", self._cvd_state[metric_key])) if is_today else 0
-                direction = 1 if fut_ltp > float(prev_f["ltp"]) else (-1 if fut_ltp < float(prev_f["ltp"]) else 0)
-                if direction != 0 or not is_today:
-                    self._cvd_state[metric_key] = base_cvd + (direction * dv)
+                px_diff = fut_ltp - float(prev_f["ltp"])
+                if fut_src == "upstox_ws":
+                    # Sub-second WS tick: exact Lee-Ready / tick rule
+                    b_bid = float(fut_doc.get("bid") or 0.0)
+                    b_ask = float(fut_doc.get("ask") or 0.0)
+                    if b_ask > b_bid > 0 and fut_ltp >= b_ask:
+                        signed_vol = dv
+                    elif b_ask > b_bid > 0 and fut_ltp <= b_bid:
+                        signed_vol = -dv
+                    else:
+                        signed_vol = dv if px_diff > 0 else (-dv if px_diff < 0 else 0)
+                else:
+                    # Coarse REST snapshot (1.5s-15s batch): Bulk Volume Classification (BVC)
+                    # Scales signed delta smoothly by price impulse so a ₹0.25 tick jitter on 30k volume
+                    # never invents a fake -30,000 sell spike on an up-trending minute!
+                    norm_step = max(3.5, fut_ltp * 0.00022)
+                    bvc_frac = max(-1.0, min(1.0, px_diff / norm_step))
+                    signed_vol = int(round(dv * bvc_frac))
+                if signed_vol != 0 or not is_today:
+                    self._cvd_state[metric_key] = base_cvd + signed_vol
                     await redis_db.set_json(
                         f"METRIC:CVD:{metric_key}",
                         {"cvd": int(self._cvd_state[metric_key]), "date": today_iso, "updated_at": now_ts},
@@ -1148,40 +1603,117 @@ class LiveMarketPoller:
             self._is_upstox_ws_fresh("LTP:FUT:NIFTY:CURR", max_age_sec=10.0),
         )
         nse_ready = now_ts >= self._nse_backoff_until
-        indices_interval = 12.0 if ws_nifty_fresh else 3.0
-        oc_interval = 20.0 if (ws_nifty_fresh and ws_fut_fresh) else 4.0
+        quotes_interval = 10.0 if ws_nifty_fresh else 1.5
+        oc_interval = 15.0 if (ws_nifty_fresh and ws_fut_fresh) else 2.5
+        nse_ad_interval = 15.0
         if not is_active_win:
             self._last_offhours_http_ts = now_ts
 
-        # 1. Indices + VIX + Official 50-stock A/D Ratio (throttled cleanly when Upstox WS is live)
+        # Gather mapped futures & open-position option keys for 1.5s Upstox batch REST quotes
+        fut_keys_doc, opt_keys_doc, paper_pos_doc, live_pos_doc = await asyncio.gather(
+            redis_db.get_json("SYSTEM:FUT_KEYS"),
+            redis_db.get_json("SYSTEM:OPT_KEYS"),
+            redis_db.get_json("PAPER_POSITIONS"),
+            redis_db.get_json("LIVE_POSITIONS"),
+        )
+        open_opt_keys: Dict[str, str] = {}
+        if isinstance(opt_keys_doc, dict):
+            for p_book in (paper_pos_doc, live_pos_doc):
+                if isinstance(p_book, dict):
+                    for sym_k, p_val in p_book.items():
+                        if abs(int((p_val or {}).get("net_qty", (p_val or {}).get("qty", 0)) or 0)) > 0 and sym_k in opt_keys_doc:
+                            open_opt_keys[sym_k] = opt_keys_doc[sym_k]
+
+        today_ist = datetime.datetime.now(self.tz).date()
+        today_iso = today_ist.isoformat()
+        if getattr(self, "_cvd_date", "") != today_iso:
+            self._cvd_date = today_iso
+            self._cvd_state = {"NIFTY50": 0, "BANKNIFTY": 0}
+            self._prev_fut_state.clear()
+
+        # 1. Fast Real-Time Batch Quotes (Priority: Upstox REST ~450ms -> Groww OHLC -> NSE AD/fallback)
         indices: Dict[str, Any] = {}
-        if nse_ready and (now_ts - self._last_nse_indices_ts) >= indices_interval:
-            indices = await asyncio.to_thread(self._fetch_nse_indices_sync)
-            self._last_nse_indices_ts = now_ts
-            for internal_sym, data in indices.items():
+        if (now_ts - self._last_upstox_quotes_ts) >= quotes_interval:
+            self._last_upstox_quotes_ts = now_ts
+            up_quotes = await asyncio.to_thread(
+                self._fetch_upstox_live_quotes_sync,
+                fut_keys_doc if isinstance(fut_keys_doc, dict) else {},
+                open_opt_keys,
+            )
+            if len([k for k in up_quotes if k.startswith("INDEX:")]) < 3:
+                up_quotes = await asyncio.to_thread(self._fetch_groww_indices_sync, up_quotes)
+
+            for internal_sym, tick_q in up_quotes.items():
+                redis_key = f"LTP:{internal_sym}"
+                if internal_sym.startswith("INDEX:"):
+                    indices[internal_sym] = tick_q
+                    if not await self._is_upstox_ws_fresh(redis_key):
+                        await redis_db.set_json(redis_key, tick_q)
+                elif internal_sym.startswith("FUT:"):
+                    metric_key = "NIFTY50" if internal_sym == "FUT:NIFTY:CURR" else "BANKNIFTY"
+                    if not await self._is_upstox_ws_fresh(redis_key):
+                        existing_f = await redis_db.get_json(redis_key) or {}
+                        for keep_k in ("expiry_date",):
+                            if existing_f.get(keep_k) and not tick_q.get(keep_k):
+                                tick_q[keep_k] = existing_f[keep_k]
+                        await redis_db.set_json(redis_key, tick_q)
+                        if tick_q.get("vwap", 0) > 0:
+                            await redis_db.set_json(
+                                f"METRIC:VWAP:{metric_key}",
+                                {"vwap": tick_q["vwap"], "date": today_iso, "updated_at": now_ts},
+                            )
+                        await self._advance_fut_cvd(metric_key, tick_q, today_iso, now_ts, require_stale=False)
+                elif internal_sym.startswith("OPT:"):
+                    if not await self._is_upstox_ws_fresh(redis_key):
+                        existing_o = await redis_db.get_json(redis_key) or {}
+                        merged_o = dict(existing_o)
+                        merged_o.update({
+                            "symbol": internal_sym,
+                            "ltp": tick_q["ltp"],
+                            "volume": tick_q["volume"] or existing_o.get("volume", 0),
+                            "oi": tick_q["oi"] or existing_o.get("oi", 0),
+                            "tbq": tick_q["tbq"] or existing_o.get("tbq", 0),
+                            "tsq": tick_q["tsq"] or existing_o.get("tsq", 0),
+                            "bid": tick_q["bid"] or existing_o.get("bid", 0.0),
+                            "ask": tick_q["ask"] or existing_o.get("ask", 0.0),
+                            "bid_ask_spread": tick_q["bid_ask_spread"] if tick_q.get("bid") else existing_o.get("bid_ask_spread", 0.0),
+                            "bid_ask": tick_q["bid_ask"] if (tick_q.get("bid_ask") or {}).get("depth") else existing_o.get("bid_ask", {"depth": []}),
+                            "source": tick_q["source"],
+                            "timestamp": now_ts,
+                        })
+                        if merged_o.get("oi", 0) > 0 and merged_o.get("prev_oi", 0) > 0:
+                            merged_o["delta_oi"] = int(merged_o["oi"]) - int(merged_o["prev_oi"])
+                        await redis_db.set_json(redis_key, merged_o, expire=7200)
+
+        # Fetch NSE Official allIndices every 15s for 50-stock A/D ratio (& only write index LTP if Upstox/Groww stale)
+        if nse_ready and (now_ts - self._last_nse_ad_ts) >= nse_ad_interval:
+            self._last_nse_ad_ts = now_ts
+            nse_ind = await asyncio.to_thread(self._fetch_nse_indices_sync)
+            n50_nse = nse_ind.get("INDEX:NIFTY50", {})
+            if n50_nse.get("advances") is not None and n50_nse.get("declines") is not None:
+                adv = int(n50_nse["advances"])
+                dec = int(n50_nse["declines"])
+                if adv + dec > 0:
+                    await redis_db.set_json(
+                        "METRIC:AD_RATIO",
+                        {
+                            "advances": adv,
+                            "declines": dec,
+                            "unchanged": int(n50_nse.get("unchanged", 0)),
+                            "ratio": round(adv / max(dec, 1), 2),
+                            "source": "nse_official",
+                            "updated_at": now_ts,
+                        },
+                    )
+            for internal_sym, data in nse_ind.items():
                 if not internal_sym.startswith("INDEX:"):
                     continue
                 redis_key = f"LTP:{internal_sym}"
-                if not await self._is_upstox_ws_fresh(redis_key):
+                if internal_sym not in indices and not await self._is_fast_broker_fresh(redis_key):
+                    indices[internal_sym] = data
                     await redis_db.set_json(redis_key, data)
 
         n50 = indices.get("INDEX:NIFTY50", {})
-        if n50.get("advances") is not None and n50.get("declines") is not None:
-            adv = int(n50["advances"])
-            dec = int(n50["declines"])
-            if adv + dec > 0:
-                await redis_db.set_json(
-                    "METRIC:AD_RATIO",
-                    {
-                        "advances": adv,
-                        "declines": dec,
-                        "unchanged": int(n50.get("unchanged", 0)),
-                        "ratio": round(adv / max(dec, 1), 2),
-                        "source": "nse_official",
-                        "updated_at": now_ts,
-                    },
-                )
-
         n_cached, bn_cached, vix_cached = await asyncio.gather(
             redis_db.get_json("LTP:INDEX:NIFTY50"),
             redis_db.get_json("LTP:INDEX:NIFTYBANK"),
@@ -1191,16 +1723,11 @@ class LiveMarketPoller:
         bank_spot = float((indices.get("INDEX:NIFTYBANK") or bn_cached or {}).get("ltp") or 0.0)
         vix_spot_val = float((indices.get("INDEX:INDIAVIX") or vix_cached or {}).get("ltp") or 0.0)
 
-        # 2. Futures + Option Chain + Vollib Greeks (throttled when Upstox WS is streaming cleanly)
-        today_ist = datetime.datetime.now(self.tz).date()
-        today_iso = today_ist.isoformat()
-        if getattr(self, "_cvd_date", "") != today_iso:
-            self._cvd_date = today_iso
-            self._cvd_state = {"NIFTY50": 0, "BANKNIFTY": 0}
-            self._prev_fut_state.clear()
-        if nse_ready and (now_ts - self._last_nse_oc_ts) >= oc_interval:
+        # 2. Fast Option Chain (Priority: Upstox /v2/option/chain ~490ms -> Groww OC ~490ms -> NSE OC V3 fallback)
+        if (now_ts - self._last_nse_oc_ts) >= oc_interval:
             self._last_nse_oc_ts = now_ts
-            for idx_name, spot_val in (("NIFTY", nifty_spot), ("BANKNIFTY", bank_spot)):
+
+            async def _fetch_fast_chain(idx_name: str, spot_val: float) -> Dict[str, Any]:
                 lot_redis = await redis_db.redis.get(f"SYSTEM:LOT:{idx_name}")
                 if lot_redis:
                     try:
@@ -1208,10 +1735,26 @@ class LiveMarketPoller:
                             self._lot_sizes[idx_name] = int(lot_redis)
                     except Exception:
                         pass
-                deriv = await asyncio.to_thread(self._fetch_nse_derivatives_sync, idx_name, spot_val)
+                res = await asyncio.to_thread(self._fetch_upstox_option_chain_fast_sync, idx_name, spot_val)
+                if not res.get("options"):
+                    res = await asyncio.to_thread(self._fetch_groww_option_chain_sync, idx_name, spot_val)
+                if not res.get("options") and nse_ready:
+                    res = await asyncio.to_thread(self._fetch_nse_derivatives_sync, idx_name, spot_val)
+                elif not await self._is_fast_broker_fresh(f"LTP:FUT:{idx_name}:CURR", max_age_sec=8.0) and nse_ready:
+                    # Backfill missing Futures metadata if Upstox FUT key not yet mapped
+                    nse_d = await asyncio.to_thread(self._fetch_nse_derivatives_sync, idx_name, spot_val)
+                    if nse_d.get("futures"):
+                        res["futures"] = nse_d["futures"]
+                return res
+
+            deriv_n, deriv_bn = await asyncio.gather(
+                _fetch_fast_chain("NIFTY", nifty_spot),
+                _fetch_fast_chain("BANKNIFTY", bank_spot),
+            )
+            for idx_name, deriv in (("NIFTY", deriv_n), ("BANKNIFTY", deriv_bn)):
                 if deriv.get("expiry") and self._parse_nse_expiry(deriv["expiry"]) >= today_ist:
                     await redis_db.set_json(f"SYSTEM:EXPIRY:{idx_name}", {"expiry_date": deriv["expiry"]})
-                await redis_db.redis.set(f"SYSTEM:LOT:{idx_name}", str(deriv.get("lot_size", 65)))
+                await redis_db.redis.set(f"SYSTEM:LOT:{idx_name}", str(deriv.get("lot_size", 65 if idx_name == "NIFTY" else 30)))
 
                 metric_key = "NIFTY50" if idx_name == "NIFTY" else "BANKNIFTY"
 
@@ -1220,7 +1763,7 @@ class LiveMarketPoller:
                     if fut.get("expiry_date") and self._parse_nse_expiry(fut["expiry_date"]) >= today_ist:
                         await redis_db.set_json(f"SYSTEM:FUT_EXPIRY:{idx_name}", {"expiry_date": fut["expiry_date"]})
                     fut_key = f"LTP:{fut['symbol']}"
-                    if not await self._is_upstox_ws_fresh(fut_key):
+                    if not await self._is_fast_broker_fresh(fut_key):
                         await redis_db.set_json(fut_key, fut)
                         if fut.get("vwap", 0) > 0:
                             await redis_db.set_json(
@@ -1233,7 +1776,11 @@ class LiveMarketPoller:
                 if opts:
                     for opt in opts:
                         opt_key = f"LTP:{opt['symbol']}"
-                        if not await self._is_upstox_ws_fresh(opt_key):
+                        opt_src = opt.get("source", "nse_official")
+                        skip_write = await self._is_upstox_ws_fresh(opt_key)
+                        if not skip_write and opt_src == "nse_official":
+                            skip_write = await self._is_fast_broker_fresh(opt_key)
+                        if not skip_write:
                             await redis_db.set_json(opt_key, opt, expire=7200)
                             await redis_db.set_json(
                                 f"GREEKS:{opt['symbol']}",
@@ -1244,7 +1791,7 @@ class LiveMarketPoller:
                                     "theta": opt["theta"],
                                     "vega": opt["vega"],
                                     "rho": opt["rho"],
-                                    "source": "nse_vollib",
+                                    "source": "upstox_chain" if opt_src == "upstox_rest" else ("groww_vollib" if opt_src == "groww_live" else "nse_vollib"),
                                 },
                                 expire=7200,
                             )
@@ -1326,8 +1873,8 @@ class LiveMarketPoller:
                         await redis_db.set_json(eq_key, hw_tick)
                         await redis_db.set_json(f"METRIC:IMBALANCE:EQ:{sym}", {"ratio": hw_tick["imbalance"]})
 
-        # 4. Real 1-Minute Intraday Candles (single fast /intraday call every 5s in live hours for fresh ORB/RSI/momentum)
-        candle_interval = 5.0 if is_active_win else 30.0
+        # 4. Real 1-Minute Intraday Candles (single fast /intraday call every 4s in live hours)
+        candle_interval = 4.0 if is_active_win else 30.0
         if (time.time() - self._last_candles_ts) >= candle_interval:
             n_candles, bn_candles = await asyncio.gather(
                 asyncio.to_thread(self._fetch_real_candles_sync, "NIFTY50", 1),
@@ -1341,10 +1888,20 @@ class LiveMarketPoller:
                 await redis_db.set_json("CHART:CANDLES:BANKNIFTY", {"candles": bn_candles, "updated_at": time.time()})
             self._last_candles_ts = time.time()
 
+        nifty_src_now = str((n50 or n_cached or {}).get("source") or "nse_official")
+        feed_banner = (
+            "UPSTOX_WS + UPSTOX_REST + GROWW"
+            if ws_nifty_fresh
+            else (
+                "UPSTOX_REST + GROWW + NSE_AD"
+                if nifty_src_now == "upstox_rest"
+                else ("GROWW_LIVE + NSE_AD" if nifty_src_now == "groww_live" else "NSE_OFFICIAL + GROWW + YAHOO")
+            )
+        )
         await redis_db.set_json(
             "SYSTEM:FEED_STATUS",
             {
-                "primary_feed": "UPSTOX_WS + NSE_OFFICIAL + GROWW" if ws_nifty_fresh else "NSE_OFFICIAL + GROWW + YAHOO",
+                "primary_feed": feed_banner,
                 "last_poll_ts": time.time(),
                 "nifty_ltp": nifty_spot,
                 "vix_ltp": vix_spot_val,
@@ -1352,7 +1909,7 @@ class LiveMarketPoller:
             },
         )
         logger.info(
-            f"Live Feed Synced [#{self._cycle_count}] -> NIFTY: {nifty_spot} | BANK: {bank_spot} | "
+            f"Live Feed Synced [#{self._cycle_count} | {nifty_src_now}] -> NIFTY: {nifty_spot} | BANK: {bank_spot} | "
             f"VIX: {vix_spot_val}"
         )
 
@@ -1360,7 +1917,7 @@ class LiveMarketPoller:
         from strategy_engine.state_builder import get_active_market_window_status
 
         self.is_running = True
-        logger.info("LiveMarketPoller started (Real-time Exchange & Groww Ingestion).")
+        logger.info("LiveMarketPoller started (Real-time Upstox REST + Groww + NSE Exchange Ingestion).")
         while self.is_running:
             t_cycle = time.time()
             try:
@@ -1369,7 +1926,7 @@ class LiveMarketPoller:
                 logger.error(f"LiveMarketPoller cycle failed: {e}")
             elapsed = time.time() - t_cycle
             is_active_win, secs_to_active = get_active_market_window_status()
-            sleep_s = max(0.3, 2.0 - elapsed) if is_active_win else min(60.0, max(2.0, secs_to_active))
+            sleep_s = max(0.25, 1.5 - elapsed) if is_active_win else min(60.0, max(2.0, secs_to_active))
             await asyncio.sleep(sleep_s)
 
     async def stop(self):

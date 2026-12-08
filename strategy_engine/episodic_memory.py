@@ -521,6 +521,10 @@ class QuantEpisodicMemoryRAG:
                 except (TypeError, ValueError):
                     pass
             is_strong_trend = nifty_chg_pct >= 0.60 and (ad_val <= 0.55 or ad_val >= 1.8)
+            mom5_abs = abs(float(st_meta.get("momentum_5m_pts") or 0.0))
+            mom15_abs = abs(float(st_meta.get("momentum_15m_pts") or 0.0))
+            adx_rag = float(st_meta.get("adx14_5m") or 0.0)
+            live_trend_thrust = (mom5_abs >= 20.0 or mom15_abs >= 35.0) and adx_rag >= 22.0
 
             for ep in episodes_to_compare:
                 regime_id = ep["regime_id"]
@@ -547,7 +551,10 @@ class QuantEpisodicMemoryRAG:
                 # 3. Suppress AFTERNOON_EXPIRY_SHORT_SQUEEZE on non-expiry (DTE > 1.2) or before 13:30 IST.
                 outside_lunch = now_hm < (11 * 60 + 30) or now_hm >= (13 * 60 + 45)
                 non_expiry = dte_opt is not None and float(dte_opt) > 1.2
-                if regime_id == "LUNCHTIME_SIDELINES_CHOP" and (is_strong_trend or outside_lunch or ("IMPULSE" in st_regime and gex_bil < 0)):
+                if regime_id == "OPENING_DRIVE_CONTINUATION" and (now_hm >= (10 * 60 + 30) or st_is_bear):
+                    # Never surface 09:15-10:00 morning BUY CALL directives during midday/bearish reversals
+                    match_pct = round(max(10.0, match_pct - 25.0), 1)
+                elif regime_id == "LUNCHTIME_SIDELINES_CHOP" and (outside_lunch or (is_strong_trend and live_trend_thrust)):
                     match_pct = round(max(10.0, match_pct - 25.0), 1)
                 elif regime_id == "EXPIRY_DAY_GAMMA_PIN":
                     escaped_pin = is_strong_trend or pin_break_pct >= 0.45 or gex_bil < 0
@@ -612,8 +619,16 @@ class QuantEpisodicMemoryRAG:
                     "quant_directive": ep_directive,
                 })
 
-            # Sort descending by similarity
-            scored_episodes.sort(key=lambda x: x["similarity_pct"], reverse=True)
+            # Sort statistically reliable regimes (canonical / N>=3) ahead of N=1/2 advisory anecdotes
+            # whenever a reliable regime matches cleanly (>=65%), preventing single-trade recency bias
+            # from hijacking matched_archetype!
+            scored_episodes.sort(
+                key=lambda x: (
+                    1 if (not x["advisory_only"] and x["similarity_pct"] >= 65.0) else 0,
+                    x["similarity_pct"],
+                ),
+                reverse=True,
+            )
             top_matches = scored_episodes[:top_k]
 
             best_match = top_matches[0] if top_matches else {}

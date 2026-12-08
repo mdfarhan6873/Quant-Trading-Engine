@@ -7,6 +7,7 @@ from core.logger import configure_root_logging
 from core.redis_client import redis_db
 from data_ingestion.daily_node import DailyDataNode
 from data_ingestion.greeks_engine import GreeksEngine
+from data_ingestion.groww_feed_node import GrowwFeedNode
 from data_ingestion.live_market_poller import LiveMarketPoller
 from data_ingestion.macro_node import MacroDataNode
 from data_ingestion.orderflow_engine import OrderflowEngine
@@ -32,6 +33,7 @@ async def main():
     greeks_engine = GreeksEngine()
     live_poller = LiveMarketPoller(greeks_engine=greeks_engine)
     primary_node = PrimaryDataNode()
+    groww_feed_node = GrowwFeedNode()
     macro_node = MacroDataNode()
     settings.TRADING_MODE = resolve_trading_mode(settings.TRADING_MODE)
     ai_brain = StrategyBrain(mode=settings.TRADING_MODE)
@@ -41,6 +43,7 @@ async def main():
         asyncio.create_task(daily_node.run()),
         asyncio.create_task(live_poller.run()),
         asyncio.create_task(primary_node.run()),
+        asyncio.create_task(groww_feed_node.run()),
         asyncio.create_task(orderflow_engine.run()),
         asyncio.create_task(greeks_engine.run()),
         asyncio.create_task(macro_node.run()),
@@ -58,6 +61,7 @@ async def main():
         await daily_node.stop()
         await live_poller.stop()
         await primary_node.stop()
+        await groww_feed_node.stop()
         await macro_node.stop()
         await ai_brain.stop()
     except Exception as e:

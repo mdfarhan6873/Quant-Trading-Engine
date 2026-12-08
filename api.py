@@ -29,6 +29,7 @@ from strategy_engine.state_builder import (
 )
 from data_ingestion.daily_node import DailyDataNode
 from data_ingestion.greeks_engine import GreeksEngine
+from data_ingestion.groww_feed_node import GrowwFeedNode
 from data_ingestion.live_market_poller import LiveMarketPoller
 from data_ingestion.macro_node import MacroDataNode
 from data_ingestion.orderflow_engine import OrderflowEngine
@@ -57,6 +58,7 @@ orderflow_engine = OrderflowEngine()
 greeks_engine = GreeksEngine()
 live_poller = LiveMarketPoller(greeks_engine=greeks_engine)
 primary_node = PrimaryDataNode()
+groww_feed_node = GrowwFeedNode()
 macro_node = MacroDataNode()
 settings.TRADING_MODE = resolve_trading_mode(settings.TRADING_MODE)
 ai_brain = StrategyBrain(mode=settings.TRADING_MODE)
@@ -96,6 +98,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(orderflow_engine.run()),
         asyncio.create_task(greeks_engine.run()),
         asyncio.create_task(primary_node.run()),
+        asyncio.create_task(groww_feed_node.run()),
     ]
 
     # Wait briefly for initial spot/macro/option feeds so first WS frame & AI briefing have complete data
@@ -112,6 +115,7 @@ async def lifespan(app: FastAPI):
         await live_poller.stop()
         await macro_node.stop()
         await primary_node.stop()
+        await groww_feed_node.stop()
         await ai_brain.stop()
         orderflow_engine.is_running = False
         greeks_engine.is_running = False
@@ -298,8 +302,8 @@ def _candle_cache_ttl(iv_lower: str, range_clean: str) -> float:
     if iv_lower in ("1d", "1wk", "1w") or range_clean in ("6M", "1Y", "5Y", "MAX"):
         return 900.0
     if iv_lower in ("15m", "30m", "1h", "60m"):
-        return 60.0
-    return 20.0
+        return 30.0
+    return 3.0
 
 
 @app.get("/api/candles/{symbol}")

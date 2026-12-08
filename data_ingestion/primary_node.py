@@ -234,6 +234,8 @@ class PrimaryDataNode:
         self.is_running = False
         self.is_connected = False
         self.token_valid = False
+        self.rest_valid = False
+        self.ws_error = ""
         self.token_manager = TokenManager()
         self.token_manager.nearest_expiries = {}
         self.streamer = None
@@ -289,6 +291,7 @@ class PrimaryDataNode:
                 )
                 if quote_res.status == "success" and quote_res.data:
                     self.token_valid = True
+                    self.rest_valid = True
                     for k, v in quote_res.data.items():
                         tok = getattr(v, "instrument_token", k)
                         if tok == nifty_key or "Nifty 50" in k:
@@ -342,6 +345,12 @@ class PrimaryDataNode:
             if k not in seen:
                 seen.add(k)
                 ordered.append(k)
+
+        opt_key_map = {
+            sym: ikey for sym, ikey in self.token_manager.symbol_to_key.items() if sym.startswith("OPT:") and ikey
+        }
+        if opt_key_map:
+            await redis_db.set_json("SYSTEM:OPT_KEYS", opt_key_map)
 
         logger.info(f"Dynamically generated {len(ordered)} Upstox instrument keys.")
         return ordered
@@ -563,6 +572,7 @@ class PrimaryDataNode:
         logger.info("Upstox WebSocket V3 CONNECTED.")
         self.is_connected = True
         self.token_valid = True
+        self.ws_error = ""
 
     def on_close(self, code, reason):
         logger.warning(f"Upstox WebSocket CLOSED: {code} - {reason}")
@@ -577,7 +587,9 @@ class PrimaryDataNode:
                 from strategy_engine.state_builder import get_active_market_window_status
 
                 is_active_win, secs_to_active = get_active_market_window_status()
-                delay_s = 10.0 if is_active_win else min(300.0, max(10.0, secs_to_active))
+                seg_blocked = "UDAPI100058" in self.ws_error or "segment" in self.ws_error.lower()
+                base_delay = 300.0 if seg_blocked else 10.0
+                delay_s = base_delay if is_active_win else min(300.0, max(base_delay, secs_to_active))
                 await asyncio.sleep(delay_s)
                 if not self.is_connected and self.token_valid:
                     keys = await self.get_dynamic_subscription_list()
@@ -594,7 +606,13 @@ class PrimaryDataNode:
 
     def on_error(self, error):
         err_str = str(error)
-        if "401" in err_str or "Unauthorized" in err_str:
+        self.ws_error = err_str[:180]
+        if "UDAPI100058" in err_str or "segments" in err_str.lower():
+            self.is_connected = False
+            logger.warning(
+                "Upstox WebSocket blocked (UDAPI100058: no active segment on Upstox account); Upstox REST + Groww real-time polling remains active."
+            )
+        elif "401" in err_str or "Unauthorized" in err_str:
             self.token_valid = False
             logger.warning("Upstox WebSocket rejected token (401 Unauthorized). Run upstox_auth.py to refresh daily token.")
         else:
@@ -847,11 +865,17 @@ class PrimaryDataNode:
                             internal_symbol = self.token_manager.key_to_symbol.get(token, token)
                             ltp = self._num(getattr(details, "last_price", 0.0))
                             ohlc = getattr(details, "ohlc", None)
-                            prev_close = self._num(getattr(ohlc, "close", 0.0) if ohlc else 0.0)
+                            ohlc_close = self._num(getattr(ohlc, "close", 0.0) if ohlc else 0.0)
+                            net_chg_raw = getattr(details, "net_change", None)
+                            if net_chg_raw is not None and ltp > 0:
+                                change = self._num(net_chg_raw, 0.0)
+                                prev_close = round(ltp - change, 2) if abs(ltp - change) > 0 else ohlc_close
+                            else:
+                                prev_close = ohlc_close
+                                change = (ltp - prev_close) if prev_close > 0 else 0.0
                             vol = int(self._num(getattr(details, "volume", 0)))
                             oi = int(self._num(getattr(details, "oi", 0)))
                             avg_p = self._num(getattr(details, "average_price", 0.0))
-                            change = self._num(getattr(details, "net_change", ltp - prev_close if prev_close > 0 else 0.0))
                             pct_change = round((change / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
                             tbq = int(self._num(getattr(details, "total_buy_quantity", 0)))
                             tsq = int(self._num(getattr(details, "total_sell_quantity", 0)))
@@ -914,7 +938,9 @@ class PrimaryDataNode:
                     "SYSTEM:UPSTOX_STATUS",
                     {
                         "connected": self.is_connected,
-                        "token_valid": self.token_valid,
+                        "token_valid": bool(self.token_valid or self.rest_valid),
+                        "rest_valid": self.rest_valid,
+                        "ws_error": self.ws_error or None,
                         "token_type": token_kind,
                         "instruments": len(instrument_keys),
                     },
