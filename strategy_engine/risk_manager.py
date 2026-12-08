@@ -221,6 +221,52 @@ class RiskManager:
         return trigger_pts, trail_pts
 
     @staticmethod
+    def is_verified_squeeze_breakout(
+        is_call: bool,
+        is_put: bool,
+        orb_state: str,
+        mom_5m_signed: float,
+        mom_15m_signed: float,
+        dcvd: int,
+        has_cvd: bool,
+        qi: Optional[Dict[str, Any]],
+        entry_conf: float = 90.0,
+        net_align: float = 80.0,
+        total_eval: int = 0,
+        idx_scale_v: float = 1.0,
+    ) -> bool:
+        """
+        True when an ORB breakout is backed by verified multi-strike 15m option-writer
+        capitulation (CALL_WRITERS_UNWINDING / PUT_WRITERS_UNWINDING <= -500k 15m OI shift),
+        clean >=5000 CVD impulse, non-climax 5m tape, >=90 confidence, and LOW seller-trap risk.
+        """
+        if not (is_call or is_put) or entry_conf < 90.0:
+            return False
+        if total_eval >= 16 and net_align < 76.0:
+            return False
+
+        qi_d = qi if isinstance(qi, dict) else {}
+        if str(qi_d.get("seller_trap_risk") or "LOW").upper() not in ("", "LOW", "NONE"):
+            return False
+
+        oi_unwind = str(qi_d.get("oi_unwind_signal") or "").upper()
+        if is_call:
+            return (
+                orb_state == "ABOVE_ORB_HIGH"
+                and oi_unwind == "CALL_WRITERS_UNWINDING"
+                and (12.0 * idx_scale_v) <= mom_5m_signed < (55.0 * idx_scale_v)
+                and mom_15m_signed >= (15.0 * idx_scale_v)
+                and (not has_cvd or dcvd >= 5000)
+            )
+        return (
+            orb_state == "BELOW_ORB_LOW"
+            and oi_unwind == "PUT_WRITERS_UNWINDING"
+            and (-55.0 * idx_scale_v) < mom_5m_signed <= (-12.0 * idx_scale_v)
+            and mom_15m_signed <= (-15.0 * idx_scale_v)
+            and (not has_cvd or dcvd <= -5000)
+        )
+
+    @staticmethod
     def evaluate_high_precision_entry_shields(
         is_call: bool,
         is_put: bool,
@@ -234,6 +280,7 @@ class RiskManager:
         vix_ltp: float,
         runway_to_vwap: Any,
         idx_scale_v: float = 1.0,
+        squeeze_ok: bool = False,
     ) -> Optional[str]:
         """Shared structural, VIX-crush, and panic-spike shields used by both live RiskManager and stress tests."""
         def _has_impulse(t5: float, t15: float, tcvd: int) -> bool:
@@ -250,8 +297,10 @@ class RiskManager:
         # Tiered VIX-Crush / IV-Deflation Vega Guard
         if vix_chg_pct <= -8.0 and not _has_impulse(28.0, 42.0, 5000):
             return "VIX_CRUSH_VEGA_HEADWIND:SEVERE_IV_DEFLATION"
-        if vix_chg_pct <= -4.5 and not _has_impulse(20.0, 30.0, 3200):
-            return "VIX_CRUSH_VEGA_HEADWIND:LOW_VELOCITY"
+        if vix_chg_pct <= -4.5:
+            # Moderate expiry-morning IV decay (-4.5%..-7.9%) is tolerated for verified short-gamma/unwind breakouts with >=22pt 5m velocity & >=5000 CVD
+            if not (_has_impulse(20.0, 30.0, 3200) or (squeeze_ok and _has_impulse(22.0, 15.0, 5000))):
+                return "VIX_CRUSH_VEGA_HEADWIND:LOW_VELOCITY"
 
         # Event VIX-Spike / Two-Way Whipsaw Guard (block pre-ADX shock spikes & weak CALLs into panic VIX surges)
         if vix_chg_pct >= 10.0:
@@ -1565,6 +1614,20 @@ class RiskManager:
                     vix_ltp_raw = vix_tick_ref.get("ltp")
         vix_chg_pct = float(vix_chg_raw or 0.0)
         vix_ltp_f = float(vix_ltp_raw or 0.0)
+        squeeze_unwind_ok = self.is_verified_squeeze_breakout(
+            is_call=is_call,
+            is_put=is_put,
+            orb_state=orb_state,
+            mom_5m_signed=mom_5m_signed,
+            mom_15m_signed=mom_15m_signed,
+            dcvd=dcvd,
+            has_cvd=has_cvd,
+            qi=qi,
+            entry_conf=entry_conf,
+            net_align=net_align,
+            total_eval=total_eval,
+            idx_scale_v=idx_scale_v,
+        )
         shield_veto = self.evaluate_high_precision_entry_shields(
             is_call=is_call,
             is_put=is_put,
@@ -1578,6 +1641,7 @@ class RiskManager:
             vix_ltp=vix_ltp_f,
             runway_to_vwap=st.get("runway_to_vwap_pts"),
             idx_scale_v=idx_scale_v,
+            squeeze_ok=squeeze_unwind_ok,
         )
         if shield_veto:
             return shield_veto
@@ -1592,9 +1656,10 @@ class RiskManager:
                 return "COUNTER_EMA_STRUCTURE:PUT_ABOVE_EMA21"
 
         # Parabolic RSI / VWAP Exhaustion Guard: avoid chasing vertical blow-offs right into mean-reversion
+        # Wait-free exemption ONLY when institutional short-covering / writer capitulation confirms a live squeeze
         rsi_val = st.get("rsi14_5m")
         vwap_z = st.get("vwap_zscore")
-        if rsi_val is not None:
+        if not squeeze_unwind_ok and rsi_val is not None:
             rsi_f = float(rsi_val)
             vwap_z_f = float(vwap_z) if vwap_z is not None else None
             if is_call and rsi_f >= 76.0 and (vwap_z_f is None or vwap_z_f >= 1.8) and float(st.get("drop_from_30m_high_pts") or 0.0) <= (12.0 * idx_scale_v):

@@ -645,6 +645,26 @@ def _passes_risk_entry_gates(
         if opp_pin and not (abs(mom_15m) >= 35.0 and ((is_call and orb_state == "ABOVE_ORB_HIGH") or (is_put and orb_state == "BELOW_ORB_LOW"))):
             return "GAMMA_PIN_HEADWIND"
 
+    summary = ((decision.get("factor_audit") or {}).get("summary_metrics") or {})
+    total_eval = int(summary.get("total_factors_evaluated") or 0)
+    net_align = float(summary.get("net_alignment_pct") or 0.0)
+    entry_conf = float(decision.get("entry_confidence") if decision.get("entry_confidence") is not None else (decision.get("confidence") or 0.0))
+    has_cvd = "delta_nifty_cvd_1m" in of
+    squeeze_unwind_ok = RiskManager.is_verified_squeeze_breakout(
+        is_call=is_call,
+        is_put=is_put,
+        orb_state=orb_state,
+        mom_5m_signed=mom_5m,
+        mom_15m_signed=mom_15m,
+        dcvd=dcvd,
+        has_cvd=has_cvd,
+        qi=qi,
+        entry_conf=entry_conf,
+        net_align=net_align,
+        total_eval=total_eval,
+        idx_scale_v=1.0,
+    )
+
     # Shared VIX-Crush, Event VIX-Spike, Counter-ORB, and High-VIX VWAP-Magnet shields (exact RiskManager parity)
     shield_veto = RiskManager.evaluate_high_precision_entry_shields(
         is_call=is_call,
@@ -653,12 +673,13 @@ def _passes_risk_entry_gates(
         mom_5m_signed=mom_5m,
         mom_15m_signed=mom_15m,
         dcvd=dcvd,
-        has_cvd=("delta_nifty_cvd_1m" in of),
+        has_cvd=has_cvd,
         adx_val=adx_val,
         vix_chg_pct=vix_chg_pct,
         vix_ltp=vix_ltp,
         runway_to_vwap=st.get("runway_to_vwap_pts"),
         idx_scale_v=1.0,
+        squeeze_ok=squeeze_unwind_ok,
     )
     if shield_veto:
         return shield_veto.split(":")[0]
@@ -670,10 +691,10 @@ def _passes_risk_entry_gates(
     if is_put and ema_cross == "BULLISH" and not (mom_5m <= -18.0 and mom_15m <= -26.0 and dcvd <= -3000):
         return "COUNTER_EMA_STRUCTURE"
 
-    # Parabolic RSI / VWAP Exhaustion Guard
+    # Parabolic RSI / VWAP Exhaustion Guard (waived for verified squeeze breakouts)
     rsi_val = st.get("rsi14_5m")
     vwap_z = st.get("vwap_zscore")
-    if rsi_val is not None:
+    if not squeeze_unwind_ok and rsi_val is not None:
         rsi_f = float(rsi_val)
         vwap_z_f = float(vwap_z) if vwap_z is not None else None
         if is_call and rsi_f >= 76.0 and (vwap_z_f is None or vwap_z_f >= 1.8) and float(st.get("drop_from_30m_high_pts") or 0.0) <= 12.0:

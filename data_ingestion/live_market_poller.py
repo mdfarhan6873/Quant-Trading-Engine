@@ -1148,8 +1148,8 @@ class LiveMarketPoller:
             self._is_upstox_ws_fresh("LTP:FUT:NIFTY:CURR", max_age_sec=10.0),
         )
         nse_ready = now_ts >= self._nse_backoff_until
-        indices_interval = 15.0 if ws_nifty_fresh else 5.0
-        oc_interval = 25.0 if (ws_nifty_fresh and ws_fut_fresh) else 5.0
+        indices_interval = 12.0 if ws_nifty_fresh else 3.0
+        oc_interval = 20.0 if (ws_nifty_fresh and ws_fut_fresh) else 4.0
         if not is_active_win:
             self._last_offhours_http_ts = now_ts
 
@@ -1326,8 +1326,9 @@ class LiveMarketPoller:
                         await redis_db.set_json(eq_key, hw_tick)
                         await redis_db.set_json(f"METRIC:IMBALANCE:EQ:{sym}", {"ratio": hw_tick["imbalance"]})
 
-        # 4. Real 1-Minute Intraday Candles (single fast /intraday call every 15s using cached hist tail)
-        if (time.time() - self._last_candles_ts) >= 15.0:
+        # 4. Real 1-Minute Intraday Candles (single fast /intraday call every 5s in live hours for fresh ORB/RSI/momentum)
+        candle_interval = 5.0 if is_active_win else 30.0
+        if (time.time() - self._last_candles_ts) >= candle_interval:
             n_candles, bn_candles = await asyncio.gather(
                 asyncio.to_thread(self._fetch_real_candles_sync, "NIFTY50", 1),
                 asyncio.to_thread(self._fetch_real_candles_sync, "BANKNIFTY", 1),
@@ -1361,12 +1362,14 @@ class LiveMarketPoller:
         self.is_running = True
         logger.info("LiveMarketPoller started (Real-time Exchange & Groww Ingestion).")
         while self.is_running:
+            t_cycle = time.time()
             try:
                 await self.poll_once()
             except Exception as e:
                 logger.error(f"LiveMarketPoller cycle failed: {e}")
+            elapsed = time.time() - t_cycle
             is_active_win, secs_to_active = get_active_market_window_status()
-            sleep_s = 5.0 if is_active_win else min(60.0, max(2.0, secs_to_active))
+            sleep_s = max(0.3, 2.0 - elapsed) if is_active_win else min(60.0, max(2.0, secs_to_active))
             await asyncio.sleep(sleep_s)
 
     async def stop(self):

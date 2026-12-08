@@ -1982,6 +1982,89 @@ def run_offline_unit_checks():
                 settings.GROWW_ACCESS_TOKEN = orig_gt
                 settings.reload_groww_env = orig_reload
 
+            # 2026-12-08 Real Short-Covering Squeeze Unblock, VIX-Decay Breakout, Parser & Fast-Brain Regression Suite
+            from strategy_engine.brain import StrategyBrain
+            # (a) 09:53 pin + negative CVD chop must remain blocked
+            veto_0953 = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25900CE", {
+                "confidence": 91, "entry_confidence": 91,
+                "_short_term": {"adx14_5m": 22.0, "orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 6.95, "momentum_15m_pts": 16.55, "rsi14_5m": 91.0, "vwap_zscore": 1.4, "ema_cross_5m": "BULLISH"},
+                "_orderflow": {"delta_nifty_cvd_1m": -16295},
+                "_quant_intel": {"gamma_regime": "LONG_GAMMA_PIN", "oi_flow_bias": "STRADDLE_WRITING_PIN", "seller_trap_risk": "HIGH_STRADDLE_PIN", "oi_unwind_signal": "NONE"},
+                "_vix_chg_pct": -3.82, "_vix_ltp": 14.39,
+            }, is_scalp_setup=False)
+            assert veto_0953 == "SNIPER_CVD_UNCONFIRMED:CALL_NEGATIVE_TAPE", f"Expected 09:53 neg-CVD veto, got {veto_0953}"
+
+            # (b) 10:15:19 RANGE_CHOP + low CVD pin with -5.43% VIX decay must remain blocked
+            veto_1015 = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25900CE", {
+                "confidence": 91, "entry_confidence": 91,
+                "_short_term": {"adx14_5m": 22.0, "orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 9.75, "momentum_15m_pts": 13.4, "rsi14_5m": 83.2, "vwap_zscore": 1.43, "ema_cross_5m": "BULLISH"},
+                "_orderflow": {"delta_nifty_cvd_1m": 280},
+                "_quant_intel": {"gamma_regime": "LONG_GAMMA_PIN", "oi_flow_bias": "STRADDLE_WRITING_PIN", "seller_trap_risk": "HIGH_STRADDLE_PIN", "oi_unwind_signal": "NONE"},
+                "_vix_chg_pct": -5.43, "_vix_ltp": 14.15,
+            }, is_scalp_setup=False)
+            assert veto_1015 == "SNIPER_WEAK_MOMENTUM:CALL_UNCONFIRMED", f"Expected 10:15:19 weak-momentum veto, got {veto_1015}"
+
+            # (c) Expiry-morning moderate VIX decay (-5.43%): blocked without verified writer unwind, APPROVED when CALL_WRITERS_UNWINDING fires; -8.5% severe crush always blocked
+            squeeze_vix_dec = {
+                "confidence": 92, "entry_confidence": 92,
+                "factor_audit": {"summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 83.3, "dominant_bias": "BULLISH"}},
+                "_short_term": {"adx14_5m": 21.5, "orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 24.5, "momentum_15m_pts": 18.0, "rsi14_5m": 72.0, "vwap_zscore": 1.9, "ema_cross_5m": "BULLISH"},
+                "_orderflow": {"delta_nifty_cvd_1m": 12000},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR", "oi_flow_bias": "CALL_SHORT_COVERING", "seller_trap_risk": "LOW", "oi_unwind_signal": "NONE"},
+                "_vix_chg_pct": -5.43, "_vix_ltp": 14.15,
+            }
+            veto_vix_no_unwind = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25950CE", squeeze_vix_dec, is_scalp_setup=False)
+            assert veto_vix_no_unwind == "VIX_CRUSH_VEGA_HEADWIND:LOW_VELOCITY", f"Expected -5.43% VIX decay without writer unwind to block, got {veto_vix_no_unwind}"
+            squeeze_vix_dec["_quant_intel"] = {"gamma_regime": "SHORT_GAMMA_ACCELERATOR", "oi_flow_bias": "CALL_SHORT_COVERING", "seller_trap_risk": "LOW", "oi_unwind_signal": "CALL_WRITERS_UNWINDING"}
+            assert await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25950CE", squeeze_vix_dec, is_scalp_setup=False) is None, "Expected -5.43% expiry CALL_WRITERS_UNWINDING breakout APPROVED"
+            squeeze_vix_dec["_vix_chg_pct"] = -8.5
+            veto_vix_severe = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25950CE", squeeze_vix_dec, is_scalp_setup=False)
+            assert veto_vix_severe == "VIX_CRUSH_VEGA_HEADWIND:SEVERE_IV_DEFLATION", f"Expected severe -8.5% crush block, got {veto_vix_severe}"
+
+            # (d) 10:28:30 DEC_102830 real short-covering squeeze (RSI=92.2, vwap_z=2.94, drop_30m=11.25, CALL_WRITERS_UNWINDING, dcvd=+46545, mom5=47.0) -> APPROVED!
+            dec_102830 = {
+                "confidence": 93, "entry_confidence": 92,
+                "factor_audit": {"summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 80.0, "dominant_bias": "BULLISH"}},
+                "_short_term": {"adx14_5m": 30.8, "orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 47.0, "momentum_15m_pts": 132.45, "rsi14_5m": 92.2, "vwap_zscore": 2.94, "drop_from_30m_high_pts": 11.25, "ema_cross_5m": "BULLISH", "runway_to_vwap_pts": -151.0},
+                "_orderflow": {"delta_nifty_cvd_1m": 46545},
+                "_quant_intel": {"gamma_regime": "LONG_GAMMA_PIN", "oi_flow_bias": "CALL_SHORT_COVERING", "seller_trap_risk": "LOW", "oi_unwind_signal": "CALL_WRITERS_UNWINDING"},
+                "_vix_chg_pct": -4.3, "_vix_ltp": 14.3,
+            }
+            assert await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:26100CE", dec_102830, is_scalp_setup=False) is None, "DEC_102830 verified short-covering squeeze must be APPROVED"
+
+            # (e) 10:29:22 Climax spike (mom5=56.3 >= 55) must remain blocked
+            dec_102830_climax = dict(dec_102830, _short_term={**dec_102830["_short_term"], "momentum_5m_pts": 56.3})
+            veto_climax = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:26100CE", dec_102830_climax, is_scalp_setup=False)
+            assert veto_climax == "SNIPER_SPIKE_CHASE:WAIT_PULLBACK", f"Expected >=55 climax spike block, got {veto_climax}"
+
+            # (f) Exhaustion top without verified writer unwinding must remain blocked by RSI_HIGH
+            dec_top_trap = dict(dec_102830, _quant_intel={"gamma_regime": "LONG_GAMMA_PIN", "oi_flow_bias": "BALANCED_FLOW", "seller_trap_risk": "LOW", "oi_unwind_signal": "NONE"})
+            veto_top = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:26100CE", dec_top_trap, is_scalp_setup=False)
+            assert veto_top == "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_HIGH", f"Expected exhaustion top block, got {veto_top}"
+
+            # (g) Symmetric PUT capitulation squeeze (BELOW_ORB_LOW + PUT_WRITERS_UNWINDING + RSI=19.0) -> APPROVED
+            put_squeeze = {
+                "confidence": 92, "entry_confidence": 91,
+                "factor_audit": {"summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 82.0, "dominant_bias": "BEARISH"}},
+                "_short_term": {"adx14_5m": 28.0, "orb_state": "BELOW_ORB_LOW", "momentum_5m_pts": -32.0, "momentum_15m_pts": -68.0, "rsi14_5m": 19.0, "vwap_zscore": -2.4, "bounce_from_30m_low_pts": 8.0, "ema_cross_5m": "BEARISH"},
+                "_orderflow": {"delta_nifty_cvd_1m": -22000},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR", "oi_flow_bias": "PUT_UNWINDING_CAPITULATION", "seller_trap_risk": "LOW", "oi_unwind_signal": "PUT_WRITERS_UNWINDING"},
+                "_vix_chg_pct": 2.5, "_vix_ltp": 16.2,
+            }
+            assert await quant_rm._check_anti_late_chase("ENTER_PUT", "OPT:NIFTY:25800PE", put_squeeze, is_scalp_setup=False) is None, "Symmetric PUT unwind squeeze must be APPROVED"
+
+            # (h) LLMClient._parse_json resilient reasoning + fence + trailing commentary extraction
+            parsed_free = llm_chk._parse_json("reasoning preamble {broken}</think>\n```json\n{\"action\":\"OBSERVE\",\"symbol\":\"\",\"confidence\":40,\"reason\":\"clean\"}\n```\nnotes {ignored}")
+            assert parsed_free and parsed_free.get("action") == "OBSERVE" and parsed_free.get("reason") == "clean", f"Bad _parse_json recovery: {parsed_free}"
+
+            # (i) StrategyBrain event-driven evaluation pacing (35s chop vs 12s breakout vs 10s open)
+            hot_chop, int_chop = StrategyBrain.compute_live_eval_timing({"quant_intel": {"oi_unwind_signal": "NONE"}, "indices": {"NIFTY50": {"short_term": {"orb_state": "INSIDE_ORB", "momentum_5m_pts": 4.0}}}, "orderflow": {"delta_nifty_cvd_1m": 400}}, False)
+            assert (not hot_chop) and int_chop == 35.0, f"Expected (False, 35.0), got {(hot_chop, int_chop)}"
+            hot_brk, int_brk = StrategyBrain.compute_live_eval_timing({"quant_intel": {"oi_unwind_signal": "CALL_WRITERS_UNWINDING"}, "indices": {"NIFTY50": {"short_term": {"orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 22.0}}}, "orderflow": {"delta_nifty_cvd_1m": 9000}}, False)
+            assert hot_brk and int_brk == 12.0, f"Expected (True, 12.0), got {(hot_brk, int_brk)}"
+            _, int_open = StrategyBrain.compute_live_eval_timing({}, True)
+            assert int_open == 10.0, f"Expected 10.0s when holding open position, got {int_open}"
+
             print("  Orderflow rollover, Super-Quant, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db

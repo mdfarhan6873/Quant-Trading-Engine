@@ -26,7 +26,7 @@ class StrategyBrain:
     """
     def __init__(self, mode: str = "PAPER"):
         self.mode = mode
-        self.polling_interval = 15.0  # Adapted dynamically: 5s open market, 15s off-hours
+        self.polling_interval = 15.0  # Adapted dynamically: 2s open market, 15s off-hours
         self.is_running = False
         self._monitor_task = None
         self.last_state_hash: str = ""
@@ -34,10 +34,57 @@ class StrategyBrain:
         self.last_closed_llm_call: float = 0.0
         self.closed_llm_interval_seconds: float = 3600.0  # Strict 1-hour cadence during closed market
         self._last_failed_window_ts: Dict[str, float] = {}
+        self._was_breakout_hot: bool = False
         
         self.state_builder = StateBuilder()
         self.llm_client = LLMClient()
         self.risk_manager = RiskManager(mode=self.mode)
+
+    @staticmethod
+    def compute_live_eval_timing(
+        state_dict: Optional[Dict[str, Any]],
+        has_open_positions: bool,
+    ) -> tuple[bool, float]:
+        """
+        Event-driven LLM pacing:
+        - Open position: 10s cadence for fast trailing / exit protection.
+        - Active breakout/squeeze (ORB breakout + momentum/CVD, writer unwinding,
+          short-gamma cascade, or >=88 scorecard conviction): 12s fast sniper scan.
+        - Quiet chop / balanced range: 35s cadence to save RPM & tokens.
+        """
+        if not isinstance(state_dict, dict) or not state_dict:
+            return False, 10.0 if has_open_positions else 35.0
+
+        qi = state_dict.get("quant_intel") or {}
+        of = state_dict.get("orderflow") or {}
+        indices = state_dict.get("indices") or {}
+        summary = ((state_dict.get("factor_scorecard") or {}).get("summary_metrics") or {})
+
+        oi_unwind = str(qi.get("oi_unwind_signal") or "NONE").upper()
+        brk_ovr = str(qi.get("breakout_momentum_override") or "NONE").upper()
+        gamma_reg = str(qi.get("gamma_regime") or "").upper()
+        score_conv = float(summary.get("quant_conviction_score") or 0.0)
+
+        idx_hot = False
+        for idx_key, cvd_key, scale in (("NIFTY50", "delta_nifty_cvd_1m", 1.0), ("BANKNIFTY", "delta_banknifty_cvd_1m", 2.5)):
+            st = (indices.get(idx_key) or {}).get("short_term") or {}
+            orb_state = str(st.get("orb_state") or "").upper()
+            mom5 = abs(float(st.get("momentum_5m_pts") or 0.0))
+            dcvd = abs(int(of.get(cvd_key) or 0))
+            if orb_state in ("ABOVE_ORB_HIGH", "BELOW_ORB_LOW") and (mom5 >= (12.0 * scale) or dcvd >= 3000):
+                idx_hot = True
+                break
+
+        breakout_hot = (
+            oi_unwind in ("CALL_WRITERS_UNWINDING", "PUT_WRITERS_UNWINDING")
+            or brk_ovr in ("CALL_BREAKOUT_ADX_WAIVED", "PUT_BREAKOUT_ADX_WAIVED")
+            or gamma_reg == "SHORT_GAMMA_ACCELERATOR"
+            or score_conv >= 88.0
+            or idx_hot
+        )
+        if has_open_positions:
+            return breakout_hot, 10.0
+        return breakout_hot, (12.0 if breakout_hot else 35.0)
 
     async def _stamp_closed_llm_ts(self, now_ts: float) -> None:
         """Records off-hours LLM timestamp in memory & Redis so 1-hour spacing survives restarts."""
@@ -116,7 +163,7 @@ class StrategyBrain:
                 is_active_win, secs_to_active = get_active_market_window_status()
                 analysis_window = state_dict.get("analysis_window", None)
                 server_factor_audit = state_dict.get("factor_scorecard")
-                self.polling_interval = 5.0 if is_active_win else 15.0
+                self.polling_interval = 2.0 if is_active_win else 15.0
 
                 system_prompt = await self.state_builder.get_system_prompt(
                     is_open=is_open,
@@ -267,8 +314,10 @@ class StrategyBrain:
                         next_mins = max(0, int((self.closed_llm_interval_seconds - elapsed_closed) // 60)) if last_closed_ts > 0 else 60
                         logger.debug(f"Market closed ({cur_session_name}). Skipping LLM call (next 1h briefing in ~{next_mins}m).")
                 else:
-                    eval_interval = 15.0 if has_open_positions else 60.0
-                    if decision_stale or time_since_last_call >= eval_interval:
+                    breakout_hot, eval_interval = self.compute_live_eval_timing(state_dict, has_open_positions)
+                    just_ignited = (not self._was_breakout_hot) and breakout_hot and time_since_last_call >= 8.0
+                    self._was_breakout_hot = breakout_hot
+                    if decision_stale or time_since_last_call >= eval_interval or just_ignited:
                         should_call_llm = True
                         self.last_state_hash = state_hash
                         self.last_llm_call = time.time()

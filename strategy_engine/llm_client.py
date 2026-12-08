@@ -784,7 +784,7 @@ class LLMClient:
         base_payload: Dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 3500,
+            "max_tokens": 1500,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -831,7 +831,7 @@ class LLMClient:
             if response.status_code == 200:
                 data = response.json()
                 message = data["choices"][0]["message"]
-                text_response = message.get("content") or message.get("reasoning_content") or ""
+                text_response = message.get("content") or message.get("reasoning_content") or message.get("reasoning") or ""
                 parsed = self._parse_json(text_response)
                 self._last_http_meta[provider_name] = {"status_code": 200, "latency_ms": latency_ms}
                 self.provider_status[provider_name].update({
@@ -930,7 +930,7 @@ class LLMClient:
             "generationConfig": {
                 "response_mime_type": "application/json",
                 "temperature": 0.0,
-                "maxOutputTokens": 2500,
+                "maxOutputTokens": 1500,
             },
         }
 
@@ -1077,23 +1077,53 @@ class LLMClient:
 
     def _parse_json(self, text: str) -> Optional[Dict[str, Any]]:
         """Safely parses and normalizes Contract 1 JSON out of an LLM response (stripping reasoning/think blocks)."""
+        if not isinstance(text, str) or not text.strip():
+            logger.error("LLM returned empty response text.")
+            return None
+        raw_text = text.strip()
         try:
-            # Strip <think>...</think> blocks emitted by reasoning models
-            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
-            if text.startswith("```json"):
-                text = text[7:]
-            if text.startswith("```"):
-                text = text[3:]
-            if text.endswith("```"):
-                text = text[:-3]
+            # Strip complete <think>...</think> blocks AND unclosed leading </think> reasoning preambles
+            cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+            if "</think>" in cleaned.lower():
+                idx_end = cleaned.lower().rfind("</think>")
+                cleaned = cleaned[idx_end + 8 :].strip()
+            if cleaned.startswith("```json"):
+                cleaned = cleaned[7:].strip()
+            elif cleaned.startswith("```"):
+                cleaned = cleaned[3:].strip()
+            if cleaned.endswith("```"):
+                cleaned = cleaned[:-3].strip()
 
-            # Extract outermost JSON object if wrapped in stray commentary
-            first_brace = text.find("{")
-            last_brace = text.rfind("}")
-            if first_brace != -1 and last_brace > first_brace:
-                text = text[first_brace : last_brace + 1]
+            decision = None
+            try:
+                candidate = json.loads(cleaned)
+                if isinstance(candidate, dict):
+                    decision = candidate
+            except json.JSONDecodeError:
+                pass
 
-            decision = json.loads(text.strip())
+            # Recover JSON object cleanly via incremental JSONDecoder across stray reasoning prose / braces
+            if decision is None:
+                decoder = json.JSONDecoder()
+                fallback_dict = None
+                for pos, ch in enumerate(cleaned):
+                    if ch != "{":
+                        continue
+                    try:
+                        obj, _ = decoder.raw_decode(cleaned, pos)
+                        if isinstance(obj, dict):
+                            if "action" in obj or "decision" in obj:
+                                decision = obj
+                                break
+                            if fallback_dict is None:
+                                fallback_dict = obj
+                    except json.JSONDecodeError:
+                        continue
+                if decision is None:
+                    decision = fallback_dict
+
+            if not isinstance(decision, dict):
+                raise json.JSONDecodeError("No valid JSON object decoded", cleaned, 0)
 
             # Handle Contract 1 nested schema: { "decision": { "action": ... }, "factor_audit": ... }
             if "decision" in decision and isinstance(decision["decision"], dict):
