@@ -2304,6 +2304,18 @@ class StateBuilder:
                 session_date=session_ctx.get("trade_date", ""),
                 is_banknifty=True,
             )
+
+            # Validated narrow opening-range breakout playbook (width history refreshed daily by the poller)
+            from strategy_engine.orb_trend_day import evaluate_narrow_orb
+
+            orb_hist_doc = await redis_db.get_json("METRIC:ORB_HIST:NIFTY50") or {}
+            n_orb = evaluate_narrow_orb(
+                n_candles_doc.get("candles") or [],
+                session_date=session_ctx.get("trade_date", ""),
+                width_history=orb_hist_doc.get("widths") if orb_hist_doc.get("as_of") == session_ctx.get("trade_date") else None,
+                now_ts=now_ts,
+                data_ts=float(n_candles_doc.get("updated_at") or 0.0) or None,
+            )
             now_ist_dt = datetime.datetime.now(IST)
             breaking_items = macro_state.get("news", {}).get("global_breaking", [])
             macro_embargo = evaluate_macro_event_embargo(
@@ -2390,6 +2402,7 @@ class StateBuilder:
                         "futures_premium": nifty_premium,
                         "short_term": n_short_term,
                         "volume_profile": n_vol_profile,
+                        "orb_trend_day": n_orb,
                         "source": nifty_tick.get("source", "offline"),
                     },
                     "BANKNIFTY": {
@@ -2675,6 +2688,10 @@ class StateBuilder:
             "part_b_current_market_state": market_part_b,
             "part_c_current_execution_state": exec_part_c,
             "part_d_cognitive_instructions": {
+                "entry_policy_rule": (
+                    "Only `quant_signal.validated_playbook == true` setups (NARROW_ORB_TREND_DAY on NIFTY) auto-execute, with a fixed exit plan managed by the server; "
+                    "other ENTER_* outputs are advisory unless the operator enables unvalidated entries. Never output EXIT for an open NARROW_ORB_TREND_DAY position."
+                ),
                 "continuity_rule": "Cite exact regime shift, reversal signal, or metric delta vs part_a_previous_decision.",
                 "dual_horizon_rule": (
                     "Separate SESSION bias (vs yesterday close) from LIVE MICROSTRUCTURE (`quant_signal.micro_bias`, `micro_score`, `reversal_detected`, `playbook`). "
@@ -2748,10 +2765,21 @@ class StateBuilder:
                 "\nOPENING DISCOVERY WINDOW (09:15-09:30 IST): Avoid chasing wide opening-bell spikes; verify VWAP & breadth alignment cleanly before committing lots.\n"
             )
 
+        entry_policy = (
+            "ENTRY POLICY: `quant_signal.playbook == 'NARROW_ORB_TREND_DAY'` with `validated_playbook == true` is the only setup validated on untouched history. "
+            "The server executes it itself (1 lot, index stop at the far side of the opening range, 15:10 time exit) and ignores EXIT/REDUCE or SL/TP edits for that position. "
+            + (
+                "Your ENTER_* calls for other setups still pass through the normal risk gates.\n"
+                if bool(getattr(settings, "ALLOW_UNVALIDATED_ENTRIES", False))
+                else "Your ENTER_* calls for other setups are recorded as advisory and are NOT executed, so keep confidence honest.\n"
+            )
+        )
+
         return (
             "You are an elite institutional quantitative trading engine for Indian Index Options (Nifty 50 & Bank Nifty).\n"
             f"SESSION: {day_name}, {trade_date} | Phase: {market_session} | Mins to 15:40 Close: {mins_to_close} | Entries Allowed: {new_entries_allowed}.\n"
             f"{phase_directive}"
+            f"{entry_policy}"
             "SUPER-QUANT EXECUTION PLAYBOOKS (Use `part_b.quant_signal` + `quant_intel` + live orderflow/options):\n"
             f"1. PULLBACK TREND CONTINUATION (`>= {min_conf}%`): Enter WITH the active intraday trend (`ema9 > ema21` CALL / `ema9 < ema21` PUT) on pullbacks near EMA9 (`|dist_from_ema9_atr| <= 1.45`) with confirming 1m/3m CVD, 5m/15m momentum, and no SMT/RSI top/bottom trap. NEVER chase vertical spikes (`|mom5| >= 50`) or double-tops when BankNifty shows `BEARISH_SMT_DIVERGENCE`!\n"
             "2. REVERSAL / EXHAUSTION FADE (`REVERSAL_TOP_FADE_PUT` / `REVERSAL_BOTTOM_FADE_CALL`): Think like an institutional dealer, NOT a morning bagholder. When `quant_signal.reversal_detected` fires (extended move fails a top/bottom + loses/reclaims `ema9_5m` + `BEARISH_CHOCH`/`BULLISH_CHOCH` + 5m/15m velocity & CVD flip + BankNifty SMT divergence / RSI divergence / 15m opposing OI writing), IMMEDIATELY trigger `ENTER_PUT` (`setup='REVERSAL_TOP_FADE_PUT'`) or `ENTER_CALL` (`setup='REVERSAL_BOTTOM_FADE_CALL'`) — do NOT wait for stale morning day_change, slow EMA21, or ORB to flip!\n"

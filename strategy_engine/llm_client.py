@@ -12,8 +12,12 @@ import pytz
 
 from core.config import settings
 from core.redis_client import redis_db
+from strategy_engine.orb_trend_day import VALIDATED_PLAYBOOKS
 
 logger = logging.getLogger(__name__)
+
+# Keys only the server may set on a decision; stripped from model output
+_SERVER_ONLY_DECISION_KEYS = ("validated_playbook", "exit_plan")
 
 
 class LLMClient:
@@ -588,6 +592,8 @@ class LLMClient:
             micro_align_v = float(audit_sm.get("micro_alignment_pct") or 0.0)
             rev_det_v = str(audit_sm.get("reversal_detected") or "NONE").upper()
             setup_u = str(decision.get("setup") or "").upper()
+            # Validated playbooks were tested without the factor-audit / confidence vetoes; RiskManager re-verifies the claim
+            validated_entry = bool(decision.get("validated_playbook")) and setup_u in VALIDATED_PLAYBOOKS
 
             # Allow verified real-time top/bottom reversals & microstructure flips without waiting for
             # yesterday-anchored full-day 32-factor scorecard bias to erase the morning's entire gain!
@@ -632,6 +638,8 @@ class LLMClient:
                 entry_conf_val = 0
                 block_reasons.append(f"DIRECTION_ACTION_CONFLICT:{action}_VS_{dir_u}")
                 decision["reason"] = f"[PYTHON AUDIT GUARDRAIL: {action} conflicts with direction={dir_u}] {decision.get('reason', '')}"
+            elif validated_entry:
+                execution_authorized = True
             elif hard_unavailable > 0:
                 decision["action"] = "OBSERVE"
                 decision["direction"] = "NEUTRAL"
@@ -1156,6 +1164,9 @@ class LLMClient:
 
             if not isinstance(decision, dict):
                 raise json.JSONDecodeError("No valid JSON object decoded", cleaned, 0)
+
+            for k in [k for k in decision if str(k).startswith("_") or k in _SERVER_ONLY_DECISION_KEYS]:
+                decision.pop(k, None)
 
             # Handle Contract 1 nested schema: { "decision": { "action": ... }, "factor_audit": ... }
             if "decision" in decision and isinstance(decision["decision"], dict):

@@ -69,6 +69,29 @@ class LiveMarketPoller:
         self._fut_bar_vols: Dict[str, Dict[int, int]] = {"NIFTY50": {}, "BANKNIFTY": {}}
         self._fut_vol_track: Dict[str, tuple[str, int]] = {}
         self._last_fut_vol_sync_ts: Dict[str, float] = {}
+        self._orb_hist_date: str = ""
+        self._orb_hist_attempt_ts: float = 0.0
+
+    async def _refresh_orb_width_history(self, today_iso: str) -> None:
+        """Stores the previous sessions' NIFTY opening-range widths for the narrow-ORB playbook (once per day)."""
+        from strategy_engine.orb_trend_day import MIN_HISTORY_SESSIONS, compute_or_width_history
+
+        self._orb_hist_attempt_ts = time.time()
+        try:
+            candles = await asyncio.to_thread(self._fetch_real_candles_sync, "NIFTY50", "5m", "1M", 5000)
+            hist = compute_or_width_history(candles or [], today_iso)
+        except Exception as e:
+            logger.warning(f"ORB width history refresh failed: {e}")
+            return
+        if len(hist["widths"]) < MIN_HISTORY_SESSIONS:
+            logger.warning(f"ORB width history incomplete ({len(hist['widths'])} sessions); retrying in 5m.")
+            return
+        await redis_db.set_json(
+            "METRIC:ORB_HIST:NIFTY50",
+            {**hist, "as_of": today_iso, "updated_at": time.time()},
+        )
+        self._orb_hist_date = today_iso
+        logger.info(f"ORB width history ready: {len(hist['widths'])} sessions through {hist['days'][-1]}.")
 
     def _get_nse_session(self):
         from curl_cffi import requests as creq
@@ -1887,6 +1910,10 @@ class LiveMarketPoller:
                 await self._attach_futures_volume("BANKNIFTY", bn_candles, is_active_win)
                 await redis_db.set_json("CHART:CANDLES:BANKNIFTY", {"candles": bn_candles, "updated_at": time.time()})
             self._last_candles_ts = time.time()
+
+        today_iso = datetime.datetime.now(self.tz).date().isoformat()
+        if is_active_win and self._orb_hist_date != today_iso and (time.time() - self._orb_hist_attempt_ts) >= 300.0:
+            await self._refresh_orb_width_history(today_iso)
 
         nifty_src_now = str((n50 or n_cached or {}).get("source") or "nse_official")
         feed_banner = (

@@ -13,6 +13,7 @@ from strategy_engine.state_builder import (
     is_decision_stale_for_session,
 )
 from strategy_engine.llm_client import LLMClient
+from strategy_engine.orb_trend_day import VALIDATED_PLAYBOOKS
 from strategy_engine.risk_manager import RiskManager
 from core.redis_client import redis_db
 
@@ -39,7 +40,7 @@ class StrategyBrain:
         self._last_failed_window_ts: Dict[str, float] = {}
         self._was_breakout_hot: bool = False
         self._last_fasttrack_ts: float = 0.0
-        self.fasttrack_enabled: bool = True
+        self.fasttrack_enabled: bool = bool(settings.QUANT_FASTTRACK_ENABLED)
         self.fasttrack_llm_timeout_s: float = 4.0
 
         self.state_builder = StateBuilder()
@@ -53,24 +54,28 @@ class StrategyBrain:
         server_factor_audit: Optional[Dict[str, Any]],
     ) -> Optional[Dict[str, Any]]:
         """
-        Dual-Index (NIFTY50 + BANKNIFTY) Sub-Second QuantAlpha Fast-Track:
-        Synthesizes an immediate (<5ms) Contract-1 deterministic decision when EITHER index
-        triggers an A++ breakout or reversal (>=94% conviction, zero breaking news, zero macro
-        embargo, fresh feed), selecting whichever index has the stronger edge & cleaner structure!
+        Deterministic QuantAlpha entry built without waiting for the LLM (NIFTY50 + BANKNIFTY).
+
+        Validated playbooks (orb_trend_day.VALIDATED_PLAYBOOKS) qualify whenever
+        ORB_TREND_DAY_ENABLED is on and trade 1 lot with their own exit plan. Other A++ signals
+        (>=94%, no breaking news) qualify only when QUANT_FASTTRACK_ENABLED is on.
+        Both require an open session, no macro embargo and a fresh feed.
         """
-        if not self.fasttrack_enabled or not isinstance(state_dict, dict):
+        if not isinstance(state_dict, dict):
+            return None
+        validated_on = bool(getattr(settings, "ORB_TREND_DAY_ENABLED", True))
+        if not (self.fasttrack_enabled or validated_on):
             return None
         if not session_ctx.get("is_market_open") or not session_ctx.get("new_entries_allowed"):
             return None
         if (state_dict.get("macro_embargo") or {}).get("embargo_active"):
             return None
-        if state_dict.get("breaking_news"):
-            return None
         data_age = (state_dict.get("data_sources") or {}).get("data_age_seconds")
         if data_age is not None and float(data_age) > 30.0:
             return None
+        has_breaking_news = bool(state_dict.get("breaking_news"))
 
-        candidates: List[tuple[int, float, str, str, int, Dict[str, Any], Dict[str, Any]]] = []
+        candidates: List[tuple[int, int, float, str, str, int, Dict[str, Any], Dict[str, Any]]] = []
         indices = state_dict.get("indices") or {}
         for idx_k, opt_pfx, step, sig_key in (
             ("NIFTY50", "NIFTY", 50, "quant_signal"),
@@ -81,15 +86,23 @@ class StrategyBrain:
             sig_conf = int(qsig.get("signal_confidence") or 0)
             idx_doc = indices.get(idx_k) or {}
             spot = float(idx_doc.get("ltp") or 0.0)
-            if rec_act in ("ENTER_CALL", "ENTER_PUT") and sig_conf >= 94 and spot > 0:
-                score_rank = abs(float(qsig.get("micro_score") or 0.0)) + (10.0 if idx_k == "NIFTY50" else 0.0)
-                candidates.append((sig_conf, score_rank, idx_k, opt_pfx, step, qsig, idx_doc))
+            if rec_act not in ("ENTER_CALL", "ENTER_PUT") or spot <= 0:
+                continue
+            validated = (
+                validated_on
+                and bool(qsig.get("validated_playbook"))
+                and str(qsig.get("playbook") or "").upper() in VALIDATED_PLAYBOOKS
+            )
+            if not validated and not (self.fasttrack_enabled and sig_conf >= 94 and not has_breaking_news):
+                continue
+            score_rank = abs(float(qsig.get("micro_score") or 0.0)) + (10.0 if idx_k == "NIFTY50" else 0.0)
+            candidates.append((int(validated), sig_conf, score_rank, idx_k, opt_pfx, step, qsig, idx_doc))
 
         if not candidates:
             return None
 
-        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        sig_conf, _, idx_k, opt_pfx, step, qsig, idx_doc = candidates[0]
+        candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        validated, sig_conf, _, idx_k, opt_pfx, step, qsig, idx_doc = candidates[0]
         rec_action = str(qsig["recommended_action"]).upper()
         spot = float(idx_doc["ltp"])
         opt_side = "CE" if rec_action == "ENTER_CALL" else "PE"
@@ -111,17 +124,20 @@ class StrategyBrain:
             "direction": "BULLISH" if opt_side == "CE" else "BEARISH",
             "setup": setup_tag,
             "symbol": symbol,
-            "lots": 2 if sig_conf >= 95 else 1,
+            "lots": 1 if validated else (2 if sig_conf >= 95 else 1),
             "confidence": sig_conf,
             "direction_confidence": sig_conf,
             "setup_confidence": sig_conf,
             "entry_confidence": sig_conf,
-            "provider": "quant_alpha_fasttrack",
+            "provider": "validated_playbook" if validated else "quant_alpha_fasttrack",
             "reason": (
-                f"[FAST-TRACK {idx_k} {playbook}] {rec_action} {symbol} (conf={sig_conf}%, micro={qsig.get('micro_score')}, "
+                f"[{'VALIDATED' if validated else 'FAST-TRACK'} {idx_k} {playbook}] {rec_action} {symbol} (conf={sig_conf}%, micro={qsig.get('micro_score')}, "
                 f"rev={qsig.get('reversal_detected')}, spot={spot:.1f} vs VWAP {idx_doc.get('spot_eq_vwap', 0)}): {ev_tags}"
             ),
         }
+        if validated:
+            raw_dec["validated_playbook"] = True
+            raw_dec["exit_plan"] = dict(qsig.get("exit_plan") or {})
         return self.llm_client._enforce_contract1(
             raw_dec,
             session_ctx=session_ctx,
@@ -422,8 +438,8 @@ class StrategyBrain:
                     just_ignited = (not self._was_breakout_hot) and breakout_hot and time_since_last_call >= 3.0
                     self._was_breakout_hot = breakout_hot
 
-                    # Sub-Second QuantAlpha Fast-Track for A++ breakouts & reversals (>=94% conviction):
-                    # Races LLM confirmation with a tight 4.0s timeout so 15s free-LLM lag never misses fast moves!
+                    # Deterministic QuantAlpha entries: validated playbooks execute directly; the opt-in A++ fast-track
+                    # (>=94%) races LLM confirmation with a 4.0s timeout so free-LLM lag never misses fast moves.
                     fast_cand = None
                     cd_rem_now = int((exec_state or {}).get("cooldown_remaining_seconds") or 0)
                     if (
@@ -433,7 +449,19 @@ class StrategyBrain:
                     ):
                         fast_cand = self._build_quant_fasttrack_decision(state_dict, session_ctx, server_factor_audit)
 
-                    if fast_cand and (fast_cand.get("risk_controls") or {}).get("execution_authorized"):
+                    if (
+                        fast_cand
+                        and fast_cand.get("validated_playbook")
+                        and (fast_cand.get("risk_controls") or {}).get("execution_authorized")
+                    ):
+                        # Validated playbooks execute their tested rule as-is; the LLM cannot veto or resize them
+                        self._last_fasttrack_ts = time.time()
+                        decision = fast_cand
+                        logger.info(
+                            f"VALIDATED PLAYBOOK {fast_cand.get('setup')}: {fast_cand['action']} {fast_cand['symbol']} "
+                            f"(exit plan {fast_cand.get('exit_plan')})"
+                        )
+                    elif fast_cand and (fast_cand.get("risk_controls") or {}).get("execution_authorized"):
                         should_call_llm = True
                         self.last_state_hash = state_hash
                         self.last_llm_call = time.time()

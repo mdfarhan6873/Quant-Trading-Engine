@@ -34,6 +34,8 @@ from strategy_engine.state_builder import (
 
 def run_offline_unit_checks():
     print("=== 1. OFFLINE UNIT CHECKS (Upstox V3, Greeks, PaperTrader, StateBuilder, Contract 1) ===")
+    # The discretionary entry-gate checks below need the opt-in unvalidated path; section (l) covers the default-off policy
+    settings.ALLOW_UNVALIDATED_ENTRIES = True
     pnode = PrimaryDataNode()
     v3_tick = {
         "feeds": {
@@ -2252,21 +2254,184 @@ def run_offline_unit_checks():
 
             # 5. Dual-Index Fast-Track (automatically picks BANKNIFTY when BankNifty fires A++ signal & NIFTY is flat!)
             brain_ft = StrategyBrain(mode="PAPER")
-            ft_bn = brain_ft._build_quant_fasttrack_decision(
-                {
-                    "data_sources": {"data_age_seconds": 1.0},
-                    "macro_embargo": {"embargo_active": False},
-                    "breaking_news": [],
-                    "indices": {"NIFTY50": {"ltp": 26000.0}, "BANKNIFTY": {"ltp": 64200.0, "spot_eq_vwap": 64400.0}},
-                    "quant_signal": {"recommended_action": "OBSERVE", "signal_confidence": 0},
-                    "quant_signal_banknifty": {"recommended_action": "ENTER_PUT", "signal_confidence": 95, "micro_score": -82.0, "is_reversal_play": True, "playbook": "REVERSAL_EXHAUSTION_FADE", "reversal_detected": "BEARISH_TOP_REVERSAL", "evidence": ["L2_ASK_ABSORB", "VAH_80PCT_REJECT"]},
-                },
-                session_ctx={"is_market_open": True, "new_entries_allowed": True, "market_session": "MIDDAY_CONSOLIDATION"},
-                server_factor_audit=None,
-            )
+            assert brain_ft.fasttrack_enabled is bool(settings.QUANT_FASTTRACK_ENABLED), "Fast-track must follow QUANT_FASTTRACK_ENABLED"
+            ft_state = {
+                "data_sources": {"data_age_seconds": 1.0},
+                "macro_embargo": {"embargo_active": False},
+                "breaking_news": [],
+                "indices": {"NIFTY50": {"ltp": 26000.0}, "BANKNIFTY": {"ltp": 64200.0, "spot_eq_vwap": 64400.0}},
+                "quant_signal": {"recommended_action": "OBSERVE", "signal_confidence": 0},
+                "quant_signal_banknifty": {"recommended_action": "ENTER_PUT", "signal_confidence": 95, "micro_score": -82.0, "is_reversal_play": True, "playbook": "REVERSAL_EXHAUSTION_FADE", "reversal_detected": "BEARISH_TOP_REVERSAL", "evidence": ["L2_ASK_ABSORB", "VAH_80PCT_REJECT"]},
+            }
+            ft_ctx = {"is_market_open": True, "new_entries_allowed": True, "market_session": "MIDDAY_CONSOLIDATION"}
+            brain_ft.fasttrack_enabled = False
+            assert brain_ft._build_quant_fasttrack_decision(ft_state, session_ctx=ft_ctx, server_factor_audit=None) is None, "Disabled fast-track must never synthesize entries"
+            brain_ft.fasttrack_enabled = True
+            ft_bn = brain_ft._build_quant_fasttrack_decision(ft_state, session_ctx=ft_ctx, server_factor_audit=None)
             assert ft_bn and ft_bn["action"] == "ENTER_PUT" and ft_bn["instrument"] == "BANKNIFTY" and ft_bn["symbol"] == "OPT:BANKNIFTY:64400PE", f"Bad Dual-Index Fast-Track: {ft_bn}"
 
-            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
+            # (l) Validated NARROW_ORB_TREND_DAY playbook: signal, alpha, brain, Contract 1, RiskManager entry/exit policy
+            from strategy_engine import orb_trend_day as orb
+            from strategy_engine.quant_alpha import evaluate_quant_alpha as _eval_qa
+
+            def _ist_ts(day_iso, hh, mm):
+                d_o = _dt.date.fromisoformat(day_iso)
+                return int(IST.localize(_dt.datetime(d_o.year, d_o.month, d_o.day, hh, mm)).timestamp())
+
+            def _bar(ts, hi, lo, close):
+                return {"timestamp": ts, "open": close, "high": hi, "low": lo, "close": close, "volume": 0}
+
+            orb_today = "2026-12-08"
+            hist_days = []
+            d_cur = _dt.date(2026, 12, 7)
+            while len(hist_days) < 22:
+                if d_cur.weekday() < 5:
+                    hist_days.insert(0, d_cur.isoformat())
+                d_cur -= _dt.timedelta(days=1)
+            hist_candles = []
+            for k_d, day_iso in enumerate(hist_days):
+                w_d = 40.0 + k_d
+                for mm_d in (15, 20, 25):
+                    hist_candles.append(_bar(_ist_ts(day_iso, 9, mm_d), 26000.0 + w_d, 26000.0, 26000.0 + w_d / 2))
+                hist_candles.append(_bar(_ist_ts(day_iso, 9, 30), 26200.0, 25800.0, 26000.0))
+            hist_candles.append(_bar(_ist_ts(orb_today, 9, 15), 26500.0, 25500.0, 26000.0))
+            orb_hist = orb.compute_or_width_history(hist_candles, orb_today)
+            assert len(orb_hist["widths"]) == 20 and orb_hist["days"][-1] == hist_days[-1] and orb_hist["widths"][0] == 42.0, f"Bad OR width history: {orb_hist}"
+            assert orb.narrow_threshold(orb_hist["widths"]) == 50.0, "p40 of widths 42..61 must be 50"
+
+            day_bars = [
+                _bar(_ist_ts(orb_today, 9, 15 + m), 26030.0 if m == 3 else 26020.0, 26000.0 if m == 7 else 26010.0, 26015.0)
+                for m in range(15)
+            ]
+            for m in range(15, 47):
+                hh_m, mm_m = divmod(9 * 60 + 15 + m, 60)
+                day_bars.append(_bar(_ist_ts(orb_today, hh_m, mm_m), 26025.0, 26005.0, 26015.0))
+            brk_ts = _ist_ts(orb_today, 10, 2)
+            day_bars.append(_bar(brk_ts, 26040.0, 26020.0, 26036.0))
+            forming_bar = _bar(brk_ts + 60, 26045.0, 25990.0, 25990.0)
+
+            sig_wait = orb.evaluate_narrow_orb(day_bars, orb_today, orb_hist["widths"], now_ts=_ist_ts(orb_today, 9, 25) + 5)
+            assert sig_wait["status"] == "WAITING_OPENING_RANGE" and not sig_wait["entry_signal"], f"{sig_wait}"
+            sig_armed = orb.evaluate_narrow_orb(day_bars, orb_today, orb_hist["widths"], now_ts=_ist_ts(orb_today, 10, 0) + 5)
+            assert sig_armed["status"] == "ARMED" and sig_armed["narrow"] and sig_armed["or_width"] == 30.0, f"{sig_armed}"
+            sig_go = orb.evaluate_narrow_orb(day_bars + [forming_bar], orb_today, orb_hist["widths"], now_ts=brk_ts + 64)
+            assert sig_go["status"] == "TRIGGERED" and sig_go["entry_signal"] and sig_go["side"] == "CALL", f"Bad ORB trigger (forming bar must be ignored): {sig_go}"
+            assert sig_go["index_stop"] == 26000.0 and sig_go["breakout_time"] == "10:02", f"{sig_go}"
+            sig_late = orb.evaluate_narrow_orb(day_bars, orb_today, orb_hist["widths"], now_ts=brk_ts + 60 + orb.MAX_SIGNAL_AGE_SEC + 20)
+            assert sig_late["status"] == "TRIGGERED_EARLIER" and not sig_late["entry_signal"], f"Stale breakout must not enter: {sig_late}"
+            sig_midfetch = orb.evaluate_narrow_orb(day_bars, orb_today, orb_hist["widths"], now_ts=brk_ts + 64, data_ts=brk_ts + 58)
+            assert sig_midfetch["status"] == "ARMED" and not sig_midfetch["entry_signal"], f"Breakout bar fetched before its close must not trigger: {sig_midfetch}"
+            sig_stalled = orb.evaluate_narrow_orb(day_bars, orb_today, orb_hist["widths"], now_ts=brk_ts + 60 + orb.MAX_SIGNAL_AGE_SEC + 20, data_ts=brk_ts + 61)
+            assert sig_stalled["status"] == "TRIGGERED_EARLIER" and not sig_stalled["entry_signal"], f"Stalled candle feed must not make an old breakout look fresh: {sig_stalled}"
+            wide_bars = [dict(b) for b in day_bars]
+            wide_bars[3]["high"] = 26060.0
+            sig_wide = orb.evaluate_narrow_orb(wide_bars, orb_today, orb_hist["widths"], now_ts=brk_ts + 64)
+            assert sig_wide["status"] == "RANGE_TOO_WIDE" and not sig_wide["entry_signal"], f"{sig_wide}"
+            sig_nohist = orb.evaluate_narrow_orb(day_bars, orb_today, orb_hist["widths"][:9], now_ts=brk_ts + 64)
+            assert sig_nohist["status"] == "INSUFFICIENT_HISTORY" and not sig_nohist["entry_signal"], f"{sig_nohist}"
+
+            assert orb.exit_reason("CALL", 26000.0, 25999.5, "11:00:00") == "ORB_INDEX_STOP"
+            assert orb.exit_reason("PUT", 26030.0, 26030.0, "11:00:00") == "ORB_INDEX_STOP"
+            assert orb.exit_reason("CALL", 26000.0, 26050.0, "15:09:59") is None
+            assert orb.exit_reason("CALL", 26000.0, 26050.0, "15:10:00") == "ORB_TIME_EXIT_1510"
+            assert orb.exit_reason("CALL", 26000.0, 0.0, "12:00:00", option_ltp=44.0, entry_price=100.0) == "ORB_DISASTER_STOP"
+            assert orb.itm_strike(26036.0, "CALL") == 25950 and orb.itm_strike(26036.0, "PUT") == 26150
+
+            orb_ctx = get_market_session_context(IST.localize(_dt.datetime(2026, 12, 8, 10, 3, 4)))
+            orb_state = {
+                "session_context": orb_ctx,
+                "market_time": orb_ctx["market_time"],
+                "indices": {"NIFTY50": {"ltp": 26036.0, "orb_trend_day": sig_go}, "BANKNIFTY": {"ltp": 60100.0, "orb_trend_day": sig_go}},
+                "macro_embargo": {"embargo_active": False},
+                "data_sources": {"data_age_seconds": 1.0},
+                "breaking_news": [{"title": "Unrelated global headline"}],
+            }
+            qsig_orb = _eval_qa(orb_state, "NIFTY50")
+            assert qsig_orb["playbook"] == orb.PLAYBOOK and qsig_orb["validated_playbook"] is True and qsig_orb["recommended_action"] == "ENTER_CALL", f"{qsig_orb}"
+            assert qsig_orb["exit_plan"]["index_stop"] == 26000.0 and qsig_orb["exit_plan"]["profile"] == orb.EXIT_PROFILE, f"{qsig_orb}"
+            assert _eval_qa(orb_state, "BANKNIFTY")["playbook"] != orb.PLAYBOOK, "Narrow ORB is validated for NIFTY only"
+            emb_qsig = _eval_qa({**orb_state, "macro_embargo": {"embargo_active": True, "reason": "MACRO_EVENT_EMBARGO:RBI_MPC_POLICY"}}, "NIFTY50")
+            assert emb_qsig["validated_playbook"] is False and emb_qsig["playbook"] == "MACRO_EVENT_EMBARGO", f"{emb_qsig}"
+
+            orb_state["quant_signal"] = qsig_orb
+            orb_state["quant_signal_banknifty"] = {"recommended_action": "ENTER_PUT", "signal_confidence": 96, "playbook": "REVERSAL_EXHAUSTION_FADE", "is_reversal_play": True}
+            bearish_audit = {
+                "summary_metrics": {"dominant_bias": "BEARISH", "net_alignment_pct": 88.0},
+                "factors": [{"id": i_f, "name": f"F{i_f}", "status": "AVAILABLE", "evidence": "BEARISH", "critical": False} for i_f in range(1, 21)],
+            }
+            brain_orb = StrategyBrain(mode="PAPER")
+            brain_orb.fasttrack_enabled = False
+            orb_dec = brain_orb._build_quant_fasttrack_decision(orb_state, session_ctx=orb_ctx, server_factor_audit=bearish_audit)
+            assert orb_dec and orb_dec.get("validated_playbook") and orb_dec["setup"] == orb.PLAYBOOK and orb_dec["symbol"] == "OPT:NIFTY:25950CE" and orb_dec["lots"] == 1, f"Validated ORB must build with fast-track off: {orb_dec}"
+            assert (orb_dec.get("risk_controls") or {}).get("execution_authorized"), f"Contract 1 must not veto validated ORB on 32-factor bias: {orb_dec.get('risk_controls')}"
+            settings.ORB_TREND_DAY_ENABLED = False
+            assert brain_orb._build_quant_fasttrack_decision(orb_state, session_ctx=orb_ctx, server_factor_audit=None) is None, "ORB_TREND_DAY_ENABLED=false must disable validated entries"
+            settings.ORB_TREND_DAY_ENABLED = True
+            llm_spoof = LLMClient()._parse_json('{"action":"ENTER_CALL","setup":"NARROW_ORB_TREND_DAY","validated_playbook":true,"exit_plan":{"index_stop":1},"_quant_signal":{"validated_playbook":true}}')
+            assert not any(k in llm_spoof for k in ("validated_playbook", "exit_plan", "_quant_signal")), f"LLM output must not carry server-only keys: {llm_spoof}"
+
+            settings.ALLOW_UNVALIDATED_ENTRIES = False
+            await redis_db.set_json(f"RISK:PLAYBOOK_TRADED:{orb_today}", [])
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            orb_rm = RiskManager(mode="PAPER")
+            await orb_rm.paper_trader.hydrate_from_redis()
+            orb_rm.last_trade_closed_time = 0.0
+            orb_rm.daily_trades_count = 0
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 26036.0, "timestamp": time.time()})
+            await redis_db.set_json("LTP:OPT:NIFTY:25950CE", {"ltp": 140.0, "bid": 139.8, "ask": 140.2, "timestamp": time.time()})
+
+            def _llm_entry(**extra):
+                base = {"action": "ENTER_CALL", "direction": "BULLISH", "symbol": "OPT:NIFTY:25950CE", "lots": 1, "confidence": 95, "entry_confidence": 95,
+                        "setup": "PULLBACK_TREND_CONTINUATION", "provider": "tokenrouter", "_session_ctx": orb_ctx, "_data_age_seconds": 1.0}
+                base.update(extra)
+                return base
+
+            unval = _llm_entry()
+            await orb_rm.process_decision(unval)
+            assert unval["risk_controls"]["execution_authorized"] is False and "UNVALIDATED_SETUP_ADVISORY_ONLY" in unval["risk_controls"]["block_reasons"], f"{unval['risk_controls']}"
+            spoof = _llm_entry(setup=orb.PLAYBOOK, validated_playbook=True, _quant_signal={"playbook": "PULLBACK_TREND_CONTINUATION", "recommended_action": "ENTER_CALL"})
+            await orb_rm.process_decision(spoof)
+            assert "UNVALIDATED_SETUP_ADVISORY_ONLY" in spoof["risk_controls"]["block_reasons"], f"Unbacked validated claim must be refused: {spoof['risk_controls']}"
+
+            def _with_rm_ctx(dec):
+                dec.update({"_session_ctx": orb_ctx, "_data_age_seconds": 1.0, "_quant_signal": qsig_orb, "_macro_embargo": {"embargo_active": False}, "_quant_intel": {}})
+                return dec
+
+            assert await orb_rm.process_decision(_with_rm_ctx(orb_dec)) is True and orb_dec["risk_controls"]["execution_authorized"] is True, f"Validated ORB denied: {orb_dec['risk_controls']}"
+            orb_pos = (await redis_db.get_json("PAPER_POSITIONS") or {}).get("OPT:NIFTY:25950CE") or {}
+            assert int(orb_pos.get("net_qty") or 0) == 65 and orb_pos.get("exit_profile") == orb.EXIT_PROFILE and orb_pos.get("orb_side") == "CALL" and orb_pos.get("index_stop") == 26000.0, f"{orb_pos}"
+            assert abs(float(orb_pos["stop_loss"]) - orb.disaster_stop_price(float(orb_pos["avg_price"]))) < 0.01, f"ORB broker stop must be the disaster level: {orb_pos}"
+
+            orb_dec2 = _with_rm_ctx(brain_orb._build_quant_fasttrack_decision(orb_state, session_ctx=orb_ctx, server_factor_audit=None))
+            await orb_rm.process_decision(orb_dec2)
+            assert "PLAYBOOK_ALREADY_TRADED_TODAY" in orb_dec2["risk_controls"]["block_reasons"], f"{orb_dec2['risk_controls']}"
+            llm_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:25950CE", "confidence": 92, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+            await orb_rm.process_decision(llm_exit)
+            assert "FIXED_EXIT_PLAN_ACTIVE" in llm_exit["risk_controls"]["block_reasons"] and "OPT:NIFTY:25950CE" in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"{llm_exit['risk_controls']}"
+            await orb_rm.process_decision({"action": "HOLD", "symbol": "OPT:NIFTY:25950CE", "stop_loss": 139.0, "take_profit": 150.0, "_session_ctx": orb_ctx})
+            orb_pos = (await redis_db.get_json("PAPER_POSITIONS") or {})["OPT:NIFTY:25950CE"]
+            assert not orb_pos.get("custom_stop_loss") and not orb_pos.get("take_profit"), f"AI SL/TP edits must not touch the validated exit plan: {orb_pos}"
+
+            ctx_1100 = get_market_session_context(IST.localize(_dt.datetime(2026, 12, 8, 11, 0, 0)))
+            orb_positions = await redis_db.get_json("PAPER_POSITIONS") or {}
+            orb_positions["OPT:NIFTY:25950CE"]["entry_time"] = time.time() - 3600.0
+            for opt_px in (210.0, 141.0, 120.0):
+                await redis_db.set_json("LTP:OPT:NIFTY:25950CE", {"ltp": opt_px, "bid": opt_px - 0.2, "ask": opt_px + 0.2, "timestamp": time.time()})
+                assert await orb_rm._evaluate_position_risk_rules(orb_positions, ctx_1100) is None, f"Generic BE/TSL/SL must not exit the ORB position at ₹{opt_px}"
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25999.0, "timestamp": time.time() - 120.0})
+            assert await orb_rm._evaluate_position_risk_rules(orb_positions, ctx_1100) is None, "Stale index ticks must not trigger the index stop"
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25999.0, "timestamp": time.time()})
+            stop_req = await orb_rm._evaluate_position_risk_rules(orb_positions, ctx_1100)
+            assert stop_req and stop_req["action"] == "SELL" and "ORB_INDEX_STOP" in stop_req["reason"], f"{stop_req}"
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 26080.0, "timestamp": time.time()})
+            ctx_1510 = get_market_session_context(IST.localize(_dt.datetime(2026, 12, 8, 15, 10, 0)))
+            time_req = await orb_rm._evaluate_position_risk_rules(orb_positions, ctx_1510)
+            assert time_req and "ORB_TIME_EXIT_1510" in time_req["reason"], f"{time_req}"
+            await orb_rm.process_decision(time_req)
+            assert "OPT:NIFTY:25950CE" not in (await redis_db.get_json("PAPER_POSITIONS") or {}), "ORB time exit must close the position"
+            settings.ALLOW_UNVALIDATED_ENTRIES = True
+
+            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Validated Narrow-ORB entry/exit policy, SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

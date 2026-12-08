@@ -12,6 +12,13 @@ from core.config import settings
 from core.database import DB_PATH, init_db, log_trade
 from core.redis_client import redis_db
 from execution_engine.paper_trader import PaperTrader
+from strategy_engine.orb_trend_day import (
+    EXIT_PROFILE as ORB_EXIT_PROFILE,
+    TIME_EXIT_HHMM as ORB_TIME_EXIT_HHMM,
+    VALIDATED_PLAYBOOKS,
+    disaster_stop_price,
+    exit_reason as orb_exit_reason,
+)
 
 logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
@@ -841,6 +848,8 @@ class RiskManager:
             return {"status": "error", "message": "No matching open position found."}
 
         pos = positions[matched_sym]
+        if ai_tighten_only and pos.get("exit_profile"):
+            return {"status": "skipped", "message": "Validated exit plan active; AI target updates ignored."}
         net_qty = int(pos.get("net_qty") or 0)
         tick = await self.paper_trader.get_live_quote(matched_sym)
         cur_ltp = float((tick or {}).get("ltp") or pos.get("current_ltp") or pos.get("avg_price") or 0.0)
@@ -1148,6 +1157,8 @@ class RiskManager:
             logger.warning(msg)
             return result
 
+        validated_sig: Optional[Dict[str, Any]] = None
+        trade_day = str(session_ctx.get("trade_date") or datetime.datetime.now(IST).date().isoformat())
         if is_entry:
             if self.enforce_market_hours:
                 if not session_ctx.get("is_market_open", True):
@@ -1159,6 +1170,23 @@ class RiskManager:
                     return _deny(
                         f"SESSION_EMBARGO:{market_session}",
                         f"CLOSING EMBARGO BLOCK: Phase {market_session} blocks new option buys.",
+                    )
+
+            validated_sig = await self._verified_validated_signal(decision, raw_action)
+            risk_controls["validated_playbook"] = validated_sig is not None
+            if validated_sig is None and not bool(getattr(settings, "ALLOW_UNVALIDATED_ENTRIES", False)):
+                await self.sync_execution_state()
+                return _deny(
+                    "UNVALIDATED_SETUP_ADVISORY_ONLY",
+                    f"ENTRY POLICY: {decision.get('setup') or raw_action} is not a validated playbook; recorded as advisory only.",
+                )
+            if validated_sig is not None:
+                traded_today = await redis_db.get_json(f"RISK:PLAYBOOK_TRADED:{trade_day}") or []
+                if str(decision.get("setup") or "").upper() in traded_today:
+                    await self.sync_execution_state()
+                    return _deny(
+                        "PLAYBOOK_ALREADY_TRADED_TODAY",
+                        f"ENTRY POLICY: {decision.get('setup')} already traded on {trade_day} (one trade per session).",
                     )
 
             data_age = decision.get("_data_age_seconds")
@@ -1180,7 +1208,7 @@ class RiskManager:
                 .get("critical_failures", 0)
                 or 0
             )
-            if crit_failures > 0:
+            if crit_failures > 0 and validated_sig is None:
                 await self.sync_execution_state()
                 return _deny(
                     f"CRITICAL_FEED_FAILURE:{crit_failures}",
@@ -1210,7 +1238,7 @@ class RiskManager:
                 risk_controls["block_reasons"] = block_reasons
 
             min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
-            if effective_entry_conf < min_conf:
+            if effective_entry_conf < min_conf and validated_sig is None:
                 await self.sync_execution_state()
                 return _deny(
                     f"LOW_ENTRY_CONFIDENCE:{effective_entry_conf:.0f}<{min_conf}",
@@ -1266,7 +1294,10 @@ class RiskManager:
                 )
 
             is_scalp_setup = str(decision.get("setup") or "").upper().startswith("SCALP_")
-            chase_veto = await self._check_anti_late_chase(raw_action, symbol, decision, is_scalp_setup)
+            if validated_sig is not None:
+                chase_veto = await self._macro_embargo_veto(decision)
+            else:
+                chase_veto = await self._check_anti_late_chase(raw_action, symbol, decision, is_scalp_setup)
             if chase_veto:
                 await self.sync_execution_state()
                 return _deny(
@@ -1297,19 +1328,22 @@ class RiskManager:
 
             # Risk-budget, Drawdown-Adaptive & VIX-scaled lot sizing
             # Throttles immediately to 1 lot while in intraday drawdown or after any loss; scales to 2 lots only when green!
-            lots = max(1, min(2, int(decision.get("lots") or decision.get("qty") or 1)))
-            if confidence >= 96 and self.consecutive_losses == 0 and self.daily_pnl >= 0.0:
-                lots = max(lots, 2)
-            if self.consecutive_losses >= 1 or self.daily_pnl < 0.0:
+            if validated_sig is not None:
                 lots = 1
+            else:
+                lots = max(1, min(2, int(decision.get("lots") or decision.get("qty") or 1)))
+                if confidence >= 96 and self.consecutive_losses == 0 and self.daily_pnl >= 0.0:
+                    lots = max(lots, 2)
+                if self.consecutive_losses >= 1 or self.daily_pnl < 0.0:
+                    lots = 1
 
-            vix_tick = await redis_db.get_json("LTP:INDEX:INDIAVIX") or {}
-            vix_val = float(vix_tick.get("ltp") or 0.0)
-            vix_chg_sz = float(decision.get("_vix_chg_pct") if decision.get("_vix_chg_pct") is not None else (vix_tick.get("pct_change") or 0.0))
-            if vix_val >= 20.5 or vix_chg_sz <= -8.0:
-                lots = 1
-            elif vix_val >= 18.0 or vix_chg_sz <= -5.5:
-                lots = max(1, lots // 2)
+                vix_tick = await redis_db.get_json("LTP:INDEX:INDIAVIX") or {}
+                vix_val = float(vix_tick.get("ltp") or 0.0)
+                vix_chg_sz = float(decision.get("_vix_chg_pct") if decision.get("_vix_chg_pct") is not None else (vix_tick.get("pct_change") or 0.0))
+                if vix_val >= 20.5 or vix_chg_sz <= -8.0:
+                    lots = 1
+                elif vix_val >= 18.0 or vix_chg_sz <= -5.5:
+                    lots = max(1, lots // 2)
             est_px = q_ask if q_ask > 0 else float((q_tick or {}).get("ltp") or 0.0)
             ref_quotes = decision.get("_ref_opt_quotes") or {}
             ref_px = float(ref_quotes.get(symbol.upper()) or 0.0)
@@ -1336,6 +1370,19 @@ class RiskManager:
             decision["lots"] = lots
             qty = lots * base_lot
         elif action == "SELL":
+            if raw_action in ("EXIT", "REDUCE") and decision.get("provider"):
+                fixed_plan_sym = next(
+                    (
+                        s for s, p in current_positions.items()
+                        if int((p or {}).get("net_qty") or 0) != 0 and (p or {}).get("exit_profile")
+                    ),
+                    None,
+                )
+                if fixed_plan_sym:
+                    return _deny(
+                        "FIXED_EXIT_PLAN_ACTIVE",
+                        f"Exit Policy: {fixed_plan_sym} follows its validated exit plan; ignoring discretionary {raw_action}.",
+                    )
             qty = 0
             requested_qty = int(decision.get("_exact_exit_qty") or 0)
             if symbol and symbol in current_positions and int(current_positions[symbol].get("net_qty", 0) or 0) != 0:
@@ -1480,7 +1527,10 @@ class RiskManager:
                         "entry_rag": entry_rag_ctx,
                     }
                     ai_tp_val = float(decision.get("take_profit") or 0.0)
-                    if ai_tp_val > fill_price * 1.02:
+                    if validated_sig is not None:
+                        live_pos.update(self._validated_position_fields(decision, validated_sig, fill_price))
+                        init_sl = live_pos["stop_loss"]
+                    elif ai_tp_val > fill_price * 1.02:
                         live_pos["take_profit"] = round(ai_tp_val, 2)
                     await self._sync_broker_sl_order(symbol, live_pos, qty, target_sl=init_sl)
                     live_doc[symbol] = live_pos
@@ -1508,6 +1558,13 @@ class RiskManager:
             if action == "BUY":
                 self.daily_trades_count += 1
                 logger.info(f"Trade Execution Count: {self.daily_trades_count}/{self.max_daily_trades} for today.")
+                if validated_sig is not None:
+                    traded_key = f"RISK:PLAYBOOK_TRADED:{trade_day}"
+                    traded_today = await redis_db.get_json(traded_key) or []
+                    setup_done = str(decision.get("setup") or "").upper()
+                    if setup_done not in traded_today:
+                        traded_today.append(setup_done)
+                    await redis_db.set_json(traded_key, traded_today, ex=172800)
                 if self.mode == "PAPER":
                     entry_rag_ctx = await self._capture_entry_rag_context(raw_action, decision, symbol)
                     if entry_rag_ctx:
@@ -1602,7 +1659,9 @@ class RiskManager:
                     if init_sl:
                         pos_doc[symbol]["stop_loss"] = init_sl
                     ai_tp_val = float(decision.get("take_profit") or 0.0)
-                    if avg_p > 0 and ai_tp_val > avg_p * 1.02:
+                    if validated_sig is not None and avg_p > 0:
+                        pos_doc[symbol].update(self._validated_position_fields(decision, validated_sig, avg_p))
+                    elif avg_p > 0 and ai_tp_val > avg_p * 1.02:
                         pos_doc[symbol]["take_profit"] = round(ai_tp_val, 2)
                     if symbol in self._entry_rag_contexts:
                         pos_doc[symbol]["entry_rag"] = self._entry_rag_contexts[symbol]
@@ -1614,6 +1673,117 @@ class RiskManager:
 
         await self.sync_execution_state()
         return order_id is not None
+
+    async def _verified_validated_signal(self, decision: Dict[str, Any], raw_action: str) -> Optional[Dict[str, Any]]:
+        """Server-side quant signal backing a validated-playbook entry, or None when the claim does not check out."""
+        if not decision.get("validated_playbook") or not bool(getattr(settings, "ORB_TREND_DAY_ENABLED", True)):
+            return None
+        setup = str(decision.get("setup") or "").upper()
+        if setup not in VALIDATED_PLAYBOOKS:
+            return None
+        qsig = decision.get("_quant_signal")
+        if not isinstance(qsig, dict) or not qsig:
+            state_doc = await redis_db.get_json("FULL_MARKET_STATE") or {}
+            qsig = state_doc.get("quant_signal") or {}
+        plan = qsig.get("exit_plan") if isinstance(qsig.get("exit_plan"), dict) else {}
+        side_ok = (raw_action == "ENTER_CALL" and plan.get("side") == "CALL") or (raw_action == "ENTER_PUT" and plan.get("side") == "PUT")
+        if (
+            bool(qsig.get("validated_playbook"))
+            and str(qsig.get("playbook") or "").upper() == setup
+            and str(qsig.get("recommended_action") or "").upper() == raw_action
+            and side_ok
+            and float(plan.get("index_stop") or 0.0) > 0
+        ):
+            return qsig
+        return None
+
+    async def _macro_embargo_veto(self, decision: Dict[str, Any]) -> Optional[str]:
+        macro_emb_d = decision.get("_macro_embargo")
+        qi = decision.get("_quant_intel")
+        if not isinstance(macro_emb_d, dict) or not isinstance(qi, dict):
+            state_doc = await redis_db.get_json("FULL_MARKET_STATE") or {}
+            if not isinstance(macro_emb_d, dict):
+                macro_emb_d = state_doc.get("macro_embargo") or {}
+            if not isinstance(qi, dict):
+                qi = state_doc.get("quant_intel") or {}
+        if bool(qi.get("macro_embargo_active")):
+            return str(qi.get("macro_embargo_reason") or "MACRO_EVENT_EMBARGO")
+        if bool(macro_emb_d.get("embargo_active")):
+            return str(macro_emb_d.get("reason") or "MACRO_EVENT_EMBARGO")
+        return None
+
+    @staticmethod
+    def _validated_position_fields(decision: Dict[str, Any], validated_sig: Dict[str, Any], entry_price: float) -> Dict[str, Any]:
+        plan = dict(validated_sig.get("exit_plan") or {})
+        return {
+            "exit_profile": plan.get("profile") or ORB_EXIT_PROFILE,
+            "setup": str(decision.get("setup") or "").upper(),
+            "index_key": plan.get("index_key") or "NIFTY50",
+            "orb_side": plan.get("side"),
+            "index_stop": plan.get("index_stop"),
+            "time_exit": plan.get("time_exit") or ORB_TIME_EXIT_HHMM,
+            "stop_loss": disaster_stop_price(entry_price),
+        }
+
+    async def _validated_exit_request(
+        self,
+        symbol: str,
+        pos: Dict[str, Any],
+        qty: int,
+        s_ctx: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Exit plan of validated-playbook positions: index stop, time exit, disaster premium stop."""
+        now = time.time()
+        idx_tick = await redis_db.get_json(f"LTP:INDEX:{pos.get('index_key') or 'NIFTY50'}") or {}
+        idx_ts = float(idx_tick.get("timestamp") or 0.0)
+        if idx_ts > 1e12:
+            idx_ts /= 1000.0
+        index_ltp = float(idx_tick.get("ltp") or 0.0) if (idx_ts <= 0 or (now - idx_ts) <= 30.0) else 0.0
+
+        avg_price = float(pos.get("avg_price") or 0.0)
+        opt_ltp = 0.0
+        tick = await self.paper_trader.get_live_quote(symbol)
+        if tick:
+            t_ts = float(tick.get("timestamp") or 0.0)
+            if t_ts > 1e12:
+                t_ts /= 1000.0
+            if t_ts <= 0 or (now - t_ts) <= 60.0:
+                opt_ltp = float(tick.get("ltp") or 0.0)
+        if opt_ltp > 0:
+            pos["current_ltp"] = opt_ltp
+            pos["unrealized_pnl"] = round((opt_ltp - avg_price) * qty, 2)
+            pos["highest_price"] = max(float(pos.get("highest_price") or avg_price), opt_ltp)
+            pos["lowest_price"] = min(float(pos.get("lowest_price") or avg_price), opt_ltp)
+
+        code = orb_exit_reason(
+            side=str(pos.get("orb_side") or ""),
+            index_stop=pos.get("index_stop"),
+            index_ltp=index_ltp,
+            market_time=str(s_ctx.get("market_time") or ""),
+            option_ltp=opt_ltp,
+            entry_price=avg_price,
+            time_exit=str(pos.get("time_exit") or ORB_TIME_EXIT_HHMM),
+        )
+        if code is None and pos.get("manual_override") and opt_ltp > 0:
+            custom_sl = float(pos.get("custom_stop_loss") or 0.0)
+            tp_target = float(pos.get("take_profit") or 0.0)
+            if custom_sl > 0 and opt_ltp <= custom_sl:
+                code = "MANUAL_STOP_LOSS"
+            elif tp_target > 0 and opt_ltp >= tp_target:
+                code = "MANUAL_TAKE_PROFIT"
+        if code is None:
+            return None
+        logger.warning(
+            f"{code} [{self.mode}] {symbol}: index {index_ltp or 'stale'} vs stop {pos.get('index_stop')}, "
+            f"option ₹{opt_ltp or 'stale'} (entry ₹{avg_price}) at {s_ctx.get('market_time')}"
+        )
+        return {
+            "action": "SELL",
+            "symbol": symbol,
+            "qty": abs(qty),
+            "confidence": 100,
+            "reason": f"{code} ({pos.get('setup') or 'VALIDATED'} exit plan; index {index_ltp or 'n/a'} vs stop {pos.get('index_stop')})",
+        }
 
     async def _check_anti_late_chase(
         self,
@@ -2128,6 +2298,12 @@ class RiskManager:
 
             avg_price = float(pos.get("avg_price", 0.0) or 0.0)
             if avg_price <= 0:
+                continue
+
+            if pos.get("exit_profile") == ORB_EXIT_PROFILE and qty > 0:
+                exit_req = await self._validated_exit_request(symbol, pos, qty, s_ctx)
+                if exit_req:
+                    return exit_req
                 continue
 
             tick = await self.paper_trader.get_live_quote(symbol)

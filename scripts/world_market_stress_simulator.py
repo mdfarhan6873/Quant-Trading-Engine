@@ -43,6 +43,7 @@ from vollib.black_scholes.greeks.analytical import vega as bs_vega
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from core.config import settings
 from core.redis_client import redis_db
 from strategy_engine.episodic_memory import QuantEpisodicMemoryRAG
 from strategy_engine.llm_client import LLMClient
@@ -1373,6 +1374,16 @@ async def verify_async_risk_manager_parity() -> Dict[str, Any]:
     Cross-validates async RiskManager.process_decision + PaperTrader end-to-end across trap,
     chop, wide-spread, stale-feed, and confirmed Sniper breakout scenarios.
     """
+    prev_allow = settings.ALLOW_UNVALIDATED_ENTRIES
+    # These scenarios exercise the discretionary gates, which only run for opted-in unvalidated entries
+    settings.ALLOW_UNVALIDATED_ENTRIES = True
+    try:
+        return await _run_async_risk_manager_parity()
+    finally:
+        settings.ALLOW_UNVALIDATED_ENTRIES = prev_allow
+
+
+async def _run_async_risk_manager_parity() -> Dict[str, Any]:
     rm = RiskManager(mode="PAPER")
     rm.enforce_market_hours = False
     rm.is_halted = False

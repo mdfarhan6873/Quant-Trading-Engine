@@ -11,11 +11,15 @@ Runs in < 2ms per tick on live 32-dimension state to evaluate:
        - REVERSAL_EXHAUSTION_FADE
        - VWAP_RECLAIM_BREAKDOWN
        - NO_EDGE_WAIT
+  5. NARROW_ORB_TREND_DAY (NIFTY only, see orb_trend_day.py) — the only playbook flagged
+     `validated_playbook`; the others are advisory unless ALLOW_UNVALIDATED_ENTRIES is set.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List
+
+from strategy_engine.orb_trend_day import PLAYBOOK as ORB_TREND_DAY_PLAYBOOK, build_exit_plan
 
 
 def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50") -> Dict[str, Any]:
@@ -403,11 +407,25 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     rec_dir = "NEUTRAL"
     sig_conf = 0
     is_reversal_play = False
+    orb_doc = {} if is_bn else (idx_doc.get("orb_trend_day") or {})
+    validated_playbook = False
+    exit_plan = None
 
     if not is_open or not new_entries_allowed or in_pre_embargo_tail or macro_embargo_active:
         playbook = "MACRO_EVENT_EMBARGO" if macro_embargo_active else "SESSION_LOCKED"
         if macro_embargo_active and macro_emb.get("reason"):
             evidence.append(str(macro_emb["reason"]))
+    elif orb_doc.get("entry_signal") and orb_doc.get("side") in ("CALL", "PUT"):
+        playbook = ORB_TREND_DAY_PLAYBOOK
+        rec_action = "ENTER_CALL" if orb_doc["side"] == "CALL" else "ENTER_PUT"
+        rec_dir = "BULLISH" if orb_doc["side"] == "CALL" else "BEARISH"
+        sig_conf = 90
+        validated_playbook = True
+        exit_plan = build_exit_plan(orb_doc)
+        evidence.append(
+            f"ORB15_NARROW(w={orb_doc.get('or_width')}<=p40 {orb_doc.get('width_threshold')}, "
+            f"break {orb_doc.get('breakout_time')}, stop {orb_doc.get('index_stop')})"
+        )
     elif reversal_detected == "BEARISH_TOP_REVERSAL" and not_chasing_put and not in_initial_balance:
         playbook = "REVERSAL_EXHAUSTION_FADE"
         rec_action = "ENTER_PUT"
@@ -546,32 +564,34 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             rec_dir = "BEARISH"
             sig_conf = min(95, max(91, int(77 + abs(micro_score) * 0.20)))
 
-    # Bonus conviction when Auction Value Area or Live ATM IV Velocity confirms direction
-    if rec_action == "ENTER_CALL":
-        if va_state in ("ABOVE_VALUE_AREA", "VAL_REJECTION"):
-            sig_conf = min(97, sig_conf + 1)
-            evidence.append(f"VP:{va_state}")
-        if delta_iv_5m is not None and float(delta_iv_5m) <= -2.0 and not is_reversal_play:
-            evidence.append(f"IV_CRUSH_5M({delta_iv_5m:+.2f}%)")
-    elif rec_action == "ENTER_PUT":
-        if va_state in ("BELOW_VALUE_AREA", "VAH_REJECTION"):
-            sig_conf = min(97, sig_conf + 1)
-            evidence.append(f"VP:{va_state}")
-        if delta_iv_5m is not None and float(delta_iv_5m) >= 1.2:
-            sig_conf = min(97, sig_conf + 1)
-            evidence.append(f"IV_EXPAND_5M({delta_iv_5m:+.2f}%)")
+    # Validated playbooks keep their tested rule unchanged; bonuses and VIX vetoes apply to the rest
+    if not validated_playbook:
+        # Bonus conviction when Auction Value Area or Live ATM IV Velocity confirms direction
+        if rec_action == "ENTER_CALL":
+            if va_state in ("ABOVE_VALUE_AREA", "VAL_REJECTION"):
+                sig_conf = min(97, sig_conf + 1)
+                evidence.append(f"VP:{va_state}")
+            if delta_iv_5m is not None and float(delta_iv_5m) <= -2.0 and not is_reversal_play:
+                evidence.append(f"IV_CRUSH_5M({delta_iv_5m:+.2f}%)")
+        elif rec_action == "ENTER_PUT":
+            if va_state in ("BELOW_VALUE_AREA", "VAH_REJECTION"):
+                sig_conf = min(97, sig_conf + 1)
+                evidence.append(f"VP:{va_state}")
+            if delta_iv_5m is not None and float(delta_iv_5m) >= 1.2:
+                sig_conf = min(97, sig_conf + 1)
+                evidence.append(f"IV_EXPAND_5M({delta_iv_5m:+.2f}%)")
 
-    # Apply VIX safety warnings
-    if rec_action == "ENTER_PUT" and vix_chg <= -5.5 and abs(mom5) < 22.0 * sc:
-        rec_action = "OBSERVE"
-        playbook = "NO_EDGE_WAIT"
-        sig_conf = 0
-        evidence.append("VIX_PUT_VEGA_HEADWIND")
-    elif rec_action == "ENTER_CALL" and vix_chg >= 10.0 and mom5 < 28.0 * sc:
-        rec_action = "OBSERVE"
-        playbook = "NO_EDGE_WAIT"
-        sig_conf = 0
-        evidence.append("VIX_PANIC_SPIKE_BLOCK")
+        # Apply VIX safety warnings
+        if rec_action == "ENTER_PUT" and vix_chg <= -5.5 and abs(mom5) < 22.0 * sc:
+            rec_action = "OBSERVE"
+            playbook = "NO_EDGE_WAIT"
+            sig_conf = 0
+            evidence.append("VIX_PUT_VEGA_HEADWIND")
+        elif rec_action == "ENTER_CALL" and vix_chg >= 10.0 and mom5 < 28.0 * sc:
+            rec_action = "OBSERVE"
+            playbook = "NO_EDGE_WAIT"
+            sig_conf = 0
+            evidence.append("VIX_PANIC_SPIKE_BLOCK")
 
     return {
         "index": index_key,
@@ -589,5 +609,8 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         "recommended_action": rec_action,
         "recommended_direction": rec_dir,
         "signal_confidence": sig_conf,
-        "evidence": (rev_notes + evidence)[:8],
+        "validated_playbook": validated_playbook,
+        "exit_plan": exit_plan,
+        "orb_status": orb_doc.get("status") if orb_doc else None,
+        "evidence": ((evidence + rev_notes) if validated_playbook else (rev_notes + evidence))[:8],
     }
