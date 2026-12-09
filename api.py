@@ -483,7 +483,11 @@ async def set_trading_mode(payload: ModeUpdate, _auth: None = Depends(_require_a
     if target_mode == "LIVE":
         if hasattr(settings, "reload_groww_env"):
             settings.reload_groww_env()
-        has_groww = bool(getattr(settings, "GROWW_API_KEY", "") or getattr(settings, "GROWW_ACCESS_TOKEN", ""))
+        has_groww = bool(
+            getattr(settings, "GROWW_API_KEY", "")
+            or getattr(settings, "GROWW_ACCESS_TOKEN", "")
+            or (getattr(settings, "GROWW_TOTP_TOKEN", "") and getattr(settings, "GROWW_TOTP_SECRET", ""))
+        )
         if not has_groww:
             return {"status": "error", "message": "MISSING_CREDENTIALS"}
         try:
@@ -503,8 +507,12 @@ async def set_trading_mode(payload: ModeUpdate, _auth: None = Depends(_require_a
             groww_router = GrowwRouter()
             groww_ok = await groww_router.login()
             if not groww_ok:
+                auth_err = str(getattr(groww_router, "last_auth_error", "") or "").strip()
                 await groww_router.shutdown()
-                return {"status": "error", "message": "LIVE_BROKER_AUTH_FAILED"}
+                return {
+                    "status": "error",
+                    "message": f"LIVE_BROKER_AUTH_FAILED: {auth_err}" if auth_err else "LIVE_BROKER_AUTH_FAILED",
+                }
             rm.groww_router = groww_router
         except Exception as e:
             logger.error(f"Failed to init Groww live router: {e}")

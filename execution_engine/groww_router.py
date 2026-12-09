@@ -61,6 +61,7 @@ class GrowwRouter:
         self._trading_to_internal: Dict[str, str] = {}
         self.last_order_meta: Dict[str, Dict[str, Any]] = {}
         self.recently_cancelled_ids: Dict[str, float] = {}
+        self.last_auth_error: str = ""
 
         self.client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -95,19 +96,50 @@ class GrowwRouter:
         return self.access_token[:16]
 
     @classmethod
-    def _can_exchange_token(cls) -> bool:
+    def _can_exchange_token(cls, router_inst: Optional["GrowwRouter"] = None) -> bool:
         now = time.time()
         cutoff = now - 86400.0
         while cls._token_exchange_ts and cls._token_exchange_ts[0] < cutoff:
             cls._token_exchange_ts.popleft()
         if len(cls._token_exchange_ts) >= cls.MAX_TOKEN_EXCHANGES_24H:
-            logger.error(
-                f"Groww token exchange paused: reached safety cap ({cls.MAX_TOKEN_EXCHANGES_24H}/24h, Groww hard limit is 150/24h)."
-            )
+            msg = f"Groww daily auth safety cap reached ({cls.MAX_TOKEN_EXCHANGES_24H}/24h); wait for window reset or use GROWW_ACCESS_TOKEN."
+            logger.error(msg)
+            if router_inst is not None:
+                router_inst.last_auth_error = msg
             return False
         if cls._last_token_failure_ts > 0 and (now - cls._last_token_failure_ts) < cls.FAILED_TOKEN_COOLDOWN_SEC:
+            rem = int(max(1, cls.FAILED_TOKEN_COOLDOWN_SEC - (now - cls._last_token_failure_ts)))
+            if router_inst is not None:
+                router_inst.last_auth_error = f"Groww auth cooldown after recent failure; retry in ~{rem}s."
             return False
         return True
+
+    @staticmethod
+    def _sig_hash(key_sig: str) -> str:
+        return hashlib.sha256((key_sig or "").encode("utf-8")).hexdigest()[:16]
+
+    async def _load_cached_token_from_redis(self, session_day: str, key_sig: str) -> Optional[str]:
+        try:
+            from core.redis_client import redis_db
+
+            doc = await redis_db.get_json(f"GROWW:SESSION_TOKEN:{session_day}")
+            if isinstance(doc, dict) and doc.get("token") and doc.get("sig") == self._sig_hash(key_sig):
+                return str(doc["token"]).strip()
+        except Exception:
+            pass
+        return None
+
+    async def _save_cached_token_to_redis(self, session_day: str, key_sig: str, token: str) -> None:
+        try:
+            from core.redis_client import redis_db
+
+            await redis_db.set_json(
+                f"GROWW:SESSION_TOKEN:{session_day}",
+                {"token": token, "sig": self._sig_hash(key_sig), "saved_at": time.time()},
+                ex=86400,
+            )
+        except Exception:
+            pass
 
     @classmethod
     def _record_token_exchange(cls, success: bool) -> None:
@@ -140,6 +172,7 @@ class GrowwRouter:
                 GrowwRouter._shared_token = tok
                 GrowwRouter._shared_token_date = cur_d
                 GrowwRouter._shared_key_sig = self._credential_signature() or tok[:16]
+                await self._save_cached_token_to_redis(cur_d, GrowwRouter._shared_key_sig, tok)
             return tok
 
     async def _ensure_valid_token(self) -> bool:
@@ -217,7 +250,7 @@ class GrowwRouter:
         """Exchanges Groww TOTP Token + TOTP Secret at POST /v1/token/api/access (no daily manual approval needed)."""
         if not (self.totp_token and self.totp_secret):
             return None
-        if not self._can_exchange_token():
+        if not self._can_exchange_token(self):
             return None
         try:
             import pyotp
@@ -252,9 +285,14 @@ class GrowwRouter:
                 logger.error(f"Groww TOTP token exchange returned 200 without token payload: {body}")
             else:
                 self._record_token_exchange(False)
+                if resp.status_code == 429:
+                    self.last_auth_error = "Groww 429 rate limit on /v1/token/api/access (150/24h cap). Wait for reset or use GROWW_ACCESS_TOKEN."
+                else:
+                    self.last_auth_error = f"Groww TOTP auth failed (HTTP {resp.status_code})."
                 logger.error(f"Groww TOTP token exchange failed ({resp.status_code}): {resp.text[:240]}")
         except Exception as e:
             self._record_token_exchange(False)
+            self.last_auth_error = f"Groww TOTP network error: {e}"
             logger.error(f"Groww TOTP token exchange error: {e}")
         return None
 
@@ -262,7 +300,7 @@ class GrowwRouter:
         """Exchanges Groww API Key + Secret checksum at POST /v1/token/api/access for a trading JWT."""
         if not (self.api_key and self.api_secret):
             return None
-        if not self._can_exchange_token():
+        if not self._can_exchange_token(self):
             return None
         ts = str(int(time.time()))
         checksum = self.generate_checksum(self.api_secret, ts)
@@ -289,12 +327,20 @@ class GrowwRouter:
                     logger.info("Groww daily trading access token acquired via API Key + Secret checksum.")
                     return str(tok).strip()
                 self._record_token_exchange(False)
+                self.last_auth_error = "Groww token exchange returned 200 without token payload."
                 logger.error(f"Groww token exchange returned 200 without token payload: {body}")
             else:
                 self._record_token_exchange(False)
+                if resp.status_code == 429:
+                    self.last_auth_error = "Groww 429 rate limit on /v1/token/api/access (150/24h cap). Wait for reset or use GROWW_ACCESS_TOKEN."
+                elif resp.status_code in (401, 403):
+                    self.last_auth_error = f"Groww rejected API key (HTTP {resp.status_code}) — click Approve for today on Groww API Keys page and verify static IP."
+                else:
+                    self.last_auth_error = f"Groww token exchange failed (HTTP {resp.status_code})."
                 logger.error(f"Groww token exchange failed ({resp.status_code}): {resp.text[:240]}")
         except Exception as e:
             self._record_token_exchange(False)
+            self.last_auth_error = f"Groww auth network error: {e}"
             logger.error(f"Groww token exchange error: {e}")
         return None
 
@@ -322,48 +368,75 @@ class GrowwRouter:
                 if st in ("SUCCESS", "OK") or (isinstance(data.get("payload"), dict) and data.get("payload")):
                     return True
             logger.warning(f"Groww token check failed ({resp.status_code}): {resp.text[:200]}")
+            if not self.last_auth_error:
+                if resp.status_code == 429:
+                    self.last_auth_error = "Groww 429 rate limit reached; try again shortly."
+                else:
+                    self.last_auth_error = f"Groww token rejected (HTTP {resp.status_code}) — approve today's key or check VPS static IP."
         except Exception as e:
+            if not self.last_auth_error:
+                self.last_auth_error = f"Groww verification error: {e}"
             logger.error(f"Groww live verification request error: {e}")
         return False
 
     async def login(self) -> bool:
         """
         Authenticates and verifies live session with Groww Trade API v1.
-        Prefers Key+Secret checksum exchange when both are configured, falling back to direct JWT,
-        and awaits NSE FNO/CASH instrument CSV hydration before returning True.
+        Reuses a verified same-day token from memory or Redis before exchanging a new one,
+        avoiding unnecessary calls against Groww's 150/24h `/v1/token/api/access` limit across container restarts.
         """
         try:
             self.sync_credentials_from_env()
+            self.last_auth_error = ""
             logger.info("Authenticating & verifying session with Groww Trade API v1...")
             cur_day = self._current_session_day()
             key_sig = self._credential_signature()
-            candidates: List[str] = []
+
+            async def _activate(tok: str) -> bool:
+                self.session_token = tok
+                self.access_token = tok
+                self._token_date = cur_day
+                self.last_auth_error = ""
+                GrowwRouter._shared_token = tok
+                GrowwRouter._shared_token_date = cur_day
+                GrowwRouter._shared_key_sig = key_sig
+                await self._save_cached_token_to_redis(cur_day, key_sig, tok)
+                await self.load_instruments()
+                logger.info("Groww Trade API v1 verified & armed.")
+                return True
+
+            # 1. Try cached same-day token (memory first, then Redis across container restarts)
+            cached_candidates: List[str] = []
             if (
                 GrowwRouter._shared_token
                 and GrowwRouter._shared_token_date == cur_day
                 and GrowwRouter._shared_key_sig == key_sig
             ):
-                candidates.append(GrowwRouter._shared_token)
-            if self._has_auto_refresh_creds() and not candidates:
+                cached_candidates.append(GrowwRouter._shared_token)
+            else:
+                redis_tok = await self._load_cached_token_from_redis(cur_day, key_sig)
+                if redis_tok:
+                    cached_candidates.append(redis_tok)
+
+            for tok in cached_candidates:
+                if await self._verify_token_live(tok):
+                    return await _activate(tok)
+
+            # 2. Exchange a fresh token or try explicit direct access token
+            self.last_auth_error = ""
+            candidates: List[str] = []
+            if self._has_auto_refresh_creds():
                 exchanged = await self._exchange_access_token()
                 if exchanged:
                     candidates.append(exchanged)
             if self.access_token and self.access_token not in candidates:
                 candidates.append(self.access_token)
-            if self.api_key and len(self.api_key) > 50 and self.api_key not in candidates:
+            if self.api_key and not self.api_secret and len(self.api_key) > 50 and self.api_key not in candidates:
                 candidates.append(self.api_key)
 
             for tok in candidates:
                 if await self._verify_token_live(tok):
-                    self.session_token = tok
-                    self.access_token = tok
-                    self._token_date = cur_day
-                    GrowwRouter._shared_token = tok
-                    GrowwRouter._shared_token_date = cur_day
-                    GrowwRouter._shared_key_sig = key_sig
-                    await self.load_instruments()
-                    logger.info("Groww Trade API v1 verified & armed.")
-                    return True
+                    return await _activate(tok)
 
             logger.error("Groww Authentication FAILED: verify API Key / Secret / Access Token & Static IP whitelist.")
             return False

@@ -1190,14 +1190,21 @@ def run_offline_unit_checks():
             assert zero_m["option_buy_balance_available"] == 0.0, f"Explicit 0 option_buy_balance_available must not fall back to clear_cash: {zero_m}"
             ord_m = await gr_totp.get_order_margin("OPT:NIFTY:25800CE", 65, "BUY", "MARKET")
             assert ord_m.get("total_requirement") == 9128.5, f"Order margin calculator failed: {ord_m}"
-            # Failed token exchange must activate cooldown so 150/24h Groww auth cap is never burned
+            # Failed token exchange must activate cooldown so 150/24h Groww auth cap is never burned, and Redis caches valid tokens across restarts
+            GrowwRouter._shared_token = None
+            GrowwRouter._shared_token_date = ""
+            await gr_totp._save_cached_token_to_redis(gr_totp._current_session_day(), gr_totp._credential_signature(), "groww-totp-jwt")
+            calls_before_restart = len(totp_calls)
+            assert await gr_totp.login() is True and len(totp_calls) == calls_before_restart, (
+                f"Redis-cached same-day token must authenticate across restarts without hitting /v1/token/api/access: {totp_calls[calls_before_restart:]}"
+            )
             gr_totp.totp_token = ""
             gr_totp.totp_secret = ""
             gr_totp.api_key = "bad-key"
             gr_totp.api_secret = "bad-secret"
             before_fail = len(totp_calls)
-            assert await gr_totp._exchange_access_token() is None
-            assert await gr_totp._exchange_access_token() is None
+            assert await gr_totp._exchange_access_token() is None and "HTTP 401" in gr_totp.last_auth_error
+            assert await gr_totp._exchange_access_token() is None and "cooldown" in gr_totp.last_auth_error.lower()
             assert len(totp_calls) == before_fail + 1, f"Failed token exchange must obey cooldown before retrying /v1/token/api/access: {len(totp_calls) - before_fail}"
             GrowwRouter._last_token_failure_ts = 0.0
             await gr_totp.shutdown()
