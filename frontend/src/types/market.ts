@@ -324,8 +324,6 @@ export interface MarketSessionContext {
 export interface AiTradingPolicy {
   mode?: string;
   enabled?: boolean;
-  paper_enabled?: boolean;
-  live_enabled?: boolean;
   min_entry_confidence?: number;
   max_lots?: number;
 }

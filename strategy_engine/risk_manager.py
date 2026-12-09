@@ -1174,11 +1174,11 @@ class RiskManager:
 
             validated_sig = await self._verified_validated_signal(decision, raw_action)
             risk_controls["validated_playbook"] = validated_sig is not None
-            if validated_sig is None and not settings.ai_entries_allowed(self.mode):
+            if validated_sig is None and not bool(getattr(settings, "AI_TRADING_ENABLED", True)):
                 await self.sync_execution_state()
                 return _deny(
                     "UNVALIDATED_SETUP_ADVISORY_ONLY",
-                    f"ENTRY POLICY: {decision.get('setup') or raw_action} is not a validated playbook and AI trading is off in {self.mode}; recorded as advisory only.",
+                    f"ENTRY POLICY: {decision.get('setup') or raw_action} is not a validated playbook and AI_TRADING_ENABLED is off; recorded as advisory only.",
                 )
             if validated_sig is not None:
                 traded_today = await redis_db.get_json(f"RISK:PLAYBOOK_TRADED:{trade_day}") or []

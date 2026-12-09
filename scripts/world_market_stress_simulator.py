@@ -1374,13 +1374,13 @@ async def verify_async_risk_manager_parity() -> Dict[str, Any]:
     Cross-validates async RiskManager.process_decision + PaperTrader end-to-end across trap,
     chop, wide-spread, stale-feed, and confirmed Sniper breakout scenarios.
     """
-    prev_allow = settings.ALLOW_UNVALIDATED_ENTRIES
-    # These scenarios exercise the discretionary gates, which only run for opted-in unvalidated entries
-    settings.ALLOW_UNVALIDATED_ENTRIES = True
+    prev_allow = settings.AI_TRADING_ENABLED
+    # These scenarios exercise the discretionary gates, which only run when AI entries are enabled
+    settings.AI_TRADING_ENABLED = True
     try:
         return await _run_async_risk_manager_parity()
     finally:
-        settings.ALLOW_UNVALIDATED_ENTRIES = prev_allow
+        settings.AI_TRADING_ENABLED = prev_allow
 
 
 async def _run_async_risk_manager_parity() -> Dict[str, Any]:

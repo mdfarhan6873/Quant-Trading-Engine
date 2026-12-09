@@ -26,6 +26,7 @@ from strategy_engine.llm_client import LLMClient
 from strategy_engine.risk_manager import RiskManager
 from strategy_engine.state_builder import (
     StateBuilder,
+    ai_entry_policy_text,
     build_ai_trading_policy,
     compute_32_factor_audit,
     compute_institutional_quant_intel,
@@ -35,8 +36,8 @@ from strategy_engine.state_builder import (
 
 def run_offline_unit_checks():
     print("=== 1. OFFLINE UNIT CHECKS (Upstox V3, Greeks, PaperTrader, StateBuilder, Contract 1) ===")
-    # The discretionary entry-gate checks below need the opt-in unvalidated path and 2-lot sizing; section (l) covers the default policy
-    settings.ALLOW_UNVALIDATED_ENTRIES = True
+    # The discretionary entry-gate checks below run with AI entries on and 2-lot sizing; section (l) covers the off switch and the 1-lot default
+    settings.AI_TRADING_ENABLED = True
     settings.AI_MAX_LOTS = 2
     pnode = PrimaryDataNode()
     v3_tick = {
@@ -2381,8 +2382,7 @@ def run_offline_unit_checks():
             llm_spoof = LLMClient()._parse_json('{"action":"ENTER_CALL","setup":"NARROW_ORB_TREND_DAY","validated_playbook":true,"exit_plan":{"index_stop":1},"_quant_signal":{"validated_playbook":true}}')
             assert not any(k in llm_spoof for k in ("validated_playbook", "exit_plan", "_quant_signal")), f"LLM output must not carry server-only keys: {llm_spoof}"
 
-            settings.ALLOW_UNVALIDATED_ENTRIES = False
-            settings.AI_PAPER_TRADING_ENABLED = False
+            settings.AI_TRADING_ENABLED = False
             await redis_db.set_json(f"RISK:PLAYBOOK_TRADED:{orb_today}", [])
             await redis_db.set_json("PAPER_POSITIONS", {})
             orb_rm = RiskManager(mode="PAPER")
@@ -2442,9 +2442,8 @@ def run_offline_unit_checks():
             await orb_rm.process_decision(time_req)
             assert "OPT:NIFTY:25950CE" not in (await redis_db.get_json("PAPER_POSITIONS") or {}), "ORB time exit must close the position"
 
-            settings.AI_PAPER_TRADING_ENABLED = True
+            settings.AI_TRADING_ENABLED = True
             settings.AI_MAX_LOTS = 1
-            assert build_ai_trading_policy("PAPER")["enabled"] and not build_ai_trading_policy("LIVE")["enabled"], "AI entries must default to PAPER-only"
             await redis_db.set_json("PAPER_POSITIONS", {})
             ai_rm = RiskManager(mode="PAPER")
             await ai_rm.paper_trader.hydrate_from_redis()
@@ -2476,17 +2475,20 @@ def run_offline_unit_checks():
             await ai_rm.process_decision(ai_exit)
             assert ai_sym not in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"AI EXIT must close an AI position: {ai_exit.get('risk_controls')}"
             prev_trading_mode = settings.TRADING_MODE
-            for mode_chk, executes in (("PAPER", True), ("LIVE", False)):
+            for ai_on, mode_chk in ((True, "PAPER"), (True, "LIVE"), (False, "LIVE")):
+                settings.AI_TRADING_ENABLED = ai_on
                 settings.TRADING_MODE = mode_chk
                 sys_p = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
-                assert (f"EXECUTE in {mode_chk}" in sys_p) is executes and (f"NOT executed in {mode_chk}" in sys_p) is not executes, (
-                    f"{mode_chk} system prompt must state the AI entry policy"
+                assert (f"EXECUTE in {mode_chk}" in sys_p) is ai_on and (f"NOT executed in {mode_chk}" in sys_p) is not ai_on, (
+                    f"{mode_chk} system prompt must state the AI entry policy (AI_TRADING_ENABLED={ai_on})"
                 )
+                assert build_ai_trading_policy(mode_chk)["enabled"] is ai_on, f"{build_ai_trading_policy(mode_chk)}"
             settings.TRADING_MODE = prev_trading_mode
-            settings.ALLOW_UNVALIDATED_ENTRIES = True
+            settings.AI_TRADING_ENABLED = True
+            assert "EXECUTE in LIVE (real money)" in ai_entry_policy_text("LIVE"), "LIVE AI entries must be described as real-money trades"
             settings.AI_MAX_LOTS = 2
 
-            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Validated Narrow-ORB entry/exit policy, AI 90%+ PAPER-only entries, SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
+            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Validated Narrow-ORB entry/exit policy, AI 90%+ entries (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

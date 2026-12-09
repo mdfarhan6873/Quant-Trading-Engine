@@ -1701,9 +1701,7 @@ def build_session_metrics_payload(session_ctx: Dict[str, Any], feed_status: Dict
 def build_ai_trading_policy(mode: str) -> Dict[str, Any]:
     return {
         "mode": str(mode or "PAPER").upper(),
-        "enabled": settings.ai_entries_allowed(mode),
-        "paper_enabled": settings.ai_entries_allowed("PAPER"),
-        "live_enabled": settings.ai_entries_allowed("LIVE"),
+        "enabled": bool(getattr(settings, "AI_TRADING_ENABLED", True)),
         "min_entry_confidence": max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90)),
         "max_lots": int(getattr(settings, "AI_MAX_LOTS", 1) or 1),
     }
@@ -1712,8 +1710,9 @@ def build_ai_trading_policy(mode: str) -> Dict[str, Any]:
 def ai_entry_policy_text(mode: str) -> str:
     policy = build_ai_trading_policy(mode)
     if policy["enabled"]:
+        money = "real money" if policy["mode"] == "LIVE" else "paper money"
         return (
-            f"Your ENTER_* calls for other setups EXECUTE in {policy['mode']} when `entry_confidence >= {policy['min_entry_confidence']}` and every risk gate passes "
+            f"Your ENTER_* calls for other setups EXECUTE in {policy['mode']} ({money}) when `entry_confidence >= {policy['min_entry_confidence']}` and every risk gate passes "
             f"(max {policy['max_lots']} lot, hard stop, breakeven lock, trailing stop), so give {policy['min_entry_confidence']}+ only when the data truly agrees."
         )
     return f"Your ENTER_* calls for other setups are recorded as advisory and are NOT executed in {policy['mode']}, so keep confidence honest."

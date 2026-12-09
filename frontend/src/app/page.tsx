@@ -207,7 +207,7 @@ export default function QuantTerminalDashboard() {
     const sess = data?.market_state?.session_context?.market_session || data?.market_state?.market_session || "UNKNOWN";
     const isMktOpen = Boolean(data?.market_state?.is_market_open);
     const aiPolicy = data?.market_state?.ai_trading;
-    const liveAi = Boolean(aiPolicy?.live_enabled);
+    const liveAi = Boolean(aiPolicy?.enabled);
     setConfirmModal({
       variant: "live",
       title: "Switch to LIVE Trading Mode",
