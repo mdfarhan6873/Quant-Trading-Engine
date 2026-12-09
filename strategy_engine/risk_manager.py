@@ -1371,7 +1371,8 @@ class RiskManager:
             decision["lots"] = lots
             qty = lots * base_lot
         elif action == "SELL":
-            if raw_action in ("EXIT", "REDUCE") and decision.get("provider") and bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
+            ai_exit = raw_action in ("EXIT", "REDUCE") and bool(decision.get("provider"))
+            if ai_exit and bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
                 fixed_plan_sym = next(
                     (
                         s for s, p in current_positions.items()
@@ -1386,6 +1387,9 @@ class RiskManager:
                     )
             qty = 0
             requested_qty = int(decision.get("_exact_exit_qty") or 0)
+            if ai_exit and symbol and int((current_positions.get(symbol) or {}).get("net_qty", 0) or 0) == 0:
+                logger.warning(f"AI {raw_action} named {symbol}, which is not open; closing the open position instead.")
+                symbol = ""
             if symbol and symbol in current_positions and int(current_positions[symbol].get("net_qty", 0) or 0) != 0:
                 open_q = abs(int(current_positions[symbol]["net_qty"]))
                 qty = min(open_q, requested_qty) if requested_qty > 0 else open_q
@@ -1396,7 +1400,7 @@ class RiskManager:
                         symbol = sym_k
                         qty = min(abs(nq), requested_qty) if requested_qty > 0 else abs(nq)
                         break
-            if qty <= 0 and self.mode == "LIVE":
+            if qty <= 0 and self.mode == "LIVE" and not ai_exit:
                 qty = requested_qty or (int(decision.get("qty") or 0) * base_lot if int(decision.get("lots") or 0) > 0 else int(decision.get("qty") or 0))
         else:
             qty = 0

@@ -2575,16 +2575,23 @@ class StateBuilder:
                     tier1[contract] = {
                         "ltp": metrics.get("ltp", 0.0),
                         "d1m": metrics.get("delta_ltp_1m", 0.0),
+                        "vol": metrics.get("volume", 0),
+                        "vol1m": metrics.get("delta_volume", 0),
                         "oi": metrics.get("oi", 0),
                         "doi": metrics.get("delta_oi", 0),
+                        "tbq": metrics.get("tbq", 0),
+                        "tsq": metrics.get("tsq", 0),
                         "iv": metrics.get("iv", 0.0),
                         "delta": metrics.get("delta", 0.0),
+                        "gamma": metrics.get("gamma", 0.0),
                         "theta": metrics.get("theta", 0.0),
+                        "vega": metrics.get("vega", 0.0),
                         "sprd": metrics.get("bid_ask_spread", 0.0),
                     }
                 else:
                     compact = {
                         "ltp": metrics.get("ltp", 0.0),
+                        "vol": metrics.get("volume", 0),
                         "oi": metrics.get("oi", 0),
                         "delta_oi": metrics.get("delta_oi", 0),
                         "iv": metrics.get("iv", 0.0),
@@ -2648,6 +2655,11 @@ class StateBuilder:
 
         session_ctx = state_dict.get("session_context") or get_market_session_context()
         scorecard_summary = (state_dict.get("factor_scorecard") or {}).get("summary_metrics") or {}
+        factor_votes = {
+            str(f.get("name")): f.get("evidence")
+            for f in ((state_dict.get("factor_scorecard") or {}).get("factors") or [])
+            if isinstance(f, dict) and f.get("name")
+        }
         min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
 
         llm_indices = {}
@@ -2676,6 +2688,7 @@ class StateBuilder:
             "session_context": session_ctx,
             "analysis_window": state_dict.get("analysis_window"),
             "factor_scorecard_summary": scorecard_summary,
+            "factor_votes": factor_votes,
             "indices": llm_indices,
             "orderflow": state_dict.get("orderflow", {}),
             "options_exposure": {
@@ -2683,6 +2696,7 @@ class StateBuilder:
                 "NIFTY_GEX_RATIO": state_dict.get("options_data", {}).get("NIFTY_GEX_RATIO"),
                 "NIFTY_ZERO_GAMMA": state_dict.get("options_data", {}).get("NIFTY_ZERO_GAMMA", 0.0),
                 "NIFTY_MAXPAIN": state_dict.get("options_data", {}).get("NIFTY_MAXPAIN", 0.0),
+                "NIFTY_DELTA_IV_5M": state_dict.get("options_data", {}).get("NIFTY_DELTA_IV_5M"),
                 "BANKNIFTY_GEX": state_dict.get("options_data", {}).get("BANKNIFTY_GEX", 0.0),
                 "BANKNIFTY_MAXPAIN": state_dict.get("options_data", {}).get("BANKNIFTY_MAXPAIN", 0.0),
                 "NIFTY_CE_OI_SHIFT_5M": state_dict.get("options_data", {}).get("NIFTY_CE_OI_SHIFT_5M", 0),
@@ -2817,7 +2831,8 @@ class StateBuilder:
             "3. WRITER-UNWIND SQUEEZE & VWAP BREAK: Execute cleanly when `quant_intel.oi_unwind_signal` (`CALL_WRITERS_UNWINDING`/`PUT_WRITERS_UNWINDING`, 15m OI <= -500k), `CALL_BREAKOUT_ADX_WAIVED`/`PUT_BREAKOUT_ADX_WAIVED`, or decisive Spot-vs-`spot_eq_vwap` acceptance aligns with fresh CVD & 5m/15m heavyweight momentum.\n"
             "4. TRUE GAMMA PIN / CHOP EMBARGO: Stay in `OBSERVE` during `INSIDE_ORB` noise or genuine balanced `STRADDLE_WRITING_PIN` + `LONG_GAMMA_PIN` (`pin_risk == HIGH`) chop.\n"
             "CORE RULES:\n"
-            "- OPTION CHAIN TRUTH: Prioritize live 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`), Zero-Gamma strike, and Black-76 Greeks over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
+            "- OPTION CHAIN TRUTH: Prioritize live 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`), per-strike volume (`vol`, last-minute `vol1m`), "
+            "order-book buy vs sell quantity (`tbq`/`tsq`), `NIFTY_DELTA_IV_5M`, Zero-Gamma strike, and Black-76 Greeks over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
             "- POSITION MANAGEMENT: Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. Exit immediately on EMA9 + 5m/15m momentum + CVD reversal against the position. Always pick liquid 1-2 strike Deep ITM contracts (never OTM).\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"
@@ -2829,5 +2844,5 @@ class StateBuilder:
             '"reason":"<CRISP <=75-word quant synthesis: delta vs prev, quant_signal playbook/micro_score, spot vs spot_eq_vwap, ema9/structure, cvd, 5m/15m oi shift, smt/hw, decision>",'
             '"factor_audit":{"summary_metrics":{"total_factors_evaluated":32,"available_count":<int>,"conflicting_count":<int>,"unavailable_count":<int>,"bullish_count":<int>,"bearish_count":<int>,"neutral_count":<int>,"critical_failures":<int>},'
             '"factors":[{"id":1,"name":"Nifty Spot","category":"Spot & Futures","status":"AVAILABLE|CONFLICTING|UNAVAILABLE","value":"<str>","evidence":"BULLISH|BEARISH|NEUTRAL|MISSING","critical":true},...]}}\n'
-            "Use factor_scorecard_summary from part_b for all 32 evaluated dimensions and list ONLY the top 4-5 decisive factors in factor_audit.factors (Python merges the complete 32-factor matrix server-side)."
+            "Use factor_scorecard_summary and factor_votes (each factor's BULLISH/BEARISH/NEUTRAL/MISSING vote) from part_b for all 32 evaluated dimensions and list ONLY the top 4-5 decisive factors in factor_audit.factors (Python merges the complete 32-factor matrix server-side)."
         )

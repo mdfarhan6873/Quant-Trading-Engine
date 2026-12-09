@@ -332,6 +332,12 @@ def run_offline_unit_checks():
         payload_parsed = json.loads(sb_local.build_tripartite_llm_payload(weighted_state))
         top_names = list(payload_parsed["part_b_current_market_state"]["heavyweights_top8"].keys())
         assert top_names[0] == "AXISBANK", f"Weighted heavyweight sorting failed: {top_names}"
+        llm_part_b = payload_parsed["part_b_current_market_state"]
+        llm_atm = llm_part_b["options_exposure"]["chain"]["NIFTY"]["tier1_atm_core"]["25600PE"]
+        assert llm_atm["tbq"] == 50000 and llm_atm["tsq"] == 45000 and llm_atm["vega"] == 8.4 and {"vol", "vol1m", "gamma"} <= set(llm_atm), (
+            f"LLM option chain must carry volume, order-book quantity and full Greeks: {llm_atm}"
+        )
+        assert len(llm_part_b["factor_votes"]) == 32 and "NIFTY_DELTA_IV_5M" in llm_part_b["options_exposure"], "LLM payload must carry all 32 factor votes and the 5m IV change"
         assert scorecard["summary_metrics"]["conflicting_count"] == 0, f"Unexpected stale conflict in scorecard: {scorecard['summary_metrics']}"
 
         # Verify LLM Tripartite payload exposes Spot-Equivalent VWAP as `vwap` and preserves `futures_vwap` without mutating state_dict
@@ -1221,6 +1227,16 @@ def run_offline_unit_checks():
             assert await live_parity_rm.process_decision(partial_live_cmd) is True
             runner_pos = (await redis_db.get_json("LIVE_POSITIONS") or {}).get("OPT:NIFTY:25800CE") or {}
             assert runner_pos.get("net_qty") == 65 and runner_pos.get("broker_sl_slices"), f"Runner lot did not re-arm SL after partial TP: {runner_pos}"
+            mock_state["broker_positions"] = [{"trading_symbol": "NIFTY04DEC2625800CE", "quantity": 65, "net_price": 152.5, "realised_pnl": 0.0, "product": "MIS", "segment": "FNO"}]
+            orders_before_ai_exit = len(mock_state["order_create_payloads"])
+            await live_parity_rm.process_decision({"action": "EXIT", "symbol": "OPT:NIFTY:26000CE", "lots": 1, "confidence": 90, "provider": "tokenrouter", "_session_ctx": wed_morning})
+            ai_exit_orders = [p for p in mock_state["order_create_payloads"][orders_before_ai_exit:] if p.get("order_type") != "SL"]
+            assert (
+                len(ai_exit_orders) == 1
+                and ai_exit_orders[0]["transaction_type"] == "SELL"
+                and "25800CE" in ai_exit_orders[0]["trading_symbol"]
+                and ai_exit_orders[0]["quantity"] == 65
+            ), f"LIVE AI EXIT naming a contract we do not hold must sell only the open runner: {ai_exit_orders}"
 
             # Pre-entry price drift check (>15% spike during LLM thinking must be vetoed)
             drift_rm = RiskManager(mode="PAPER")
@@ -2481,6 +2497,20 @@ def run_offline_unit_checks():
             ai_exit = {"action": "EXIT", "symbol": ai_sym, "confidence": 92, "provider": "tokenrouter", "_session_ctx": orb_ctx}
             await ai_rm.process_decision(ai_exit)
             assert ai_sym not in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"AI EXIT must close any position: {ai_exit.get('risk_controls')}"
+            await redis_db.set_json("PAPER_POSITIONS", {ai_sym: ai_open[ai_sym]})
+            await ai_rm.paper_trader.hydrate_from_redis()
+            wrong_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:26150CE", "lots": 1, "confidence": 91, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+            await ai_rm.process_decision(wrong_exit)
+            after_wrong = await redis_db.get_json("PAPER_POSITIONS") or {}
+            assert ai_sym not in after_wrong and "OPT:NIFTY:26150CE" not in after_wrong, f"AI EXIT naming a contract we do not hold must close the open trade only: {after_wrong}"
+            split_votes = [
+                {"action": "HOLD", "symbol": ai_sym, "confidence": 70, "provider": "groq"},
+                {"action": "EXIT", "symbol": ai_sym, "confidence": 80, "provider": "gemini"},
+            ]
+            split_open = LLMClient()._merge_consensus([dict(d) for d in split_votes], session_ctx=orb_ctx, has_open_position=True)
+            assert split_open["action"] == "EXIT" and split_open["risk_controls"]["execution_authorized"] is True, f"One provider's EXIT must close the trade: {split_open}"
+            split_flat = LLMClient()._merge_consensus([dict(d) for d in split_votes], session_ctx=orb_ctx, has_open_position=False)
+            assert split_flat["action"] != "EXIT", f"An EXIT vote while flat must not produce an exit: {split_flat}"
             prev_trading_mode = settings.TRADING_MODE
             for ai_on, mode_chk in ((True, "PAPER"), (True, "LIVE"), (False, "LIVE")):
                 settings.AI_TRADING_ENABLED = ai_on

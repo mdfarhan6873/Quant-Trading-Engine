@@ -415,6 +415,16 @@ class LLMClient:
             })
             return self._enforce_contract1(merged, **enforce_kw)
 
+        # Any provider's exit closes the trade; entries still need every provider to agree
+        exit_votes = [d for d, a in zip(decisions, actions) if a in ("EXIT", "REDUCE", "SELL")]
+        if exit_votes and has_open_position is not False:
+            merged = dict(exit_votes[0])
+            merged.update({
+                "reason": " | ".join(reasons),
+                "provider": "+".join(d.get("provider", "llm") for d in decisions),
+            })
+            return self._enforce_contract1(merged, **enforce_kw)
+
         first_action = actions[0]
         first_sym = decisions[0].get("symbol", "")
         all_agree = all(a == first_action and d.get("symbol", "") == first_sym for a, d in zip(actions, decisions))
