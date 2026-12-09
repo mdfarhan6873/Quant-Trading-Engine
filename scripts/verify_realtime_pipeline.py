@@ -1141,6 +1141,67 @@ def run_offline_unit_checks():
             assert mock_state["modified_triggers"][-1][1] == 140.2
             assert await gr.cancel_symbol_exit_orders("OPT:NIFTY:25800CE") >= 2
 
+            # Official Groww SDK alignment: MARKET order sends trigger_price=None, valid 8-20 char ref_id, TOTP flow, 150/24h token cooldown, explicit 0 margin, order margin calc & paise tick guard
+            mkt_payload = next(p for p in mock_state["order_create_payloads"] if p.get("order_type") == "MARKET")
+            assert mkt_payload["trigger_price"] is None and 8 <= len(mkt_payload["order_reference_id"]) <= 20 and mkt_payload["order_reference_id"].count("-") <= 2, (
+                f"MARKET payload must align with Groww SDK v1.5 schema: {mkt_payload}"
+            )
+            totp_calls = []
+            def _totp_and_margin_handler(request: httpx.Request) -> httpx.Response:
+                p = request.url.path
+                if p == "/v1/token/api/access":
+                    body = json.loads(request.content.decode("utf-8"))
+                    totp_calls.append((body, request.headers.get("authorization"), request.headers.get("x-request-id")))
+                    if body.get("key_type") == "totp" and len(str(body.get("totp") or "")) == 6:
+                        return httpx.Response(200, json={"token": "groww-totp-jwt"})
+                    return httpx.Response(401, json={"status": "FAILURE"})
+                if p == "/v1/margins/detail/user":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "status": "SUCCESS",
+                            "payload": {"clear_cash": 50000.0, "fno_margin_details": {"option_buy_balance_available": 0.0}},
+                        },
+                    )
+                if p == "/v1/margins/detail/orders":
+                    return httpx.Response(
+                        200,
+                        json={"status": "SUCCESS", "payload": {"option_buy_premium": 9100.0, "brokerage_and_charges": 28.5, "total_requirement": 9128.5}},
+                    )
+                return httpx.Response(404, json={"status": "FAILURE"})
+
+            GrowwRouter._last_token_failure_ts = 0.0
+            gr_totp = GrowwRouter()
+            gr_totp.totp_token = "totp-bearer-key"
+            gr_totp.totp_secret = "JBSWY3DPEHPK3PXP"
+            gr_totp.api_key = ""
+            gr_totp.api_secret = ""
+            await gr_totp.client.aclose()
+            gr_totp.client = httpx.AsyncClient(base_url=gr_totp.base_url, transport=httpx.MockTransport(_totp_and_margin_handler), timeout=5.0)
+            gr_totp._internal_to_meta = dict(gr._internal_to_meta)
+            gr_totp._instruments_date = gr._instruments_date
+            tok_totp = await gr_totp._exchange_access_token()
+            assert tok_totp == "groww-totp-jwt" and totp_calls[0][0]["key_type"] == "totp" and totp_calls[0][1] == "Bearer totp-bearer-key" and totp_calls[0][2], (
+                f"Groww TOTP flow failed: {totp_calls}"
+            )
+            gr_totp.session_token = tok_totp
+            gr_totp._token_date = gr_totp._current_session_day()
+            zero_m = await gr_totp.get_margins()
+            assert zero_m["option_buy_balance_available"] == 0.0, f"Explicit 0 option_buy_balance_available must not fall back to clear_cash: {zero_m}"
+            ord_m = await gr_totp.get_order_margin("OPT:NIFTY:25800CE", 65, "BUY", "MARKET")
+            assert ord_m.get("total_requirement") == 9128.5, f"Order margin calculator failed: {ord_m}"
+            # Failed token exchange must activate cooldown so 150/24h Groww auth cap is never burned
+            gr_totp.totp_token = ""
+            gr_totp.totp_secret = ""
+            gr_totp.api_key = "bad-key"
+            gr_totp.api_secret = "bad-secret"
+            before_fail = len(totp_calls)
+            assert await gr_totp._exchange_access_token() is None
+            assert await gr_totp._exchange_access_token() is None
+            assert len(totp_calls) == before_fail + 1, f"Failed token exchange must obey cooldown before retrying /v1/token/api/access: {len(totp_calls) - before_fail}"
+            GrowwRouter._last_token_failure_ts = 0.0
+            await gr_totp.shutdown()
+
             # Hot-reload check: simulate user updating GROWW_API_KEY in .env cleanly in memory
             import core.config as _cfg_mod
             orig_env_key = os.environ.get("GROWW_API_KEY")

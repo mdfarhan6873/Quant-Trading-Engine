@@ -7,6 +7,7 @@ import logging
 import re
 import time
 import uuid
+from collections import deque
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -29,22 +30,29 @@ class GrowwRouter:
     """
 
     INSTRUMENT_CSV_URL = "https://growwapi-assets.groww.in/instruments/instrument.csv"
-    TERMINAL_FILLED_STATUSES = {"EXECUTED", "COMPLETED", "COMPLETE", "FILLED", "TRADED"}
+    TERMINAL_FILLED_STATUSES = {"EXECUTED", "COMPLETED", "COMPLETE", "FILLED", "TRADED", "DELIVERY_AWAITED"}
     TERMINAL_FAILED_STATUSES = {"REJECTED", "CANCELLED", "CANCELED", "FAILED", "EXPIRED"}
     FAILED_API_STATUSES = {"ERROR", "FAILURE"}
+    # Groww enforces a hard 150 requests / 24h cap on POST /v1/token/api/access; keep headroom below it
+    MAX_TOKEN_EXCHANGES_24H = 120
+    FAILED_TOKEN_COOLDOWN_SEC = 45.0
     # Process-wide daily JWT cache shared across GrowwFeedNode & RiskManager so two routers never race token approval
     _shared_token: Optional[str] = None
     _shared_token_date: str = ""
     _shared_key_sig: str = ""
+    _token_exchange_ts: deque = deque(maxlen=200)
+    _last_token_failure_ts: float = 0.0
 
     def __init__(self):
         self.api_key = (getattr(settings, "GROWW_API_KEY", "") or "").strip()
         self.api_secret = (getattr(settings, "GROWW_API_SECRET", "") or "").strip()
+        self.totp_token = (getattr(settings, "GROWW_TOTP_TOKEN", "") or "").strip()
+        self.totp_secret = (getattr(settings, "GROWW_TOTP_SECRET", "") or "").strip()
         self.access_token = (getattr(settings, "GROWW_ACCESS_TOKEN", "") or "").strip()
         self.base_url = (getattr(settings, "GROWW_BASE_URL", "https://api.groww.in") or "https://api.groww.in").strip().rstrip("/")
 
         self.session_token: Optional[str] = self.access_token or None
-        self._env_snapshot = (self.api_key, self.api_secret, self.access_token)
+        self._env_snapshot = (self.api_key, self.api_secret, self.totp_token, self.totp_secret, self.access_token)
         self._token_date: str = ""
         self._auth_lock = asyncio.Lock()
         self._instruments_lock = asyncio.Lock()
@@ -66,13 +74,46 @@ class GrowwRouter:
         latest = (
             (getattr(settings, "GROWW_API_KEY", "") or "").strip(),
             (getattr(settings, "GROWW_API_SECRET", "") or "").strip(),
+            (getattr(settings, "GROWW_TOTP_TOKEN", "") or "").strip(),
+            (getattr(settings, "GROWW_TOTP_SECRET", "") or "").strip(),
             (getattr(settings, "GROWW_ACCESS_TOKEN", "") or "").strip(),
         )
-        if latest != self._env_snapshot and (latest[0] or latest[2]):
-            self.api_key, self.api_secret, self.access_token = latest
+        if latest != self._env_snapshot and (latest[0] or (latest[2] and latest[3]) or latest[4]):
+            self.api_key, self.api_secret, self.totp_token, self.totp_secret, self.access_token = latest
             self._env_snapshot = latest
-            if self.access_token and not (self.api_key and self.api_secret):
+            if self.access_token and not (self.api_key and self.api_secret) and not (self.totp_token and self.totp_secret):
                 self.session_token = self.access_token
+
+    def _has_auto_refresh_creds(self) -> bool:
+        return bool((self.totp_token and self.totp_secret) or (self.api_key and self.api_secret))
+
+    def _credential_signature(self) -> str:
+        if self.totp_token and self.totp_secret:
+            return f"totp:{self.totp_token[:16]}:{self.totp_secret[:8]}"
+        if self.api_key and self.api_secret:
+            return f"{self.api_key}:{self.api_secret[:8]}"
+        return self.access_token[:16]
+
+    @classmethod
+    def _can_exchange_token(cls) -> bool:
+        now = time.time()
+        cutoff = now - 86400.0
+        while cls._token_exchange_ts and cls._token_exchange_ts[0] < cutoff:
+            cls._token_exchange_ts.popleft()
+        if len(cls._token_exchange_ts) >= cls.MAX_TOKEN_EXCHANGES_24H:
+            logger.error(
+                f"Groww token exchange paused: reached safety cap ({cls.MAX_TOKEN_EXCHANGES_24H}/24h, Groww hard limit is 150/24h)."
+            )
+            return False
+        if cls._last_token_failure_ts > 0 and (now - cls._last_token_failure_ts) < cls.FAILED_TOKEN_COOLDOWN_SEC:
+            return False
+        return True
+
+    @classmethod
+    def _record_token_exchange(cls, success: bool) -> None:
+        now = time.time()
+        cls._token_exchange_ts.append(now)
+        cls._last_token_failure_ts = 0.0 if success else now
 
     @staticmethod
     def _current_session_day() -> str:
@@ -90,7 +131,7 @@ class GrowwRouter:
     async def _refresh_token_locked(self) -> Optional[str]:
         async with self._auth_lock:
             self.sync_credentials_from_env()
-            tok = await self._exchange_key_secret_token()
+            tok = await self._exchange_access_token()
             if tok:
                 cur_d = self._current_session_day()
                 self.session_token = tok
@@ -98,14 +139,14 @@ class GrowwRouter:
                 self._token_date = cur_d
                 GrowwRouter._shared_token = tok
                 GrowwRouter._shared_token_date = cur_d
-                GrowwRouter._shared_key_sig = f"{self.api_key}:{self.api_secret[:8]}" if (self.api_key and self.api_secret) else tok[:16]
+                GrowwRouter._shared_key_sig = self._credential_signature() or tok[:16]
             return tok
 
     async def _ensure_valid_token(self) -> bool:
         cur_day = self._current_session_day()
         if self.session_token and self._token_date == cur_day:
             return True
-        if self.api_key and self.api_secret and self._token_date and self._token_date != cur_day:
+        if self._has_auto_refresh_creds() and self._token_date and self._token_date != cur_day:
             refreshed = await self._refresh_token_locked()
             if refreshed:
                 return True
@@ -129,7 +170,10 @@ class GrowwRouter:
                 json=json_body,
                 headers=self._auth_headers(),
             )
-            if resp.status_code in (401, 403) and self.api_key and self.api_secret:
+            if resp.status_code == 429:
+                logger.warning(f"Groww HTTP 429 rate-limited on {method} {path}: {resp.text[:160]}")
+                return resp
+            if resp.status_code in (401, 403) and self._has_auto_refresh_creds():
                 logger.warning(f"Groww HTTP {resp.status_code} on {path}; refreshing session token...")
                 refreshed = await self._refresh_token_locked()
                 if refreshed:
@@ -152,6 +196,7 @@ class GrowwRouter:
             "Accept": "application/json",
             "Content-Type": "application/json",
             "X-API-VERSION": "1.0",
+            "x-request-id": str(uuid.uuid4()),
         }
 
     @staticmethod
@@ -168,9 +213,56 @@ class GrowwRouter:
             or sym.endswith("FUT")
         )
 
+    async def _exchange_totp_token(self) -> Optional[str]:
+        """Exchanges Groww TOTP Token + TOTP Secret at POST /v1/token/api/access (no daily manual approval needed)."""
+        if not (self.totp_token and self.totp_secret):
+            return None
+        if not self._can_exchange_token():
+            return None
+        try:
+            import pyotp
+
+            totp_code = pyotp.TOTP(self.totp_secret).now()
+        except Exception as e:
+            logger.error(f"Groww TOTP generation error: {e}")
+            return None
+
+        payload = {
+            "key_type": "totp",
+            "totp": str(totp_code).strip(),
+        }
+        headers = {
+            "Authorization": f"Bearer {self.totp_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-API-VERSION": "1.0",
+            "x-request-id": str(uuid.uuid4()),
+        }
+        try:
+            resp = await self.client.post("/v1/token/api/access", headers=headers, json=payload)
+            if resp.status_code == 200:
+                body = resp.json() or {}
+                pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+                tok = (pl or {}).get("token") or (pl or {}).get("access_token")
+                if tok:
+                    self._record_token_exchange(True)
+                    logger.info("Groww daily trading access token acquired via TOTP flow.")
+                    return str(tok).strip()
+                self._record_token_exchange(False)
+                logger.error(f"Groww TOTP token exchange returned 200 without token payload: {body}")
+            else:
+                self._record_token_exchange(False)
+                logger.error(f"Groww TOTP token exchange failed ({resp.status_code}): {resp.text[:240]}")
+        except Exception as e:
+            self._record_token_exchange(False)
+            logger.error(f"Groww TOTP token exchange error: {e}")
+        return None
+
     async def _exchange_key_secret_token(self) -> Optional[str]:
         """Exchanges Groww API Key + Secret checksum at POST /v1/token/api/access for a trading JWT."""
         if not (self.api_key and self.api_secret):
+            return None
+        if not self._can_exchange_token():
             return None
         ts = str(int(time.time()))
         checksum = self.generate_checksum(self.api_secret, ts)
@@ -184,6 +276,7 @@ class GrowwRouter:
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-API-VERSION": "1.0",
+            "x-request-id": str(uuid.uuid4()),
         }
         try:
             resp = await self.client.post("/v1/token/api/access", headers=headers, json=payload)
@@ -192,13 +285,27 @@ class GrowwRouter:
                 pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
                 tok = (pl or {}).get("token") or (pl or {}).get("access_token")
                 if tok:
+                    self._record_token_exchange(True)
                     logger.info("Groww daily trading access token acquired via API Key + Secret checksum.")
                     return str(tok).strip()
+                self._record_token_exchange(False)
                 logger.error(f"Groww token exchange returned 200 without token payload: {body}")
             else:
+                self._record_token_exchange(False)
                 logger.error(f"Groww token exchange failed ({resp.status_code}): {resp.text[:240]}")
         except Exception as e:
+            self._record_token_exchange(False)
             logger.error(f"Groww token exchange error: {e}")
+        return None
+
+    async def _exchange_access_token(self) -> Optional[str]:
+        """Prefers headless TOTP flow when configured, falling back to API Key + Secret approval checksum."""
+        if self.totp_token and self.totp_secret:
+            tok = await self._exchange_totp_token()
+            if tok:
+                return tok
+        if self.api_key and self.api_secret:
+            return await self._exchange_key_secret_token()
         return None
 
     async def _verify_token_live(self, token: str) -> bool:
@@ -229,7 +336,7 @@ class GrowwRouter:
             self.sync_credentials_from_env()
             logger.info("Authenticating & verifying session with Groww Trade API v1...")
             cur_day = self._current_session_day()
-            key_sig = f"{self.api_key}:{self.api_secret[:8]}" if (self.api_key and self.api_secret) else self.access_token[:16]
+            key_sig = self._credential_signature()
             candidates: List[str] = []
             if (
                 GrowwRouter._shared_token
@@ -237,8 +344,8 @@ class GrowwRouter:
                 and GrowwRouter._shared_key_sig == key_sig
             ):
                 candidates.append(GrowwRouter._shared_token)
-            if self.api_key and self.api_secret and not candidates:
-                exchanged = await self._exchange_key_secret_token()
+            if self._has_auto_refresh_creds() and not candidates:
+                exchanged = await self._exchange_access_token()
                 if exchanged:
                     candidates.append(exchanged)
             if self.access_token and self.access_token not in candidates:
@@ -301,13 +408,15 @@ class GrowwRouter:
                         eq_key = f"EQ:{tsym.upper()}"
                         if eq_key in internal_map and series != "EQ":
                             continue
+                        raw_tick = float(row.get("tick_size") or 0.05)
+                        norm_tick = round(raw_tick / 100.0, 4) if raw_tick >= 1.0 else (raw_tick if raw_tick > 0 else 0.05)
                         meta = {
                             "exchange": "NSE",
                             "segment": "CASH",
                             "trading_symbol": tsym,
                             "lot_size": 1,
                             "freeze_quantity": 100000,
-                            "tick_size": float(row.get("tick_size") or 0.05),
+                            "tick_size": norm_tick,
                             "buy_allowed": buy_ok,
                             "sell_allowed": sell_ok,
                             "internal_symbol": eq_key,
@@ -328,7 +437,8 @@ class GrowwRouter:
                     itype = str(row.get("instrument_type") or "").strip().upper()
                     lot_sz = int(float(row.get("lot_size") or (65 if und == "NIFTY" else 30)))
                     freeze_q = int(float(row.get("freeze_quantity") or (1801 if und == "NIFTY" else 601)))
-                    tick_sz = float(row.get("tick_size") or 0.05)
+                    raw_tick_fno = float(row.get("tick_size") or 0.05)
+                    tick_sz = round(raw_tick_fno / 100.0, 4) if raw_tick_fno >= 1.0 else (raw_tick_fno if raw_tick_fno > 0 else 0.05)
 
                     meta = {
                         "exchange": "NSE",
@@ -479,11 +589,34 @@ class GrowwRouter:
                 logger.debug(f"Groww order detail parse error ({groww_order_id}): {e}")
         return {}
 
+    async def get_order_trades(self, groww_order_id: str, segment: str = "FNO") -> List[Dict[str, Any]]:
+        """Queries GET /v1/order/trades/{groww_order_id}?segment=...&page=0&page_size=50 for exact execution fills."""
+        if not groww_order_id or not self.session_token:
+            return []
+        resp = await self._request(
+            "GET",
+            f"/v1/order/trades/{groww_order_id}",
+            params={"segment": segment, "page": 0, "page_size": 50},
+        )
+        if resp is not None and resp.status_code == 200:
+            try:
+                body = resp.json() or {}
+                if str(body.get("status", "")).upper() in self.FAILED_API_STATUSES:
+                    return []
+                pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+                trades = (pl or {}).get("trade_list") or []
+                return trades if isinstance(trades, list) else []
+            except Exception as e:
+                logger.debug(f"Groww order trades parse error ({groww_order_id}): {e}")
+        return []
+
     async def get_orders(self, segment: str = "FNO") -> Optional[List[Dict[str, Any]]]:
         """Lists today's orders via GET /v1/order/list?segment=... Returning None on API/network failure."""
         if not self.session_token:
             return None
         resp = await self._request("GET", "/v1/order/list", params={"segment": segment, "page": 0, "page_size": 100})
+        if resp is not None and resp.status_code == 400:
+            resp = await self._request("GET", "/v1/order/list", params={"segment": segment, "page": 0, "page_size": 25})
         if resp is None or resp.status_code != 200:
             return None
         try:
@@ -584,8 +717,8 @@ class GrowwRouter:
         payload = {
             "trading_symbol": meta["trading_symbol"],
             "quantity": int(qty),
-            "price": limit_val,
-            "trigger_price": trig_val,
+            "price": limit_val if ord_type in ("LIMIT", "SL") else 0.0,
+            "trigger_price": trig_val if (ord_type in ("SL", "SL_M") and trig_val > 0) else None,
             "validity": "DAY",
             "exchange": meta["exchange"],
             "segment": seg,
@@ -659,6 +792,11 @@ class GrowwRouter:
             return None
 
         avg_fill = float(detail.get("average_fill_price") or detail.get("price") or price or 0.0)
+        if avg_fill <= 0 and filled_qty > 0:
+            trades = await self.get_order_trades(ord_id, segment=seg)
+            t_qty = sum(int(float(t.get("quantity") or 0)) for t in trades if float(t.get("price") or 0) > 0)
+            if t_qty > 0:
+                avg_fill = sum(float(t.get("price") or 0) * int(float(t.get("quantity") or 0)) for t in trades if float(t.get("price") or 0) > 0) / t_qty
         return {
             "order_id": ord_id,
             "status": status,
@@ -840,13 +978,11 @@ class GrowwRouter:
             "groww_order_id": groww_order_id,
             "segment": segment,
             "order_type": ord_u,
+            "price": limit_val if (ord_u in ("SL", "LIMIT") and limit_val > 0) else None,
+            "trigger_price": trig_val if (ord_u in ("SL", "SL_M") and trig_val > 0) else None,
         }
         if quantity > 0:
             payload["quantity"] = int(quantity)
-        if trig_val > 0:
-            payload["trigger_price"] = trig_val
-        if ord_u in ("SL", "LIMIT") and limit_val > 0:
-            payload["price"] = limit_val
 
         resp = await self._request("POST", "/v1/order/modify", json_body=payload)
         if resp is not None and resp.status_code in (200, 201):
@@ -913,15 +1049,54 @@ class GrowwRouter:
             body = resp.json() or {}
             pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
             fno = (pl or {}).get("fno_margin_details") or {}
-            opt_avail = float(fno.get("option_buy_balance_available") or 0.0)
+            raw_opt_avail = fno.get("option_buy_balance_available")
             clear_cash = float((pl or {}).get("clear_cash") or 0.0)
+            opt_avail = float(raw_opt_avail) if raw_opt_avail is not None else clear_cash
             return {
-                "option_buy_balance_available": round(opt_avail if opt_avail > 0 else clear_cash, 2),
+                "option_buy_balance_available": round(opt_avail, 2),
                 "clear_cash": round(clear_cash, 2),
                 "net_margin_used": round(float((pl or {}).get("net_margin_used") or 0.0), 2),
             }
         except Exception as e:
             logger.debug(f"Groww get_margins failed: {e}")
+            return {}
+
+    async def get_order_margin(
+        self,
+        symbol: str,
+        qty: int,
+        side: str = "BUY",
+        order_type: str = "MARKET",
+        price: float = 0.0,
+        product: str = "MIS",
+    ) -> Dict[str, Any]:
+        """Queries POST /v1/margins/detail/orders?segment=... for exact required margin & brokerage."""
+        if not self.session_token or qty <= 0:
+            return {}
+        meta = await self.resolve_instrument(symbol)
+        seg = meta.get("segment", "FNO")
+        ord_u = {"MKT": "MARKET", "LMT": "LIMIT", "MKT_LMT": "LIMIT" if price > 0 else "MARKET"}.get(order_type.upper(), order_type.upper())
+        order_item: Dict[str, Any] = {
+            "trading_symbol": meta["trading_symbol"],
+            "transaction_type": side.upper(),
+            "quantity": int(qty),
+            "order_type": ord_u,
+            "product": product if seg == "FNO" else "MIS",
+            "exchange": meta.get("exchange", "NSE"),
+        }
+        if price > 0 and ord_u == "LIMIT":
+            order_item["price"] = self._round_to_tick(price, float(meta.get("tick_size") or 0.05))
+        resp = await self._request("POST", "/v1/margins/detail/orders", params={"segment": seg}, json_body=[order_item])
+        if resp is None or resp.status_code != 200:
+            return {}
+        try:
+            body = resp.json() or {}
+            if str(body.get("status", "")).upper() in self.FAILED_API_STATUSES:
+                return {}
+            pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+            return pl or {}
+        except Exception as e:
+            logger.debug(f"Groww get_order_margin failed: {e}")
             return {}
 
     async def cancel_order(self, order_id: str, segment: str = "FNO") -> bool:

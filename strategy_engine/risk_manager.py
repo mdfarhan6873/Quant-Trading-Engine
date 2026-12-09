@@ -116,7 +116,12 @@ class RiskManager:
             return True
 
         now_ts = time.time()
-        if not force and (now_ts - self._last_groww_login_attempt_ts) < 60.0:
+        from strategy_engine.state_builder import get_active_market_window_status, get_market_session_context
+
+        is_active_win, _ = get_active_market_window_status()
+        is_mkt_open = bool(get_market_session_context().get("is_market_open"))
+        retry_gap = 60.0 if (is_active_win or is_mkt_open) else 900.0
+        if not force and (now_ts - self._last_groww_login_attempt_ts) < retry_gap:
             return self._live_auth_ready
 
         self._last_groww_login_attempt_ts = now_ts
@@ -125,8 +130,13 @@ class RiskManager:
 
         has_creds = bool(
             (getattr(settings, "GROWW_API_KEY", "") or "").strip()
+            or (
+                (getattr(settings, "GROWW_TOTP_TOKEN", "") or "").strip()
+                and (getattr(settings, "GROWW_TOTP_SECRET", "") or "").strip()
+            )
             or (getattr(settings, "GROWW_ACCESS_TOKEN", "") or "").strip()
             or getattr(self.groww_router, "api_key", "")
+            or (getattr(self.groww_router, "totp_token", "") and getattr(self.groww_router, "totp_secret", ""))
             or getattr(self.groww_router, "access_token", "")
             or tok
         )

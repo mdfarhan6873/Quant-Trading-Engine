@@ -8,6 +8,8 @@ class Config:
     # Groww Trade API (Sole LIVE Order Execution Broker)
     GROWW_API_KEY = os.getenv("GROWW_API_KEY", "")
     GROWW_API_SECRET = os.getenv("GROWW_API_SECRET", "")
+    GROWW_TOTP_TOKEN = os.getenv("GROWW_TOTP_TOKEN", "")
+    GROWW_TOTP_SECRET = os.getenv("GROWW_TOTP_SECRET", "")
     GROWW_ACCESS_TOKEN = os.getenv("GROWW_ACCESS_TOKEN", "")
     GROWW_BASE_URL = os.getenv("GROWW_BASE_URL", "https://api.groww.in")
     # Groww WebSocket ticks + quote polling; off keeps Groww to order execution while Upstox supplies prices
@@ -30,6 +32,8 @@ class Config:
         load_dotenv(override=True)
         self.GROWW_API_KEY = (os.getenv("GROWW_API_KEY", "") or "").strip()
         self.GROWW_API_SECRET = (os.getenv("GROWW_API_SECRET", "") or "").strip()
+        self.GROWW_TOTP_TOKEN = (os.getenv("GROWW_TOTP_TOKEN", "") or "").strip()
+        self.GROWW_TOTP_SECRET = (os.getenv("GROWW_TOTP_SECRET", "") or "").strip()
         self.GROWW_ACCESS_TOKEN = (os.getenv("GROWW_ACCESS_TOKEN", "") or "").strip()
         self.GROWW_BASE_URL = (os.getenv("GROWW_BASE_URL", "https://api.groww.in") or "https://api.groww.in").strip()
 
