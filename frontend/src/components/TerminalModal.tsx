@@ -119,8 +119,8 @@ export function TerminalConfirmModal({ modal, busy = false, onCancel, onConfirm 
             <div className="flex items-start gap-2.5 rounded-lg border border-up/25 bg-up/10 px-3 py-2.5 text-[12px] leading-relaxed text-fg-2">
               <ShieldCheck size={15} className="mt-0.5 shrink-0 text-up" />
               <span>
-                The validated <strong className="font-semibold text-fg">narrow opening-range breakout</strong> auto-executes: 1 lot,
-                NIFTY 2 strikes ITM, index stop or 15:10 exit, broker stop-loss at −55% premium.
+                Every live entry is an <strong className="font-semibold text-fg">in-the-money index option</strong> with a resting broker
+                stop-loss placed at Groww.
               </span>
             </div>
           )}

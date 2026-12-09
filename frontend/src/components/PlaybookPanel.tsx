@@ -11,8 +11,8 @@ const STEPS = [
   { title: "Opening range", hint: "High and low of 09:15–09:30" },
   { title: "Narrow filter", hint: "Width ≤ 40th percentile of the last 20 sessions" },
   { title: "Breakout", hint: "First 1-minute close beyond the range, by 14:44" },
-  { title: "Managed exit", hint: "Index stop at the far side, or 15:10" },
 ];
+const AUTO_EXIT_STEP = { title: "Managed exit", hint: "Index stop at the far side, or 15:10" };
 
 function StepIcon({ state, index }: { state: StepState; index: number }) {
   const base = "relative flex size-6 shrink-0 items-center justify-center rounded-full ring-1";
@@ -56,7 +56,12 @@ interface PlaybookPanelProps {
 export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
   const orb = marketState?.indices?.NIFTY50?.orb_trend_day;
   const spot = marketState?.indices?.NIFTY50?.ltp ?? 0;
-  const meta = orbStatusMeta(orb);
+  const ai = marketState?.ai_trading;
+  const aiTrades = Boolean(ai?.enabled);
+  const orbAuto = Boolean(ai?.orb_auto_execute);
+  const aiMinConf = ai?.min_entry_confidence ?? 90;
+  const meta = orbStatusMeta(orb, orbAuto);
+  const steps = [...STEPS, orbAuto ? AUTO_EXIT_STEP : { title: "AI decision", hint: `Trades only if the AI confirms at ${aiMinConf}%+` }];
   const orbPosition = Object.values(positions || {}).find(
     (p) => isValidatedPosition(p) && Math.abs(p.net_qty ?? p.qty ?? 0) > 0,
   );
@@ -84,8 +89,22 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
   const side = orb?.side;
   const stopDist = spotLive && isNum(orb?.index_stop) ? spot - orb.index_stop : null;
 
-  const ai = marketState?.ai_trading;
-  const aiTrades = Boolean(ai?.enabled);
+  const aiRule = `${ai?.max_lots ?? 1} lot, stop-loss, breakeven lock and trailing stop`;
+  const policyLines = orbAuto
+    ? [
+        aiTrades ? "This playbook places orders at most once per session." : "Only this playbook places orders, at most once per session.",
+        aiTrades
+          ? `The AI also trades, only at ${aiMinConf}%+ entry confidence: ${aiRule}.`
+          : "AI and every other setup are logged as advisory. They never trade on their own.",
+        ...(aiTrades ? ["One position at a time, so an open AI trade can make this playbook skip its breakout."] : []),
+        "Paper and live follow the same rules.",
+      ]
+    : [
+        aiTrades ? `Every trade needs the AI: it enters only at ${aiMinConf}%+ entry confidence.` : "AI trading is off, so no trades are placed.",
+        "This breakout is one of the signals the AI reads. It never trades by itself.",
+        ...(aiTrades ? [`AI trades use ${aiRule}. The AI can close any trade at once.`] : []),
+        "Paper and live follow the same rules.",
+      ];
 
   return (
     <div className="grid gap-3 @3xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
@@ -95,7 +114,7 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
             <div className="flex items-center gap-2">
               <Crosshair size={15} className="text-accent" />
               <h3 className="text-[14px] font-semibold text-fg">{PLAYBOOK_NAME}</h3>
-              <Badge tone="accent">Auto-executes</Badge>
+              <Badge tone="accent">{orbAuto ? "Auto-executes" : "AI confirms"}</Badge>
               {orbPosition && (
                 <Badge tone="up" dot>
                   In position
@@ -103,7 +122,9 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
               )}
             </div>
             <p className="mt-1 text-[12px] text-muted">
-              NIFTY options, 2 strikes in the money, 1 lot.{!aiTrades && " The only setup allowed to place orders."}
+              {orbAuto
+                ? `NIFTY options, 2 strikes in the money, 1 lot.${aiTrades ? "" : " The only setup allowed to place orders."}`
+                : "A breakout signal the AI reads. It never trades by itself."}
             </p>
           </div>
           <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5">
@@ -115,13 +136,13 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
         <p className="mt-2 text-[12px] leading-relaxed text-fg-2">{meta.detail}</p>
 
         <ol className="mt-4 grid grid-cols-2 gap-x-3 gap-y-4 @xl:grid-cols-4">
-          {STEPS.map((step, i) => {
+          {steps.map((step, i) => {
             const st = states[i];
             return (
               <li key={step.title} className="min-w-0">
                 <div className="flex items-center gap-2">
                   <StepIcon state={st} index={i} />
-                  {i < STEPS.length - 1 && (
+                  {i < steps.length - 1 && (
                     <span className={cx("hidden h-px flex-1 md:block", st === "done" ? "bg-up/40" : "bg-line-strong")} />
                   )}
                 </div>
@@ -192,13 +213,17 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
               tone={side === "PUT" ? "down" : side === "CALL" ? "up" : undefined}
               hint={isNum(orb?.breakout_close) ? `close ${fmt(orb.breakout_close, 2)}` : undefined}
             />
-            <KV
-              label="Index stop"
-              value={fmt(orb?.index_stop, 2)}
-              hint={isNum(stopDist) ? `${fmtSigned(stopDist, 1)} from spot` : undefined}
-            />
-            <KV label="Time exit" value={`${orb?.time_exit || "15:10"} IST`} />
-            <KV label="Disaster stop" value="−55% premium" hint="broker SL" />
+            {orbAuto && (
+              <>
+                <KV
+                  label="Index stop"
+                  value={fmt(orb?.index_stop, 2)}
+                  hint={isNum(stopDist) ? `${fmtSigned(stopDist, 1)} from spot` : undefined}
+                />
+                <KV label="Time exit" value={`${orb?.time_exit || "15:10"} IST`} />
+                <KV label="Disaster stop" value="−55% premium" hint="broker SL" />
+              </>
+            )}
           </div>
         </Card>
 
@@ -208,19 +233,9 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
             <span className="text-[12.5px] font-semibold text-fg">Execution policy</span>
           </div>
           <ul className="mt-2 space-y-1.5 text-[12px] leading-relaxed text-fg-2">
-            <li>{aiTrades ? "This playbook places orders at most once per session." : "Only this playbook places orders, at most once per session."}</li>
-            {aiTrades ? (
-              <>
-                <li>
-                  The AI also trades, only at {ai?.min_entry_confidence ?? 90}%+ entry confidence: {ai?.max_lots ?? 1} lot, stop-loss,
-                  breakeven lock and trailing stop.
-                </li>
-                <li>One position at a time, so an open AI trade can make this playbook skip its breakout.</li>
-              </>
-            ) : (
-              <li>AI and every other setup are logged as advisory. They never trade on their own.</li>
-            )}
-            <li>Paper and live follow the same rules.</li>
+            {policyLines.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
           </ul>
           <div className="mt-3 flex items-start gap-2 rounded-md border border-line bg-surface-2 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
             <FlaskConical size={13} className="mt-0.5 shrink-0" />
@@ -228,6 +243,7 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
               Backtest Jan 2022 – Mar 2026: <span className="num text-fg-2">521</span> trades, profit factor{" "}
               <span className="num text-fg-2">1.32</span>, win rate <span className="num text-fg-2">42%</span>. Winners are
               larger than losers, so judge it by profit factor rather than win rate.
+              {!orbAuto && " That result is for the fully automatic version with fixed exits; AI confirmation and AI exits are not backtested."}
             </span>
           </div>
         </Card>

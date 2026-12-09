@@ -11,7 +11,7 @@ export interface OrbStatusMeta {
   detail: string;
 }
 
-export function orbStatusMeta(orb?: OrbTrendDayState | null): OrbStatusMeta {
+export function orbStatusMeta(orb?: OrbTrendDayState | null, autoExecute = false): OrbStatusMeta {
   const side = orb?.side || "";
   const sideTone: Tone = side === "PUT" ? "down" : "up";
   switch (orb?.status) {
@@ -50,7 +50,9 @@ export function orbStatusMeta(orb?: OrbTrendDayState | null): OrbStatusMeta {
         short: "Armed",
         tone: "accent",
         pulse: true,
-        detail: "Narrow range confirmed. Enters on the first 1-minute close beyond the range before 14:44.",
+        detail: autoExecute
+          ? "Narrow range confirmed. Enters on the first 1-minute close beyond the range before 14:44."
+          : "Narrow range confirmed. A 1-minute close beyond the range before 14:44 asks the AI to confirm.",
       };
     case "NO_BREAKOUT":
       return {
@@ -65,14 +67,16 @@ export function orbStatusMeta(orb?: OrbTrendDayState | null): OrbStatusMeta {
         short: `${side} signal`,
         tone: sideTone,
         pulse: true,
-        detail: `1-minute close ${side === "PUT" ? "below" : "above"} the opening range at ${orb?.breakout_time ?? "—"}. Entry is being routed.`,
+        detail: `1-minute close ${side === "PUT" ? "below" : "above"} the opening range at ${orb?.breakout_time ?? "—"}. ${
+          autoExecute ? "Entry is being routed." : "The AI decides whether to trade it."
+        }`,
       };
     case "TRIGGERED_EARLIER":
       return {
         label: `Triggered ${orb?.breakout_time ?? ""} · ${side}`.trim(),
         short: `${side} ${orb?.breakout_time ?? ""}`.trim(),
         tone: sideTone,
-        detail: "The breakout already fired this session. One trade per day.",
+        detail: autoExecute ? "The breakout already fired this session. One trade per day." : "The breakout already fired this session.",
       };
     default:
       return {

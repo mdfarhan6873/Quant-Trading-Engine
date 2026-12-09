@@ -2371,14 +2371,16 @@ def run_offline_unit_checks():
                 "summary_metrics": {"dominant_bias": "BEARISH", "net_alignment_pct": 88.0},
                 "factors": [{"id": i_f, "name": f"F{i_f}", "status": "AVAILABLE", "evidence": "BEARISH", "critical": False} for i_f in range(1, 21)],
             }
+            # The fixed-exit ORB checks below cover the optional ORB_AUTO_EXECUTE mode; the AI checks after them cover the default
+            settings.ORB_AUTO_EXECUTE = True
             brain_orb = StrategyBrain(mode="PAPER")
             brain_orb.fasttrack_enabled = False
             orb_dec = brain_orb._build_quant_fasttrack_decision(orb_state, session_ctx=orb_ctx, server_factor_audit=bearish_audit)
             assert orb_dec and orb_dec.get("validated_playbook") and orb_dec["setup"] == orb.PLAYBOOK and orb_dec["symbol"] == "OPT:NIFTY:25950CE" and orb_dec["lots"] == 1, f"Validated ORB must build with fast-track off: {orb_dec}"
             assert (orb_dec.get("risk_controls") or {}).get("execution_authorized"), f"Contract 1 must not veto validated ORB on 32-factor bias: {orb_dec.get('risk_controls')}"
-            settings.ORB_TREND_DAY_ENABLED = False
-            assert brain_orb._build_quant_fasttrack_decision(orb_state, session_ctx=orb_ctx, server_factor_audit=None) is None, "ORB_TREND_DAY_ENABLED=false must disable validated entries"
-            settings.ORB_TREND_DAY_ENABLED = True
+            settings.ORB_AUTO_EXECUTE = False
+            assert brain_orb._build_quant_fasttrack_decision(orb_state, session_ctx=orb_ctx, server_factor_audit=None) is None, "ORB_AUTO_EXECUTE=false must leave the breakout to the LLM"
+            settings.ORB_AUTO_EXECUTE = True
             llm_spoof = LLMClient()._parse_json('{"action":"ENTER_CALL","setup":"NARROW_ORB_TREND_DAY","validated_playbook":true,"exit_plan":{"index_stop":1},"_quant_signal":{"validated_playbook":true}}')
             assert not any(k in llm_spoof for k in ("validated_playbook", "exit_plan", "_quant_signal")), f"LLM output must not carry server-only keys: {llm_spoof}"
 
@@ -2442,6 +2444,7 @@ def run_offline_unit_checks():
             await orb_rm.process_decision(time_req)
             assert "OPT:NIFTY:25950CE" not in (await redis_db.get_json("PAPER_POSITIONS") or {}), "ORB time exit must close the position"
 
+            settings.ORB_AUTO_EXECUTE = False
             settings.AI_TRADING_ENABLED = True
             settings.AI_MAX_LOTS = 1
             await redis_db.set_json("PAPER_POSITIONS", {})
@@ -2471,9 +2474,13 @@ def run_offline_unit_checks():
                 f"AI entries must be AI_MAX_LOTS=1 on the normal SL/BE/TSL exits: {ai_open}"
             )
             ai_sym = next(iter(ai_open))
+            # A leftover fixed-plan ORB position must still obey AI exits once ORB_AUTO_EXECUTE is off
+            ai_positions = await redis_db.get_json("PAPER_POSITIONS") or {}
+            ai_positions[ai_sym]["exit_profile"] = orb.EXIT_PROFILE
+            await redis_db.set_json("PAPER_POSITIONS", ai_positions)
             ai_exit = {"action": "EXIT", "symbol": ai_sym, "confidence": 92, "provider": "tokenrouter", "_session_ctx": orb_ctx}
             await ai_rm.process_decision(ai_exit)
-            assert ai_sym not in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"AI EXIT must close an AI position: {ai_exit.get('risk_controls')}"
+            assert ai_sym not in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"AI EXIT must close any position: {ai_exit.get('risk_controls')}"
             prev_trading_mode = settings.TRADING_MODE
             for ai_on, mode_chk in ((True, "PAPER"), (True, "LIVE"), (False, "LIVE")):
                 settings.AI_TRADING_ENABLED = ai_on
@@ -2486,9 +2493,16 @@ def run_offline_unit_checks():
             settings.TRADING_MODE = prev_trading_mode
             settings.AI_TRADING_ENABLED = True
             assert "EXECUTE in LIVE (real money)" in ai_entry_policy_text("LIVE"), "LIVE AI entries must be described as real-money trades"
+            orb_off_prompt = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
+            assert (
+                "the server never trades it by itself" in orb_off_prompt
+                and "Output EXIT for any open position" in orb_off_prompt
+                and "Never output EXIT" not in orb_off_prompt
+                and build_ai_trading_policy("PAPER")["orb_auto_execute"] is False
+            ), "ORB_AUTO_EXECUTE=false must hand the breakout entry and every exit to the LLM"
             settings.AI_MAX_LOTS = 2
 
-            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Validated Narrow-ORB entry/exit policy, AI 90%+ entries (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
+            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

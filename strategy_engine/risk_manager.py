@@ -1371,7 +1371,7 @@ class RiskManager:
             decision["lots"] = lots
             qty = lots * base_lot
         elif action == "SELL":
-            if raw_action in ("EXIT", "REDUCE") and decision.get("provider"):
+            if raw_action in ("EXIT", "REDUCE") and decision.get("provider") and bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
                 fixed_plan_sym = next(
                     (
                         s for s, p in current_positions.items()
@@ -1677,7 +1677,7 @@ class RiskManager:
 
     async def _verified_validated_signal(self, decision: Dict[str, Any], raw_action: str) -> Optional[Dict[str, Any]]:
         """Server-side quant signal backing a validated-playbook entry, or None when the claim does not check out."""
-        if not decision.get("validated_playbook") or not bool(getattr(settings, "ORB_TREND_DAY_ENABLED", True)):
+        if not decision.get("validated_playbook") or not bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
             return None
         setup = str(decision.get("setup") or "").upper()
         if setup not in VALIDATED_PLAYBOOKS:

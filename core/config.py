@@ -58,8 +58,9 @@ class Config:
     LLM_MIN_CONFIDENCE = max(90, int(os.getenv("LLM_MIN_CONFIDENCE", "90") or 90))
     # QuantAlpha fast-track executes without LLM confirmation; keep off until its edge is validated out-of-sample
     QUANT_FASTTRACK_ENABLED = (os.getenv("QUANT_FASTTRACK_ENABLED", "false") or "").strip().lower() in ("1", "true", "yes", "on")
-    # Validated NARROW_ORB_TREND_DAY entries execute deterministically with their own exit plan
-    ORB_TREND_DAY_ENABLED = (os.getenv("ORB_TREND_DAY_ENABLED", "true") or "").strip().lower() in ("1", "true", "yes", "on")
+    # true: the validated NARROW_ORB_TREND_DAY playbook trades by itself with its fixed exit plan;
+    # false: it is only a signal and the LLM must confirm every entry
+    ORB_AUTO_EXECUTE = (os.getenv("ORB_AUTO_EXECUTE", "false") or "").strip().lower() in ("1", "true", "yes", "on")
     # AI (LLM) and other unvalidated entries execute in the active TRADING_MODE only at >= LLM_MIN_CONFIDENCE entry confidence
     # and must still pass every risk gate; false keeps them advisory
     AI_TRADING_ENABLED = (os.getenv("AI_TRADING_ENABLED", "true") or "").strip().lower() in ("1", "true", "yes", "on")

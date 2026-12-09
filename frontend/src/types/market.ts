@@ -326,6 +326,7 @@ export interface AiTradingPolicy {
   enabled?: boolean;
   min_entry_confidence?: number;
   max_lots?: number;
+  orb_auto_execute?: boolean;
 }
 
 export interface MarketStateData {

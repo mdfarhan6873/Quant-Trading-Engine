@@ -1704,18 +1704,36 @@ def build_ai_trading_policy(mode: str) -> Dict[str, Any]:
         "enabled": bool(getattr(settings, "AI_TRADING_ENABLED", True)),
         "min_entry_confidence": max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90)),
         "max_lots": int(getattr(settings, "AI_MAX_LOTS", 1) or 1),
+        "orb_auto_execute": bool(getattr(settings, "ORB_AUTO_EXECUTE", False)),
     }
 
 
 def ai_entry_policy_text(mode: str) -> str:
     policy = build_ai_trading_policy(mode)
+    scope = "for other setups " if policy["orb_auto_execute"] else ""
     if policy["enabled"]:
         money = "real money" if policy["mode"] == "LIVE" else "paper money"
         return (
-            f"Your ENTER_* calls for other setups EXECUTE in {policy['mode']} ({money}) when `entry_confidence >= {policy['min_entry_confidence']}` and every risk gate passes "
+            f"Your ENTER_* calls {scope}EXECUTE in {policy['mode']} ({money}) when `entry_confidence >= {policy['min_entry_confidence']}` and every risk gate passes "
             f"(max {policy['max_lots']} lot, hard stop, breakeven lock, trailing stop), so give {policy['min_entry_confidence']}+ only when the data truly agrees."
         )
-    return f"Your ENTER_* calls for other setups are recorded as advisory and are NOT executed in {policy['mode']}, so keep confidence honest."
+    return f"Your ENTER_* calls {scope}are recorded as advisory and are NOT executed in {policy['mode']}, so keep confidence honest."
+
+
+def execution_policy_text(mode: str) -> str:
+    if bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
+        orb = (
+            "The server executes the validated NARROW_ORB_TREND_DAY playbook itself (1 lot, index stop at the far side of the opening range, "
+            "15:10 time exit) and ignores EXIT/REDUCE or SL/TP edits for that position."
+        )
+        exits = "Never output EXIT for an open NARROW_ORB_TREND_DAY position."
+    else:
+        orb = (
+            "The NARROW_ORB_TREND_DAY breakout (`quant_signal.validated_playbook == true`) is a signal only: the server never trades it by itself, "
+            "so enter it only when the live option chain, OI shifts, volume and CVD confirm it."
+        )
+        exits = "Output EXIT for any open position as soon as its scenario weakens; the exit executes at once."
+    return f"{orb} {ai_entry_policy_text(mode)} {exits}"
 
 
 class StateBuilder:
@@ -2709,11 +2727,7 @@ class StateBuilder:
             "part_b_current_market_state": market_part_b,
             "part_c_current_execution_state": exec_part_c,
             "part_d_cognitive_instructions": {
-                "entry_policy_rule": (
-                    "`quant_signal.validated_playbook == true` setups (NARROW_ORB_TREND_DAY on NIFTY) auto-execute with a fixed exit plan managed by the server. "
-                    f"{ai_entry_policy_text(state_dict.get('trading_mode') or getattr(settings, 'TRADING_MODE', 'PAPER'))} "
-                    "Never output EXIT for an open NARROW_ORB_TREND_DAY position."
-                ),
+                "entry_policy_rule": execution_policy_text(state_dict.get("trading_mode") or getattr(settings, "TRADING_MODE", "PAPER")),
                 "continuity_rule": "Cite exact regime shift, reversal signal, or metric delta vs part_a_previous_decision.",
                 "dual_horizon_rule": (
                     "Separate SESSION bias (vs yesterday close) from LIVE MICROSTRUCTURE (`quant_signal.micro_bias`, `micro_score`, `reversal_detected`, `playbook`). "
@@ -2789,8 +2803,7 @@ class StateBuilder:
 
         entry_policy = (
             "ENTRY POLICY: `quant_signal.playbook == 'NARROW_ORB_TREND_DAY'` with `validated_playbook == true` is the only setup validated on untouched history. "
-            "The server executes it itself (1 lot, index stop at the far side of the opening range, 15:10 time exit) and ignores EXIT/REDUCE or SL/TP edits for that position. "
-            f"{ai_entry_policy_text(getattr(settings, 'TRADING_MODE', 'PAPER'))}\n"
+            f"{execution_policy_text(getattr(settings, 'TRADING_MODE', 'PAPER'))}\n"
         )
 
         return (

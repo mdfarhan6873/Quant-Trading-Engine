@@ -56,14 +56,14 @@ class StrategyBrain:
         """
         Deterministic QuantAlpha entry built without waiting for the LLM (NIFTY50 + BANKNIFTY).
 
-        Validated playbooks (orb_trend_day.VALIDATED_PLAYBOOKS) qualify whenever
-        ORB_TREND_DAY_ENABLED is on and trade 1 lot with their own exit plan. Other A++ signals
+        Validated playbooks (orb_trend_day.VALIDATED_PLAYBOOKS) qualify only when ORB_AUTO_EXECUTE
+        is on and trade 1 lot with their own exit plan; otherwise the LLM must confirm them. Other A++ signals
         (>=94%, no breaking news) qualify only when QUANT_FASTTRACK_ENABLED is on.
         Both require an open session, no macro embargo and a fresh feed.
         """
         if not isinstance(state_dict, dict):
             return None
-        validated_on = bool(getattr(settings, "ORB_TREND_DAY_ENABLED", True))
+        validated_on = bool(getattr(settings, "ORB_AUTO_EXECUTE", False))
         if not (self.fasttrack_enabled or validated_on):
             return None
         if not session_ctx.get("is_market_open") or not session_ctx.get("new_entries_allowed"):
@@ -438,7 +438,7 @@ class StrategyBrain:
                     just_ignited = (not self._was_breakout_hot) and breakout_hot and time_since_last_call >= 3.0
                     self._was_breakout_hot = breakout_hot
 
-                    # Deterministic QuantAlpha entries: validated playbooks execute directly; the opt-in A++ fast-track
+                    # Deterministic QuantAlpha entries: validated playbooks execute directly only with ORB_AUTO_EXECUTE; the opt-in A++ fast-track
                     # (>=94%) races LLM confirmation with a 4.0s timeout so free-LLM lag never misses fast moves.
                     fast_cand = None
                     cd_rem_now = int((exec_state or {}).get("cooldown_remaining_seconds") or 0)

@@ -88,7 +88,8 @@ export function HeaderIDE({
   const bank = ind?.BANKNIFTY;
   const vix = ind?.INDIAVIX;
   const orb = nifty?.orb_trend_day;
-  const orbMeta = orbStatusMeta(orb);
+  const orbAuto = Boolean(marketState?.ai_trading?.orb_auto_execute);
+  const orbMeta = orbStatusMeta(orb, orbAuto);
   const aiTrades = Boolean(marketState?.ai_trading?.enabled);
   const aiMinConf = marketState?.ai_trading?.min_entry_confidence ?? 90;
 
@@ -188,11 +189,13 @@ export function HeaderIDE({
       <div className="hidden min-w-0 items-center gap-2 xl:flex">
         <div
           className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 py-1 pl-2 pr-2.5"
-          title={`Validated playbook (auto-executes): ${orbMeta.detail}`}
+          title={`${orbAuto ? "Validated playbook (auto-executes)" : "Breakout signal for the AI"}: ${orbMeta.detail}`}
         >
           <Crosshair size={14} className="text-muted" />
           <div className="flex flex-col leading-none">
-            <span className="text-[9.5px] font-medium uppercase tracking-wider text-faint">Narrow ORB · auto</span>
+            <span className="text-[9.5px] font-medium uppercase tracking-wider text-faint">
+              Narrow ORB · {orbAuto ? "auto" : "signal"}
+            </span>
             <span className="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[11.5px] font-semibold text-fg">
               <StatusDot tone={orbMeta.tone} pulse={orbMeta.pulse} />
               {orbMeta.label}

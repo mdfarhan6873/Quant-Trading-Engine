@@ -114,16 +114,20 @@ export function CenterTradeDetails({
   const sessionCtx = marketState?.session_context;
   const aiPolicy = marketState?.ai_trading;
   const aiTrades = Boolean(aiPolicy?.enabled);
+  const orbAuto = Boolean(aiPolicy?.orb_auto_execute);
   const aiMinConf = aiPolicy?.min_entry_confidence ?? 90;
+  const aiOffNote = orbAuto
+    ? "Advisory only: the AI view never places orders. Only the validated playbook auto-executes."
+    : "AI trading is off, so no trades are placed.";
   const aiPolicyNote = aiTrades
-    ? `The AI places trades only at ${aiMinConf}%+ entry confidence: ${aiPolicy?.max_lots ?? 1} lot, stop-loss, breakeven lock and trailing stop.`
-    : "Advisory only: the AI view never places orders. Only the validated playbook auto-executes.";
+    ? `The AI places trades only at ${aiMinConf}%+ entry confidence: ${aiPolicy?.max_lots ?? 1} lot, stop-loss, breakeven lock and trailing stop.${
+        orbAuto ? "" : " It can close any trade at once."
+      }`
+    : aiOffNote;
   const reason =
     lastDecision?.reason ||
     lastSignal?.reason ||
-    (aiTrades
-      ? `Evaluating live market dimensions. The AI trades only at ${aiMinConf}%+ entry confidence.`
-      : "Evaluating live market dimensions. The AI view is advisory; only the validated playbook auto-executes.");
+    `Evaluating live market dimensions. ${aiTrades ? `The AI trades only at ${aiMinConf}%+ entry confidence.` : aiOffNote}`;
   const setup = lastDecision?.setup || "PATIENCE_PROTOCOL";
   const direction = lastDecision?.direction || "NEUTRAL";
 

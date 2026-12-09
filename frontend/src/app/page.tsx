@@ -223,6 +223,11 @@ export default function QuantTerminalDashboard() {
           value: liveAi ? `On · ${aiPolicy?.min_entry_confidence ?? 90}%+ entry confidence` : "Off · advisory only",
           tone: liveAi ? "warning" : "neutral",
         },
+        {
+          label: "Breakout (ORB)",
+          value: aiPolicy?.orb_auto_execute ? "Auto-executes" : "Needs AI confirmation",
+          tone: "neutral",
+        },
       ],
       confirmLabel: "Enable live mode",
       cancelLabel: "Stay in paper",
