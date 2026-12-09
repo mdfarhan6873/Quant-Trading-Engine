@@ -336,10 +336,25 @@ def run_offline_unit_checks():
         assert top_names[0] == "AXISBANK", f"Weighted heavyweight sorting failed: {top_names}"
         llm_part_b = payload_parsed["part_b_current_market_state"]
         llm_atm = llm_part_b["options_exposure"]["chain"]["NIFTY"]["tier1_atm_core"]["25600PE"]
-        assert llm_atm["tbq"] == 50000 and llm_atm["tsq"] == 45000 and llm_atm["vega"] == 8.4 and {"vol", "vol1m", "gamma"} <= set(llm_atm), (
-            f"LLM option chain must carry volume, order-book quantity and full Greeks: {llm_atm}"
+        assert llm_atm["tbq"] == 50000 and llm_atm["tsq"] == 45000 and llm_atm["vega"] == 8.4 and llm_atm["bid"] == 151.0 and llm_atm["ask"] == 151.4 and {"vol", "vol1m", "gamma"} <= set(llm_atm), (
+            f"LLM option chain must carry bid/ask, volume, order-book quantity and full Greeks: {llm_atm}"
         )
         assert len(llm_part_b["factor_votes"]) == 32 and "NIFTY_DELTA_IV_5M" in llm_part_b["options_exposure"], "LLM payload must carry all 32 factor votes and the 5m IV change"
+        deep_state = dict(weighted_state)
+        deep_chain = dict(weighted_state["options_data"]["chain"]["NIFTY"])
+        deep_chain["25300CE"] = {"ltp": 360.0, "bid": 359.5, "ask": 360.5, "volume": 12000, "oi": 1500000, "delta": 0.88, "tbq": 8000, "tsq": 6000}
+        deep_state["options_data"] = {**weighted_state["options_data"], "chain": {"NIFTY": deep_chain}}
+        deep_payload = json.loads(
+            sb_local.build_tripartite_llm_payload(
+                deep_state,
+                previous_decision={"action": "HOLD", "symbol": "OPT:NIFTY:25300CE", "stop_loss": 330.0, "take_profit": 410.0, "confidence": 85},
+                execution_state={"open_positions": {"OPT:NIFTY:25300CE": {"net_qty": 65, "avg_price": 320.0}}},
+            )
+        )
+        assert "25300CE" in deep_payload["part_b_current_market_state"]["options_exposure"]["chain"]["NIFTY"]["tier1_atm_core"], (
+            "An open option contract must stay in tier1_atm_core even when spot moves >2 strikes away"
+        )
+        assert deep_payload["part_a_previous_decision"]["stop_loss"] == 330.0 and deep_payload["part_a_previous_decision"]["take_profit"] == 410.0
         assert scorecard["summary_metrics"]["conflicting_count"] == 0, f"Unexpected stale conflict in scorecard: {scorecard['summary_metrics']}"
 
         # Verify LLM Tripartite payload exposes Spot-Equivalent VWAP as `vwap` and preserves `futures_vwap` without mutating state_dict
@@ -2501,7 +2516,7 @@ def run_offline_unit_checks():
             veto_on = await ai_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25950CE", _llm_entry(entry_confidence=95, factor_audit=low_votes, **ai_mkt), False)
             settings.AI_FACTOR_VETO = False
             assert veto_on == "SNIPER_LOW_ALIGNMENT", f"AI_FACTOR_VETO must restore the 32-factor block: {veto_on}"
-            ai_hi = _llm_entry(lots=2, confidence=97, entry_confidence=95, factor_audit=low_votes, **ai_mkt)
+            ai_hi = _llm_entry(lots=2, confidence=97, entry_confidence=95, stop_loss=132.0, take_profit=175.0, factor_audit=low_votes, **ai_mkt)
             assert await ai_rm.process_decision(ai_hi) is True and ai_hi["risk_controls"]["execution_authorized"] is True, (
                 f"90%+ AI entry must trade in PAPER even when the 32 factors disagree: {ai_hi['risk_controls']}"
             )
@@ -2510,6 +2525,27 @@ def run_offline_unit_checks():
                 f"AI entries must be AI_MAX_LOTS=1 on the normal SL/BE/TSL exits: {ai_open}"
             )
             ai_sym = next(iter(ai_open))
+            assert ai_open[ai_sym]["stop_loss"] == 132.0 and ai_open[ai_sym]["custom_stop_loss"] == 132.0 and ai_open[ai_sym]["take_profit"] == 175.0 and not ai_open[ai_sym].get("manual_override"), (
+                f"AI entry SL and target must persist without disabling auto-TSL: {ai_open[ai_sym]}"
+            )
+            await redis_db.set_json(f"LTP:{ai_sym}", {"ltp": 142.0, "bid": 141.8, "ask": 142.2, "timestamp": time.time()})
+            assert await ai_rm._evaluate_position_risk_rules(ai_open, orb_ctx) is None and ai_open[ai_sym]["stop_loss"] == 132.0, (
+                f"1s risk loop must not overwrite the AI's tighter entry SL: {ai_open[ai_sym]}"
+            )
+            # Active AI HOLD update: even if symbol is misnamed, tightening SL above avg_price locks profit & raises trailing_sl; lowering SL is ignored; auto-TSL still ratchets higher
+            await redis_db.set_json(f"LTP:{ai_sym}", {"ltp": 165.0, "bid": 164.8, "ask": 165.2, "timestamp": time.time()})
+            await ai_rm.process_decision({"action": "HOLD", "symbol": "OPT:NIFTY:26150CE", "stop_loss": 152.0, "take_profit": 195.0, "confidence": 88, "_session_ctx": orb_ctx})
+            after_lock = (await redis_db.get_json("PAPER_POSITIONS") or {})[ai_sym]
+            assert after_lock["stop_loss"] == 152.0 and after_lock["trailing_sl"] == 152.0 and after_lock["breakeven_locked"] is True and after_lock["take_profit"] == 195.0, (
+                f"AI HOLD profit-lock update failed: {after_lock}"
+            )
+            await ai_rm.process_decision({"action": "HOLD", "symbol": ai_sym, "stop_loss": 135.0, "confidence": 85, "_session_ctx": orb_ctx})
+            assert ((await redis_db.get_json("PAPER_POSITIONS") or {})[ai_sym]["stop_loss"]) == 152.0, "AI HOLD must never lower stop_loss"
+            await redis_db.set_json(f"LTP:{ai_sym}", {"ltp": 190.0, "bid": 189.8, "ask": 190.2, "timestamp": time.time()})
+            auto_tsl_pos = await redis_db.get_json("PAPER_POSITIONS") or {}
+            assert await ai_rm._evaluate_position_risk_rules(auto_tsl_pos, orb_ctx) is None and auto_tsl_pos[ai_sym]["trailing_sl"] > 152.0, (
+                f"Auto-TSL must keep ratcheting higher after AI HOLD lock: {auto_tsl_pos[ai_sym]}"
+            )
             # A leftover fixed-plan ORB position must still obey AI exits once ORB_AUTO_EXECUTE is off
             ai_positions = await redis_db.get_json("PAPER_POSITIONS") or {}
             ai_positions[ai_sym]["exit_profile"] = orb.EXIT_PROFILE
@@ -2561,6 +2597,9 @@ def run_offline_unit_checks():
             ), "ORB_AUTO_EXECUTE=false must hand the breakout entry and every exit to the LLM"
             assert "below 70% the server closes it at once" in orb_off_prompt and build_ai_trading_policy("PAPER")["hold_min_confidence"] == 70, (
                 "The LLM must be told that a HOLD below AI_HOLD_MIN_CONFIDENCE closes the trade"
+            )
+            assert "lock profit" in orb_off_prompt and "`stop_loss` and `take_profit` on every `ENTER_*`" in orb_off_prompt, (
+                "The LLM must be instructed to set SL/target on entry and tighten SL / lock profit on every HOLD"
             )
             settings.AI_MAX_LOTS = 2
 

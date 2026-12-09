@@ -843,12 +843,14 @@ class RiskManager:
             if not sym_clean or k.upper() == sym_clean or str((p_val or {}).get("broker_symbol") or "").upper() == sym_clean:
                 matched_sym = k
                 break
+        if not matched_sym and ai_tighten_only:
+            matched_sym = next((k for k, p_val in positions.items() if int((p_val or {}).get("net_qty") or 0) != 0), None)
 
         if not matched_sym:
             return {"status": "error", "message": "No matching open position found."}
 
         pos = positions[matched_sym]
-        if ai_tighten_only and pos.get("exit_profile"):
+        if ai_tighten_only and pos.get("exit_profile") and bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
             return {"status": "skipped", "message": "Validated exit plan active; AI target updates ignored."}
         net_qty = int(pos.get("net_qty") or 0)
         tick = await self.paper_trader.get_live_quote(matched_sym)
@@ -867,6 +869,10 @@ class RiskManager:
                         sl_r = round(float(stop_loss), 2)
                         pos["custom_stop_loss"] = sl_r
                         pos["stop_loss"] = sl_r
+                        avg_p = float(pos.get("avg_price") or 0.0)
+                        if avg_p > 0 and sl_r >= avg_p:
+                            pos["breakeven_locked"] = True
+                            pos["trailing_sl"] = max(float(pos.get("trailing_sl") or 0.0), sl_r)
                 elif stop_loss <= 0:
                     pos.pop("custom_stop_loss", None)
                 elif cur_ltp > 0 and stop_loss >= cur_ltp:
@@ -1252,6 +1258,8 @@ class RiskManager:
                     "LIVE Trade Blocked: Groww session unauthenticated; headless 60s retry active.",
                 )
 
+        ai_requested_symbol = symbol.upper()
+        ai_strike_matched = False
             # Auto-resolve ITM option symbol when missing
         if action == "BUY" and (not symbol or symbol in ("NIFTY50", "BANKNIFTY", "NIFTY")):
             idx_key = "BANKNIFTY" if "BANK" in (decision.get("instrument", "") + symbol).upper() else "NIFTY"
@@ -1309,6 +1317,7 @@ class RiskManager:
             symbol, is_expiry_dte, otm_blocked = await self._enforce_itm_strike_selection(
                 symbol, raw_action, decision, avail_capital=avail_capital, base_lot=base_lot
             )
+            ai_strike_matched = bool(ai_requested_symbol) and symbol.upper() == ai_requested_symbol
             if otm_blocked:
                 await self.sync_execution_state()
                 return _deny(
@@ -1512,9 +1521,14 @@ class RiskManager:
                         fill_price, abs(float(greek_init.get("delta") or 0.5)), 20.0, tight_mode=(exp_flag or is_scalp_entry)
                     )
                     init_sl = round(max(1.0, fill_price - init_sl_dist), 2)
-                    ai_sl_val = float(decision.get("stop_loss") or 0.0)
-                    if 0 < ai_sl_val < fill_price:
-                        init_sl = round(max(init_sl, ai_sl_val), 2)
+                    try:
+                        ai_sl_val = float(decision.get("stop_loss") or 0.0)
+                    except (TypeError, ValueError):
+                        ai_sl_val = 0.0
+                    ai_sl_applied = False
+                    if ai_strike_matched and init_sl < ai_sl_val < (fill_price - 0.5):
+                        init_sl = round(ai_sl_val, 2)
+                        ai_sl_applied = True
                     live_doc = await redis_db.get_json("LIVE_POSITIONS") or {}
                     live_pos = {
                         "symbol": symbol,
@@ -1531,12 +1545,18 @@ class RiskManager:
                         "is_scalp": is_scalp_entry,
                         "entry_rag": entry_rag_ctx,
                     }
-                    ai_tp_val = float(decision.get("take_profit") or 0.0)
+                    try:
+                        ai_tp_val = float(decision.get("take_profit") or 0.0)
+                    except (TypeError, ValueError):
+                        ai_tp_val = 0.0
                     if validated_sig is not None:
                         live_pos.update(self._validated_position_fields(decision, validated_sig, fill_price))
                         init_sl = live_pos["stop_loss"]
-                    elif ai_tp_val > fill_price * 1.02:
-                        live_pos["take_profit"] = round(ai_tp_val, 2)
+                    else:
+                        if ai_sl_applied:
+                            live_pos["custom_stop_loss"] = init_sl
+                        if ai_strike_matched and ai_tp_val > fill_price * 1.02:
+                            live_pos["take_profit"] = round(ai_tp_val, 2)
                     await self._sync_broker_sl_order(symbol, live_pos, qty, target_sl=init_sl)
                     live_doc[symbol] = live_pos
                     await redis_db.set_json("LIVE_POSITIONS", live_doc)
@@ -1656,18 +1676,29 @@ class RiskManager:
                     avg_p = float(pos_doc[symbol].get("avg_price") or fill_price or 0.0)
                     init_sl_dist = self.compute_dynamic_sl_distance(avg_p, 0.5, 20.0, tight_mode=(exp_flag or is_scalp_entry))
                     init_sl = round(max(1.0, avg_p - init_sl_dist), 2) if avg_p > 0 else None
-                    ai_sl_val = float(decision.get("stop_loss") or 0.0)
-                    if init_sl and avg_p > 0 and 0 < ai_sl_val < avg_p:
-                        init_sl = round(max(init_sl, ai_sl_val), 2)
+                    try:
+                        ai_sl_val = float(decision.get("stop_loss") or 0.0)
+                    except (TypeError, ValueError):
+                        ai_sl_val = 0.0
+                    ai_sl_applied = False
+                    if ai_strike_matched and init_sl and avg_p > 0 and init_sl < ai_sl_val < (avg_p - 0.5):
+                        init_sl = round(ai_sl_val, 2)
+                        ai_sl_applied = True
                     pos_doc[symbol]["is_expiry_dte"] = exp_flag
                     pos_doc[symbol]["is_scalp"] = is_scalp_entry
                     if init_sl:
                         pos_doc[symbol]["stop_loss"] = init_sl
-                    ai_tp_val = float(decision.get("take_profit") or 0.0)
+                    try:
+                        ai_tp_val = float(decision.get("take_profit") or 0.0)
+                    except (TypeError, ValueError):
+                        ai_tp_val = 0.0
                     if validated_sig is not None and avg_p > 0:
                         pos_doc[symbol].update(self._validated_position_fields(decision, validated_sig, avg_p))
-                    elif avg_p > 0 and ai_tp_val > avg_p * 1.02:
-                        pos_doc[symbol]["take_profit"] = round(ai_tp_val, 2)
+                    else:
+                        if ai_sl_applied:
+                            pos_doc[symbol]["custom_stop_loss"] = init_sl
+                        if ai_strike_matched and avg_p > 0 and ai_tp_val > avg_p * 1.02:
+                            pos_doc[symbol]["take_profit"] = round(ai_tp_val, 2)
                     if symbol in self._entry_rag_contexts:
                         pos_doc[symbol]["entry_rag"] = self._entry_rag_contexts[symbol]
                     await redis_db.set_json("PAPER_POSITIONS", pos_doc)

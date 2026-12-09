@@ -11,6 +11,7 @@ export interface Position {
   custom_stop_loss?: number | null;
   take_profit?: number | null;
   trailing_sl?: number;
+  breakeven_locked?: boolean;
   broker_sl_trigger?: number | null;
   broker_sl_slices?: Array<{ order_id?: string; qty?: number; segment?: string }>;
   partial_tp_taken?: boolean;
@@ -125,6 +126,8 @@ export interface LLMDecisionContract {
   direction_confidence?: number;
   setup_confidence?: number;
   entry_confidence?: number;
+  stop_loss?: number | null;
+  take_profit?: number | null;
   provider?: string;
   factor_audit?: {
     summary_metrics?: FactorAuditSummary;

@@ -2563,10 +2563,23 @@ class StateBuilder:
             return "{}"
         return json.dumps(state, separators=(",", ":"))
 
-    def _compress_option_chain_for_llm(self, state_dict: Dict[str, Any]) -> Dict[str, Any]:
-        """Selects ATM+-2 core contracts (full Greeks) plus top 3 CE/PE OI walls to keep LLM latency fast."""
+    def _compress_option_chain_for_llm(
+        self,
+        state_dict: Dict[str, Any],
+        open_positions: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Selects ATM+-2 core contracts (plus any open position's contract) with depth & full Greeks, and top 3 CE/PE OI walls."""
         indices = state_dict.get("indices", {})
         raw_chain = state_dict.get("options_data", {}).get("chain", {})
+        open_by_idx: Dict[str, set[str]] = {"NIFTY": set(), "BANKNIFTY": set()}
+        pos_map = open_positions if isinstance(open_positions, dict) else (state_dict.get("portfolio") or {})
+        if isinstance(pos_map, dict):
+            for sym_k, p_val in pos_map.items():
+                if abs(int((p_val or {}).get("net_qty", (p_val or {}).get("qty", 0)) or 0)) <= 0:
+                    continue
+                parts = str(sym_k or "").upper().split(":")
+                if len(parts) == 3 and parts[0] == "OPT" and parts[1] in open_by_idx:
+                    open_by_idx[parts[1]].add(parts[2])
         compressed = {}
 
         for idx_name, spot_key, step in (("NIFTY", "NIFTY50", 50), ("BANKNIFTY", "BANKNIFTY", 100)):
@@ -2576,7 +2589,7 @@ class StateBuilder:
                 compressed[idx_name] = {"tier1_atm_core": {}, "tier2_oi_walls": {}}
                 continue
             atm = int(round(spot / float(step))) * step
-            core_strikes = {f"{atm + i * step}{t}" for i in range(-2, 3) for t in ("CE", "PE")}
+            core_strikes = {f"{atm + i * step}{t}" for i in range(-2, 3) for t in ("CE", "PE")} | open_by_idx[idx_name]
             tier1 = {}
             ce_wings = []
             pe_wings = []
@@ -2584,6 +2597,8 @@ class StateBuilder:
                 if contract in core_strikes:
                     tier1[contract] = {
                         "ltp": metrics.get("ltp", 0.0),
+                        "bid": metrics.get("bid", 0.0),
+                        "ask": metrics.get("ask", 0.0),
                         "d1m": metrics.get("delta_ltp_1m", 0.0),
                         "vol": metrics.get("volume", 0),
                         "vol1m": metrics.get("delta_volume", 0),
@@ -2659,6 +2674,8 @@ class StateBuilder:
                 "setup": previous_decision.get("setup"),
                 "symbol": previous_decision.get("symbol"),
                 "confidence": previous_decision.get("confidence"),
+                "stop_loss": previous_decision.get("stop_loss"),
+                "take_profit": previous_decision.get("take_profit"),
                 "reason": previous_decision.get("reason"),
                 "summary_metrics": (previous_decision.get("factor_audit") or {}).get("summary_metrics"),
             }
@@ -2715,7 +2732,10 @@ class StateBuilder:
                 "NIFTY_PE_OI_SHIFT_15M": state_dict.get("options_data", {}).get("NIFTY_PE_OI_SHIFT_15M", 0),
                 "BANKNIFTY_CE_OI_SHIFT_15M": state_dict.get("options_data", {}).get("BANKNIFTY_CE_OI_SHIFT_15M", 0),
                 "BANKNIFTY_PE_OI_SHIFT_15M": state_dict.get("options_data", {}).get("BANKNIFTY_PE_OI_SHIFT_15M", 0),
-                "chain": self._compress_option_chain_for_llm(state_dict),
+                "chain": self._compress_option_chain_for_llm(
+                    state_dict,
+                    open_positions=(execution_state or {}).get("open_positions") if isinstance(execution_state, dict) else None,
+                ),
             },
             "heavyweights_top8": top_heavyweights,
             "heavyweights_meta": {
@@ -2764,7 +2784,9 @@ class StateBuilder:
                     "NEVER trigger ENTER_PUT when `late_put_chase == true` or ENTER_CALL when `late_call_chase == true` or `|mom5| >= 50`. Conversely, when `late_call_chase==false` (or `late_put_chase==false`) on a fresh breakout/writer-unwind squeeze, do not fabricate a z-score override while `|mom5|<55`."
                 ),
                 "hold_vs_observe_rule": (
-                    "STRICT: Output HOLD or EXIT ONLY when `part_c.open_positions` is non-empty; when flat output OBSERVE. If holding an open position and 5m/15m momentum + EMA9 + CVD flip decisively against it, output EXIT immediately (with `cooldown_seconds: 60` so we can flip cleanly into the confirmed reversal)."
+                    "STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP). "
+                    "Output HOLD or EXIT ONLY when `part_c.open_positions` is non-empty. On every HOLD, act as an active trade manager using `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
+                    "tighten `stop_loss` toward `avg_price` or above `avg_price` to lock profit (never lower it; the server raises the live stop automatically), update `take_profit` if needed, state the new SL & profit-lock plan in `reason`, and output EXIT immediately (with `cooldown_seconds: 60`) if momentum/EMA9/CVD/depth weakens."
                 ),
                 "vwap_coordinate_rule": (
                     "indices.*.vwap in part_b is Spot-Equivalent VWAP (`spot_eq_vwap`, aligned directly with Spot `ltp` and `dist_to_vwap`); compare Cash Spot strictly against `spot_eq_vwap`, NEVER `futures_vwap`. Prioritize LIVE 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`) over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support."
@@ -2844,14 +2866,15 @@ class StateBuilder:
             "- OPTION CHAIN TRUTH: Prioritize live 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`), per-strike volume (`vol`, last-minute `vol1m`), "
             "order-book buy vs sell quantity (`tbq`/`tsq`), `NIFTY_DELTA_IV_5M`, Zero-Gamma strike, and Black-76 Greeks over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
-            "- POSITION MANAGEMENT: Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. Exit immediately on EMA9 + 5m/15m momentum + CVD reversal against the position. Always pick liquid 1-2 strike Deep ITM contracts (never OTM).\n"
+            "- POSITION MANAGEMENT: Always pick liquid 1-2 strike Deep ITM contracts (never OTM) and include option-premium `stop_loss` and `take_profit` on every `ENTER_*`. "
+            "Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. On every `HOLD`, review `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`): raise `stop_loss` closer to buy price or above buy price to lock profit (never lower it), update `take_profit` if the move changes, and explain the new SL & profit-lock status in `reason`. Exit immediately on EMA9 + 5m/15m momentum + CVD/depth reversal against the position.\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"
             "OUTPUT STRICTLY ONE valid JSON object (no markdown fences):\n"
             '{"decision_id":"DEC_<HHMMSS>","timestamp":"<IST_ISO>","instrument":"NIFTY50|BANKNIFTY","timeframe":"1m",'
             '"action":"OBSERVE|ENTER_CALL|ENTER_PUT|HOLD|EXIT|NO_TRADE|REDUCE|CLOSE_ALL",'
             '"direction":"BULLISH|BEARISH|NEUTRAL","setup":"<setup_tag>","symbol":"<OPT:NIFTY:26100PE or empty>",'
             '"lots":<int>,"confidence":<0-100>,"direction_confidence":<0-100>,"setup_confidence":<0-100>,"entry_confidence":<0-100>,"stop_loss":<optional float>,"take_profit":<optional float>,"cooldown_seconds":<optional int 0-1800>,'
-            '"reason":"<CRISP <=75-word quant synthesis: delta vs prev, quant_signal playbook/micro_score, spot vs spot_eq_vwap, ema9/structure, cvd, 5m/15m oi shift, smt/hw, decision>",'
+            '"reason":"<CRISP <=85-word quant synthesis: delta vs prev, quant_signal playbook/micro_score, spot vs spot_eq_vwap, ema9/structure, cvd/depth, 5m/15m oi shift, smt/hw, decision (and on ENTER/HOLD: SL, profit-lock & target plan)>",'
             '"factor_audit":{"summary_metrics":{"total_factors_evaluated":32,"available_count":<int>,"conflicting_count":<int>,"unavailable_count":<int>,"bullish_count":<int>,"bearish_count":<int>,"neutral_count":<int>,"critical_failures":<int>},'
             '"factors":[{"id":1,"name":"Nifty Spot","category":"Spot & Futures","status":"AVAILABLE|CONFLICTING|UNAVAILABLE","value":"<str>","evidence":"BULLISH|BEARISH|NEUTRAL|MISSING","critical":true},...]}}\n'
             "Use factor_scorecard_summary and factor_votes (each factor's BULLISH/BEARISH/NEUTRAL/MISSING vote) from part_b for all 32 evaluated dimensions and list ONLY the top 4-5 decisive factors in factor_audit.factors (Python merges the complete 32-factor matrix server-side)."

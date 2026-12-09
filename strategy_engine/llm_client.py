@@ -453,6 +453,16 @@ class LLMClient:
         hold_confs = [float(d["confidence"]) for d in decisions if d.get("confidence") is not None]
         if all_agree and first_action == "HOLD" and hold_confs:
             merged["confidence"] = min(hold_confs)
+            hold_sls = []
+            for d in decisions:
+                try:
+                    v = float(str(d.get("stop_loss")).replace("₹", "").replace(",", "").strip()) if d.get("stop_loss") is not None else 0.0
+                    if v > 0:
+                        hold_sls.append(v)
+                except (TypeError, ValueError):
+                    pass
+            if hold_sls:
+                merged["stop_loss"] = max(hold_sls)
 
         if not all_agree:
             merged["action"] = "OBSERVE"
@@ -709,6 +719,17 @@ class LLMClient:
         decision["direction_confidence"] = dir_conf_val
         decision["setup_confidence"] = setup_conf_val
         decision["entry_confidence"] = entry_conf_val
+        for price_k in ("stop_loss", "take_profit"):
+            if price_k in decision:
+                raw_p = decision.get(price_k)
+                try:
+                    clean_p = float(str(raw_p).replace("₹", "").replace(",", "").strip()) if raw_p is not None else 0.0
+                    if clean_p > 0:
+                        decision[price_k] = round(clean_p, 2)
+                    else:
+                        decision.pop(price_k, None)
+                except (TypeError, ValueError):
+                    decision.pop(price_k, None)
         cd_val: Optional[int] = None
         if decision.get("cooldown_seconds") is not None:
             try:

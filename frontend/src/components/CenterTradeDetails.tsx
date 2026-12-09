@@ -273,7 +273,22 @@ export function CenterTradeDetails({
                             tone="down"
                           />
                           <Stat label="Target" value={pos.take_profit ? fmtInr(pos.take_profit) : "Dynamic"} />
-                          <Stat label="Trailing stop" value={pos.trailing_sl ? fmtInr(pos.trailing_sl) : "Auto armed"} />
+                          <Stat
+                            label="Trailing stop"
+                            value={pos.trailing_sl ? fmtInr(pos.trailing_sl) : "Auto armed"}
+                            sub={
+                              pos.breakeven_locked || (isNum(pos.trailing_sl) && entry > 0 && pos.trailing_sl >= entry)
+                                ? pos.trailing_sl && pos.trailing_sl > entry + 1
+                                  ? "Profit locked"
+                                  : "Breakeven locked"
+                                : undefined
+                            }
+                            tone={
+                              pos.breakeven_locked || (isNum(pos.trailing_sl) && entry > 0 && pos.trailing_sl >= entry)
+                                ? "up"
+                                : "neutral"
+                            }
+                          />
                         </>
                       )}
                     </div>
@@ -375,6 +390,12 @@ export function CenterTradeDetails({
               <p className="mt-2 select-text text-[12.5px] leading-relaxed text-fg-2">{reason}</p>
 
               <div className="mt-3 flex flex-wrap gap-1.5">
+                {isNum(lastDecision?.stop_loss) && lastDecision.stop_loss > 0 && (
+                  <Badge tone="down">AI SL {fmtInr(lastDecision.stop_loss)}</Badge>
+                )}
+                {isNum(lastDecision?.take_profit) && lastDecision.take_profit > 0 && (
+                  <Badge tone="up">AI Target {fmtInr(lastDecision.take_profit)}</Badge>
+                )}
                 {nifty &&
                   nifty.ltp > 0 &&
                   resolveSpotEqVwap(nifty) > 0 &&
