@@ -1705,6 +1705,8 @@ def build_ai_trading_policy(mode: str) -> Dict[str, Any]:
         "min_entry_confidence": max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90)),
         "max_lots": int(getattr(settings, "AI_MAX_LOTS", 1) or 1),
         "orb_auto_execute": bool(getattr(settings, "ORB_AUTO_EXECUTE", False)),
+        "factor_veto": bool(getattr(settings, "AI_FACTOR_VETO", False)),
+        "hold_min_confidence": int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 70) or 0),
     }
 
 
@@ -1721,19 +1723,27 @@ def ai_entry_policy_text(mode: str) -> str:
 
 
 def execution_policy_text(mode: str) -> str:
+    hold_floor = int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 70) or 0)
     if bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
         orb = (
             "The server executes the validated NARROW_ORB_TREND_DAY playbook itself (1 lot, index stop at the far side of the opening range, "
             "15:10 time exit) and ignores EXIT/REDUCE or SL/TP edits for that position."
         )
         exits = "Never output EXIT for an open NARROW_ORB_TREND_DAY position."
+        held = "any other open trade"
     else:
         orb = (
             "The NARROW_ORB_TREND_DAY breakout (`quant_signal.validated_playbook == true`) is a signal only: the server never trades it by itself, "
             "so enter it only when the live option chain, OI shifts, volume and CVD confirm it."
         )
         exits = "Output EXIT for any open position as soon as its scenario weakens; the exit executes at once."
-    return f"{orb} {ai_entry_policy_text(mode)} {exits}"
+        held = "an open trade"
+    hold = (
+        f" While holding {held}, set `confidence` to how sure you are it still works; below {hold_floor}% the server closes it at once."
+        if hold_floor > 0
+        else ""
+    )
+    return f"{orb} {ai_entry_policy_text(mode)} {exits}{hold}"
 
 
 class StateBuilder:

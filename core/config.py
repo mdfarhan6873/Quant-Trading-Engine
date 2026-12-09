@@ -66,6 +66,11 @@ class Config:
     AI_TRADING_ENABLED = (os.getenv("AI_TRADING_ENABLED", "true") or "").strip().lower() in ("1", "true", "yes", "on")
     # Lot cap for AI entries; sizing never goes above 2 lots
     AI_MAX_LOTS = max(1, min(2, int(os.getenv("AI_MAX_LOTS", "1") or 1)))
+    # true: AI entries are also blocked unless the 32-factor scorecard agrees (>= 74% alignment, same direction);
+    # false: the 32 factor votes are only inputs the AI reads
+    AI_FACTOR_VETO = (os.getenv("AI_FACTOR_VETO", "false") or "").strip().lower() in ("1", "true", "yes", "on")
+    # An open trade closes when the AI's HOLD confidence in it falls below this (0 disables)
+    AI_HOLD_MIN_CONFIDENCE = max(0, min(100, int(os.getenv("AI_HOLD_MIN_CONFIDENCE", "70") or 70)))
 
     # Macro & News APIs
     NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")

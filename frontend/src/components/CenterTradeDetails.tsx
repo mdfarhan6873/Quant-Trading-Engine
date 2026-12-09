@@ -119,10 +119,13 @@ export function CenterTradeDetails({
   const aiOffNote = orbAuto
     ? "Advisory only: the AI view never places orders. Only the validated playbook auto-executes."
     : "AI trading is off, so no trades are placed.";
+  const holdFloor = aiPolicy?.hold_min_confidence ?? 0;
+  const aiExitNote = [
+    orbAuto ? "" : " It can close any trade at once.",
+    holdFloor > 0 ? ` A trade closes when the AI's confidence in it falls below ${holdFloor}%.` : "",
+  ].join("");
   const aiPolicyNote = aiTrades
-    ? `The AI places trades only at ${aiMinConf}%+ entry confidence: ${aiPolicy?.max_lots ?? 1} lot, stop-loss, breakeven lock and trailing stop.${
-        orbAuto ? "" : " It can close any trade at once."
-      }`
+    ? `The AI places trades only at ${aiMinConf}%+ entry confidence: ${aiPolicy?.max_lots ?? 1} lot, stop-loss, breakeven lock and trailing stop.${aiExitNote}`
     : aiOffNote;
   const reason =
     lastDecision?.reason ||

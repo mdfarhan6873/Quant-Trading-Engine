@@ -103,6 +103,9 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
         aiTrades ? `Every trade needs the AI: it enters only at ${aiMinConf}%+ entry confidence.` : "AI trading is off, so no trades are placed.",
         "This breakout is one of the signals the AI reads. It never trades by itself.",
         ...(aiTrades ? [`AI trades use ${aiRule}. The AI can close any trade at once.`] : []),
+        ...(aiTrades && (ai?.hold_min_confidence ?? 0) > 0
+          ? [`A trade closes when the AI's confidence in it falls below ${ai?.hold_min_confidence}%.`]
+          : []),
         "Paper and live follow the same rules.",
       ];
 

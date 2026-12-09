@@ -1845,6 +1845,7 @@ class RiskManager:
         total_eval = int(summary.get("total_factors_evaluated") or 0)
         net_align = float(summary.get("net_alignment_pct") or 0.0)
         dom_bias = str(summary.get("dominant_bias") or "").upper()
+        factor_veto = bool(getattr(settings, "AI_FACTOR_VETO", False))
         entry_conf = float(decision.get("entry_confidence") if decision.get("entry_confidence") is not None else (decision.get("confidence") or 0.0))
 
         gap_type = str(st.get("gap_type") or qi.get("gap_type") or "")
@@ -1917,10 +1918,10 @@ class RiskManager:
                 return "SNIPER_CVD_UNCONFIRMED:PUT_POSITIVE_TAPE"
 
         if is_call and gap_type == "GAP_UP_FILLING" and orb_state != "ABOVE_ORB_HIGH":
-            if mom_15m_signed < 25.0 or (summary and net_align < 76.0) or dcvd <= 0:
+            if mom_15m_signed < 25.0 or (factor_veto and summary and net_align < 76.0) or dcvd <= 0:
                 return "GAP_FILL_HEADWIND:CALL_IN_GAP_FILL"
         if is_put and gap_type == "GAP_DOWN_FILLING" and orb_state != "BELOW_ORB_LOW":
-            if mom_15m_signed > -25.0 or (summary and net_align < 76.0) or dcvd >= 0:
+            if mom_15m_signed > -25.0 or (factor_veto and summary and net_align < 76.0) or dcvd >= 0:
                 return "GAP_FILL_HEADWIND:PUT_IN_GAP_FILL"
 
         # Block low-ADX sideways chop unless high-velocity breakout OR confirmed V-reversal structure
@@ -1992,16 +1993,16 @@ class RiskManager:
             if opposing_pin and not strong_breakout:
                 return "GAMMA_PIN_HEADWIND:AGAINST_MAXPAIN"
 
-        # Strict 32-Factor Alignment & Bias Guard when full scorecard evaluated
+        # Strict 32-Factor Alignment & Bias Guard when full scorecard evaluated (AI_FACTOR_VETO only)
         # (Waived cleanly for verified top/bottom reversals whose real-time 5m/15m microstructure flipped ahead of yesterday-anchored day_change!)
-        if total_eval >= 16 and not mean_rev_fade_ok:
+        if factor_veto and total_eval >= 16 and not mean_rev_fade_ok:
             if net_align < 74.0:
                 return "SNIPER_LOW_ALIGNMENT"
             if is_call and dom_bias != "BULLISH":
                 return "SCORECARD_BIAS_CONFLICT:NOT_BULLISH"
             if is_put and dom_bias != "BEARISH":
                 return "SCORECARD_BIAS_CONFLICT:NOT_BEARISH"
-        elif summary and entry_conf < 90.0 and not mean_rev_fade_ok:
+        elif factor_veto and summary and entry_conf < 90.0 and not mean_rev_fade_ok:
             if is_call and dom_bias == "BEARISH" and mom_15m_signed < 35.0:
                 return "SCORECARD_BIAS_CONFLICT:BEARISH_DOMINANT"
             if is_put and dom_bias == "BULLISH" and mom_15m_signed > -35.0:

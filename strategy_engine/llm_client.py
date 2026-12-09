@@ -450,6 +450,10 @@ class LLMClient:
             merged["entry_confidence"] = avg_entry
             return self._enforce_contract1(merged, **enforce_kw)
 
+        hold_confs = [float(d["confidence"]) for d in decisions if d.get("confidence") is not None]
+        if all_agree and first_action == "HOLD" and hold_confs:
+            merged["confidence"] = min(hold_confs)
+
         if not all_agree:
             merged["action"] = "OBSERVE"
             merged["direction"] = "NEUTRAL"
@@ -584,6 +588,12 @@ class LLMClient:
                 block_reasons.append(f"SESSION_EMBARGO:{mkt_phase}")
                 decision["reason"] = f"[SESSION GUARD: {mkt_phase} blocks new option entries] {decision.get('reason', '')}"
 
+        hold_floor = int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 70) or 0)
+        if action == "HOLD" and has_open_position is True and decision.get("confidence") is not None and confidence < hold_floor:
+            action = "EXIT"
+            decision["action"] = "EXIT"
+            decision["reason"] = f"[AI CONFIDENCE EXIT: {confidence}% < {hold_floor}%] {decision.get('reason', '')}"
+
         is_entry = action in ("ENTER_CALL", "ENTER_PUT", "BUY")
         min_conf_req = max(90, int(getattr(self, "min_confidence", 90) or 90))
         execution_authorized = False
@@ -632,7 +642,8 @@ class LLMClient:
                 )
             )
             bias_mismatch_32 = (
-                total_eval >= 16
+                bool(getattr(settings, "AI_FACTOR_VETO", False))
+                and total_eval >= 16
                 and not verified_reversal_bypass
                 and (
                     net_align_v < 74.0

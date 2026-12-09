@@ -39,6 +39,8 @@ def run_offline_unit_checks():
     # The discretionary entry-gate checks below run with AI entries on and 2-lot sizing; section (l) covers the off switch and the 1-lot default
     settings.AI_TRADING_ENABLED = True
     settings.AI_MAX_LOTS = 2
+    settings.AI_FACTOR_VETO = False
+    settings.AI_HOLD_MIN_CONFIDENCE = 70
     pnode = PrimaryDataNode()
     v3_tick = {
         "feeds": {
@@ -1708,23 +1710,24 @@ def run_offline_unit_checks():
             assert veto_mom == "SNIPER_WEAK_MOMENTUM:PUT_UNCONFIRMED", f"Expected weak momentum veto, got {veto_mom}"
 
             llm_chk = LLMClient()
-            low_align_c1 = llm_chk._enforce_contract1(
-                {
-                    "action": "ENTER_PUT",
-                    "direction": "BEARISH",
-                    "symbol": "OPT:NIFTY:25600PE",
-                    "confidence": 92,
-                    "entry_confidence": 92,
-                    "lots": 1,
-                },
-                session_ctx=wed_morning,
-                server_factor_audit={
-                    "summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 62.5, "dominant_bias": "BEARISH", "critical_failures": 0},
-                    "factors": [{"id": i, "status": "AVAILABLE", "evidence": "BEARISH" if i <= 5 else ("BULLISH" if i <= 8 else "NEUTRAL"), "critical": True} for i in range(1, 33)],
-                },
-                has_open_position=False,
-            )
-            assert low_align_c1["action"] == "OBSERVE" and any("SNIPER_LOW_FACTOR_ALIGNMENT" in b for b in low_align_c1["risk_controls"]["block_reasons"]), f"Expected <74% alignment block: {low_align_c1}"
+            low_align_dec = {
+                "action": "ENTER_PUT",
+                "direction": "BEARISH",
+                "symbol": "OPT:NIFTY:25600PE",
+                "confidence": 92,
+                "entry_confidence": 92,
+                "lots": 1,
+            }
+            low_align_audit = {
+                "summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 62.5, "dominant_bias": "BEARISH", "critical_failures": 0},
+                "factors": [{"id": i, "status": "AVAILABLE", "evidence": "BEARISH" if i <= 5 else ("BULLISH" if i <= 8 else "NEUTRAL"), "critical": True} for i in range(1, 33)],
+            }
+            free_c1 = llm_chk._enforce_contract1(dict(low_align_dec), session_ctx=wed_morning, server_factor_audit=low_align_audit, has_open_position=False)
+            assert free_c1["action"] == "ENTER_PUT" and free_c1["risk_controls"]["execution_authorized"] is True, f"32-factor votes must not veto a 90%+ AI entry: {free_c1}"
+            settings.AI_FACTOR_VETO = True
+            low_align_c1 = llm_chk._enforce_contract1(dict(low_align_dec), session_ctx=wed_morning, server_factor_audit=low_align_audit, has_open_position=False)
+            settings.AI_FACTOR_VETO = False
+            assert low_align_c1["action"] == "OBSERVE" and any("SNIPER_LOW_FACTOR_ALIGNMENT" in b for b in low_align_c1["risk_controls"]["block_reasons"]), f"AI_FACTOR_VETO must restore the <74% alignment block: {low_align_c1}"
             exit_c1 = llm_chk._enforce_contract1(
                 {"action": "EXIT", "symbol": "OPT:NIFTY:25600PE", "confidence": 90, "cooldown_seconds": 180, "reason": "Thesis reversed"},
                 session_ctx=wed_morning,
@@ -1737,6 +1740,16 @@ def run_offline_unit_checks():
                 has_open_position=True,
             )
             assert hold_c1["action"] == "HOLD" and hold_c1["stop_loss"] == 162.5 and hold_c1["take_profit"] == 205.0, f"HOLD SL/TP stripped: {hold_c1}"
+            weak_hold = llm_chk._enforce_contract1(
+                {"action": "HOLD", "symbol": "OPT:NIFTY:25600PE", "confidence": 65, "reason": "Momentum fading"},
+                session_ctx=wed_morning,
+                has_open_position=True,
+            )
+            assert weak_hold["action"] == "EXIT" and weak_hold["risk_controls"]["execution_authorized"] is True and "AI CONFIDENCE EXIT" in weak_hold["reason"], (
+                f"A HOLD below AI_HOLD_MIN_CONFIDENCE must close the trade: {weak_hold}"
+            )
+            bare_hold = llm_chk._enforce_contract1({"action": "HOLD", "symbol": "OPT:NIFTY:25600PE"}, session_ctx=wed_morning, has_open_position=True)
+            assert bare_hold["action"] == "HOLD", f"A HOLD without a confidence must not close the trade: {bare_hold}"
 
             # 6b) 2026-12-07 14:55 -> 15:06 IST Afternoon Compression-Breakout Regression Replay
             mon_afternoon = {
@@ -2483,8 +2496,15 @@ def run_offline_unit_checks():
             ai_low = _llm_entry(confidence=89, entry_confidence=89, **ai_mkt)
             await ai_rm.process_decision(ai_low)
             assert "LOW_ENTRY_CONFIDENCE:89<90" in ai_low["risk_controls"]["block_reasons"], f"AI entries below 90% must not trade: {ai_low['risk_controls']}"
-            ai_hi = _llm_entry(lots=2, confidence=97, entry_confidence=95, **ai_mkt)
-            assert await ai_rm.process_decision(ai_hi) is True and ai_hi["risk_controls"]["execution_authorized"] is True, f"90%+ AI entry must trade in PAPER: {ai_hi['risk_controls']}"
+            low_votes = {"summary_metrics": {"total_factors_evaluated": 32, "net_alignment_pct": 60.0, "dominant_bias": "BEARISH", "critical_failures": 0}}
+            settings.AI_FACTOR_VETO = True
+            veto_on = await ai_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25950CE", _llm_entry(entry_confidence=95, factor_audit=low_votes, **ai_mkt), False)
+            settings.AI_FACTOR_VETO = False
+            assert veto_on == "SNIPER_LOW_ALIGNMENT", f"AI_FACTOR_VETO must restore the 32-factor block: {veto_on}"
+            ai_hi = _llm_entry(lots=2, confidence=97, entry_confidence=95, factor_audit=low_votes, **ai_mkt)
+            assert await ai_rm.process_decision(ai_hi) is True and ai_hi["risk_controls"]["execution_authorized"] is True, (
+                f"90%+ AI entry must trade in PAPER even when the 32 factors disagree: {ai_hi['risk_controls']}"
+            )
             ai_open = {s: p for s, p in (await redis_db.get_json("PAPER_POSITIONS") or {}).items() if int((p or {}).get("net_qty") or 0) != 0}
             assert len(ai_open) == 1 and all(int(p["net_qty"]) == 65 and not p.get("exit_profile") for p in ai_open.values()), (
                 f"AI entries must be AI_MAX_LOTS=1 on the normal SL/BE/TSL exits: {ai_open}"
@@ -2511,6 +2531,15 @@ def run_offline_unit_checks():
             assert split_open["action"] == "EXIT" and split_open["risk_controls"]["execution_authorized"] is True, f"One provider's EXIT must close the trade: {split_open}"
             split_flat = LLMClient()._merge_consensus([dict(d) for d in split_votes], session_ctx=orb_ctx, has_open_position=False)
             assert split_flat["action"] != "EXIT", f"An EXIT vote while flat must not produce an exit: {split_flat}"
+            weak_pair = LLMClient()._merge_consensus(
+                [
+                    {"action": "HOLD", "symbol": ai_sym, "confidence": 85, "provider": "groq"},
+                    {"action": "HOLD", "symbol": ai_sym, "confidence": 60, "provider": "gemini"},
+                ],
+                session_ctx=orb_ctx,
+                has_open_position=True,
+            )
+            assert weak_pair["action"] == "EXIT", f"One provider's HOLD below AI_HOLD_MIN_CONFIDENCE must close the trade: {weak_pair}"
             prev_trading_mode = settings.TRADING_MODE
             for ai_on, mode_chk in ((True, "PAPER"), (True, "LIVE"), (False, "LIVE")):
                 settings.AI_TRADING_ENABLED = ai_on
@@ -2530,6 +2559,9 @@ def run_offline_unit_checks():
                 and "Never output EXIT" not in orb_off_prompt
                 and build_ai_trading_policy("PAPER")["orb_auto_execute"] is False
             ), "ORB_AUTO_EXECUTE=false must hand the breakout entry and every exit to the LLM"
+            assert "below 70% the server closes it at once" in orb_off_prompt and build_ai_trading_policy("PAPER")["hold_min_confidence"] == 70, (
+                "The LLM must be told that a HOLD below AI_HOLD_MIN_CONFIDENCE closes the trade"
+            )
             settings.AI_MAX_LOTS = 2
 
             print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
