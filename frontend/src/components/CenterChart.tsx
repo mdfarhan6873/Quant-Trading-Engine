@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { RefreshCw, Maximize2, Minimize2, RotateCcw } from "lucide-react";
+import { RefreshCw, Maximize2, Minimize2, RotateCcw, ChartCandlestick, ChartArea, Loader2 } from "lucide-react";
 import {
   createChart,
   CandlestickSeries,
@@ -21,13 +21,62 @@ import {
 import { API_CONFIG } from "@/config/api";
 import { MarketStateData, LLMDecisionContract } from "@/types/market";
 import { resolveSpotEqVwap } from "@/utils/healthEvaluator";
+import type { ThemeName } from "@/hooks/useTheme";
+import { ChipToggle, IconButton, Segmented, cx } from "@/components/ui/primitives";
+import { fmt, fmtPct, fmtSigned } from "@/utils/format";
 
 interface CenterChartProps {
   marketState?: MarketStateData | null;
   lastDecision?: LLMDecisionContract | null;
+  theme?: ThemeName;
   isMaximized?: boolean;
   onToggleMaximize?: () => void;
 }
+
+const CHART_PALETTE = {
+  dark: {
+    bg: "#0e131a",
+    text: "#7f8c9c",
+    grid: "rgba(127, 140, 156, 0.07)",
+    border: "#1d2633",
+    crosshair: "#4e5a69",
+    crosshairLabel: "#253041",
+    up: "#2ebd85",
+    down: "#f6465d",
+    volUp: "rgba(46, 189, 133, 0.28)",
+    volDown: "rgba(246, 70, 93, 0.28)",
+    area: "#4f8cff",
+    areaTop: "rgba(79, 140, 255, 0.28)",
+    areaBottom: "rgba(79, 140, 255, 0.02)",
+    vwap: "#f0b90b",
+    levels: "#a78bfa",
+    orb: "#38bdf8",
+  },
+  light: {
+    bg: "#ffffff",
+    text: "#64748b",
+    grid: "rgba(100, 116, 139, 0.08)",
+    border: "#e2e7ee",
+    crosshair: "#94a3b8",
+    crosshairLabel: "#0b1220",
+    up: "#059669",
+    down: "#e11d48",
+    volUp: "rgba(5, 150, 105, 0.25)",
+    volDown: "rgba(225, 29, 72, 0.25)",
+    area: "#2563eb",
+    areaTop: "rgba(37, 99, 235, 0.2)",
+    areaBottom: "rgba(37, 99, 235, 0.02)",
+    vwap: "#b45309",
+    levels: "#7c3aed",
+    orb: "#0284c7",
+  },
+} as const;
+
+const SYMBOL_LABEL: Record<"NIFTY50" | "BANKNIFTY" | "INDIAVIX", string> = {
+  NIFTY50: "NIFTY 50",
+  BANKNIFTY: "BANK NIFTY",
+  INDIAVIX: "INDIA VIX",
+};
 
 type IndexTab = "NIFTY50" | "BANKNIFTY" | "INDIAVIX";
 type TimeframeKey = "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "1d" | "1wk";
@@ -136,13 +185,15 @@ function sanitizeBars(raw: Candle[]): Candle[] {
   return unique;
 }
 
-export function CenterChart({ marketState, isMaximized = false, onToggleMaximize }: CenterChartProps) {
+export function CenterChart({ marketState, theme = "dark", isMaximized = false, onToggleMaximize }: CenterChartProps) {
+  const palette = CHART_PALETTE[theme];
   const [activeTab, setActiveTab] = useState<IndexTab>("NIFTY50");
   const [chartType, setChartType] = useState<"candle" | "area">("candle");
   const [timeframe, setTimeframe] = useState<TimeframeKey>("1m");
   const [range, setRange] = useState<RangeKey>("1D");
   const [showVWAP, setShowVWAP] = useState(true);
   const [showLevels, setShowLevels] = useState(true);
+  const [showOrb, setShowOrb] = useState(true);
   const [autoScaleY, setAutoScaleY] = useState(true);
 
   const [candles, setCandles] = useState<Candle[]>([]);
@@ -171,6 +222,9 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
   const bank = ind?.BANKNIFTY;
   const vix = ind?.INDIAVIX;
   const prevOHLC = marketState?.prev_ohlc;
+  const orb = nifty?.orb_trend_day;
+  const orbHigh = orb?.or_high ?? 0;
+  const orbLow = orb?.or_low ?? 0;
 
   const isLongTerm = timeframe === "1d" || timeframe === "1wk";
   useEffect(() => {
@@ -342,29 +396,33 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     const container = containerRef.current;
     if (!container) return;
 
+    const pal = CHART_PALETTE[theme];
+    const monoFamily =
+      getComputedStyle(document.documentElement).getPropertyValue("--font-jetbrains").trim() ||
+      "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
     const chart = createChart(container, {
       layout: {
-        background: { type: ColorType.Solid, color: "#FFFFFF" },
-        textColor: "#475569",
+        background: { type: ColorType.Solid, color: pal.bg },
+        textColor: pal.text,
         fontSize: 10,
-        fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+        fontFamily: monoFamily,
       },
       grid: {
-        vertLines: { color: "#F1F5F9" },
-        horzLines: { color: "#F1F5F9" },
+        vertLines: { color: pal.grid },
+        horzLines: { color: pal.grid },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
-        vertLine: { color: "#94A3B8", style: LineStyle.Dashed, labelBackgroundColor: "#0F172A" },
-        horzLine: { color: "#94A3B8", style: LineStyle.Dashed, labelBackgroundColor: "#0F172A" },
+        vertLine: { color: pal.crosshair, style: LineStyle.Dashed, labelBackgroundColor: pal.crosshairLabel },
+        horzLine: { color: pal.crosshair, style: LineStyle.Dashed, labelBackgroundColor: pal.crosshairLabel },
       },
       rightPriceScale: {
-        borderColor: "#E2E8F0",
+        borderColor: pal.border,
         autoScale: true,
-        scaleMargins: { top: 0.1, bottom: 0.22 },
+        scaleMargins: { top: 0.14, bottom: 0.2 },
       },
       timeScale: {
-        borderColor: "#E2E8F0",
+        borderColor: pal.border,
         timeVisible: !isLongTermRef.current,
         secondsVisible: false,
         rightOffset: 6,
@@ -396,18 +454,18 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     const mainSeries =
       chartType === "candle"
         ? chart.addSeries(CandlestickSeries, {
-            upColor: "#059669",
-            downColor: "#DC2626",
-            borderUpColor: "#059669",
-            borderDownColor: "#DC2626",
-            wickUpColor: "#10B981",
-            wickDownColor: "#EF4444",
+            upColor: pal.up,
+            downColor: pal.down,
+            borderUpColor: pal.up,
+            borderDownColor: pal.down,
+            wickUpColor: pal.up,
+            wickDownColor: pal.down,
           })
         : chart.addSeries(AreaSeries, {
-            lineColor: "#0284C7",
+            lineColor: pal.area,
             lineWidth: 2,
-            topColor: "rgba(2, 132, 199, 0.22)",
-            bottomColor: "rgba(2, 132, 199, 0.02)",
+            topColor: pal.areaTop,
+            bottomColor: pal.areaBottom,
           });
 
     const volSeries = chart.addSeries(HistogramSeries, {
@@ -421,7 +479,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     });
 
     const vwapSeries = chart.addSeries(LineSeries, {
-      color: "#D97706",
+      color: pal.vwap,
       lineWidth: 2,
       lineStyle: LineStyle.Dashed,
       priceLineVisible: false,
@@ -453,7 +511,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       volumeSeriesRef.current = null;
       vwapSeriesRef.current = null;
     };
-  }, [chartType]);
+  }, [chartType, theme]);
 
   // Update axis formatting immediately when switching between intraday and daily/weekly without recreating canvas
   useEffect(() => {
@@ -505,7 +563,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
         ? displayedCandles.map((c) => ({
             time: c.timestamp as UTCTimestamp,
             value: c.volume || 0,
-            color: c.close >= c.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
+            color: c.close >= c.open ? palette.volUp : palette.volDown,
           }))
         : []
     );
@@ -552,7 +610,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
     return () => {
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
     };
-  }, [displayedCandles, vwapSeriesData, showVWAP, activeTab, timeframe, range, chartType, isLongTerm]);
+  }, [displayedCandles, vwapSeriesData, showVWAP, activeTab, timeframe, range, chartType, isLongTerm, theme, palette]);
 
   // Live tick overlay onto active candle bar strictly while market is open (preserves authentic closed 15:29 OHLC bars)
   useEffect(() => {
@@ -617,7 +675,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       });
     }
     return () => clearTimeout(legendTimer);
-  }, [displayedCandles, currentLTP, chartType, timeframe, activeTab, range, marketState?.is_market_open]);
+  }, [displayedCandles, currentLTP, chartType, timeframe, activeTab, range, marketState?.is_market_open, theme]);
 
   // Draw Spot-Equivalent VWAP, PDH, and PDL dashed/dotted overlays cleanly within Spot price scale
   useEffect(() => {
@@ -637,7 +695,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       priceLinesRef.current.push(
         mainSeries.createPriceLine({
           price: spotEquivalentVWAP,
-          color: "#B45309",
+          color: palette.vwap,
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
@@ -649,7 +707,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       priceLinesRef.current.push(
         mainSeries.createPriceLine({
           price: pdh,
-          color: "#7C3AED",
+          color: palette.levels,
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
@@ -661,7 +719,7 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
       priceLinesRef.current.push(
         mainSeries.createPriceLine({
           price: pdl,
-          color: "#7C3AED",
+          color: palette.levels,
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
@@ -669,7 +727,24 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
         })
       );
     }
-  }, [showVWAP, showLevels, isLongTerm, activeTab, spotEquivalentVWAP, futuresPremium, pdh, pdl, chartType]);
+    if (showOrb && activeTab === "NIFTY50" && !isLongTerm && orbHigh > 0 && orbLow > 0) {
+      for (const [price, title] of [
+        [orbHigh, "OR high"],
+        [orbLow, "OR low"],
+      ] as const) {
+        priceLinesRef.current.push(
+          mainSeries.createPriceLine({
+            price,
+            color: palette.orb,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title,
+          })
+        );
+      }
+    }
+  }, [showVWAP, showLevels, showOrb, isLongTerm, activeTab, spotEquivalentVWAP, futuresPremium, pdh, pdl, orbHigh, orbLow, chartType, theme, palette]);
 
   const handleSelectTimeframe = (tf: TimeframeKey) => {
     setTimeframe(tf);
@@ -717,210 +792,180 @@ export function CenterChart({ marketState, isMaximized = false, onToggleMaximize
   const vwapBenchmark = spotEquivalentVWAP > 0 ? spotEquivalentVWAP : currentVWAP;
   const isAboveVwap = currentLTP > 0 && vwapBenchmark > 0 && currentLTP >= vwapBenchmark;
 
+  const symbolChange =
+    activeTab === "NIFTY50"
+      ? { abs: nifty?.day_change, pct: nifty?.day_change_pct }
+      : activeTab === "BANKNIFTY"
+        ? { abs: bank?.day_change, pct: bank?.day_change_pct }
+        : { abs: vix?.delta_vix, pct: undefined };
+  const changeUp = (symbolChange.abs ?? 0) >= 0;
+  const changeGood = activeTab === "INDIAVIX" ? !changeUp : changeUp;
+  const sourceLabel = feedSource.replace(/_/g, " ").toLowerCase();
+
   return (
-    <div className="flex flex-col bg-white border-b border-slate-200 h-full overflow-hidden select-none font-mono">
-      {/* Top Toolbar: Indices + Timeframe + Range + Overlays */}
-      <div className="min-h-9 px-3 py-1 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-        <div className="flex items-center gap-1 flex-wrap">
-          <button
-            onClick={() => setActiveTab("NIFTY50")}
-            className={`px-2 py-1 rounded text-[11px] font-bold tracking-wider transition-colors ${
-              activeTab === "NIFTY50"
-                ? "bg-sky-50 text-sky-700 border border-sky-300"
-                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-            }`}
-          >
-            NIFTY 50 ({nifty?.ltp ? `₹${nifty.ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "—"})
-          </button>
-
-          <button
-            onClick={() => setActiveTab("BANKNIFTY")}
-            className={`px-2 py-1 rounded text-[11px] font-bold tracking-wider transition-colors ${
-              activeTab === "BANKNIFTY"
-                ? "bg-sky-50 text-sky-700 border border-sky-300"
-                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-            }`}
-          >
-            BANK NIFTY ({bank?.ltp ? `₹${bank.ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "—"})
-          </button>
-
-          <button
-            onClick={() => setActiveTab("INDIAVIX")}
-            className={`px-2 py-1 rounded text-[11px] font-bold tracking-wider transition-colors ${
-              activeTab === "INDIAVIX"
-                ? "bg-amber-50 text-amber-800 border border-amber-300"
-                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-            }`}
-          >
-            VIX ({vix?.ltp ? vix.ltp.toFixed(2) : "—"})
-          </button>
+    <div className="flex h-full select-none flex-col overflow-hidden">
+      {/* Toolbar */}
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line px-2.5 py-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented
+            value={activeTab}
+            onChange={setActiveTab}
+            options={[
+              { value: "NIFTY50", label: "NIFTY 50" },
+              { value: "BANKNIFTY", label: "BANK NIFTY" },
+              { value: "INDIAVIX", label: "INDIA VIX" },
+            ]}
+          />
+          <Segmented
+            size="xs"
+            value={timeframe}
+            onChange={handleSelectTimeframe}
+            options={TIMEFRAMES.map((tf) => ({ value: tf, label: tf }))}
+          />
+          <Segmented
+            size="xs"
+            value={range}
+            onChange={handleSelectRange}
+            options={RANGES.map((rng) => ({ value: rng, label: rng }))}
+          />
         </div>
 
-        <div className="flex items-center flex-wrap gap-1.5">
-          {/* Timeframe Selector */}
-          <div className="flex items-center bg-slate-100 p-0.5 rounded border border-slate-200 text-[10px]">
-            {TIMEFRAMES.map((tf) => (
-              <button
-                key={tf}
-                onClick={() => handleSelectTimeframe(tf)}
-                className={`px-1.5 py-0.5 rounded transition-colors ${
-                  timeframe === tf ? "bg-sky-600 text-white font-bold" : "text-slate-600 hover:text-slate-900 hover:bg-white"
-                }`}
-              >
-                {tf.toUpperCase()}
-              </button>
-            ))}
-          </div>
-
-          {/* Horizon Range Presets */}
-          <div className="flex items-center bg-slate-100 p-0.5 rounded border border-slate-200 text-[10px]">
-            {RANGES.map((rng) => (
-              <button
-                key={rng}
-                onClick={() => handleSelectRange(rng)}
-                className={`px-1.5 py-0.5 rounded transition-colors ${
-                  range === rng ? "bg-indigo-600 text-white font-bold" : "text-slate-600 hover:text-slate-900 hover:bg-white"
-                }`}
-              >
-                {rng}
-              </button>
-            ))}
-          </div>
-
+        <div className="flex flex-wrap items-center gap-1.5">
           {!isLongTerm && activeTab !== "INDIAVIX" && (
-            <button
-              onClick={() => setShowVWAP(!showVWAP)}
-              className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
-                showVWAP ? "bg-amber-50 text-amber-800 border-amber-300" : "bg-white text-slate-500 border-slate-200"
-              }`}
-            >
+            <ChipToggle active={showVWAP} onClick={() => setShowVWAP(!showVWAP)} tone="warn" title="Session VWAP curve and spot-equivalent VWAP">
               VWAP
-            </button>
+            </ChipToggle>
           )}
-
           {activeTab !== "INDIAVIX" && (
-            <button
-              onClick={() => setShowLevels(!showLevels)}
-              className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
-                showLevels ? "bg-purple-50 text-purple-700 border-purple-300" : "bg-white text-slate-500 border-slate-200"
-              }`}
-            >
-              PDH/PDL
-            </button>
+            <ChipToggle active={showLevels} onClick={() => setShowLevels(!showLevels)} tone="violet" title="Previous day high / low">
+              PDH · PDL
+            </ChipToggle>
+          )}
+          {activeTab === "NIFTY50" && !isLongTerm && (
+            <ChipToggle active={showOrb} onClick={() => setShowOrb(!showOrb)} tone="info" title="Opening range (09:15–09:30) high and low used by the validated playbook">
+              Opening range
+            </ChipToggle>
           )}
 
-          <button
-            onClick={() => setChartType(chartType === "candle" ? "area" : "candle")}
-            className="text-[10px] text-slate-700 hover:text-sky-700 font-semibold px-1.5 py-0.5 rounded bg-white border border-slate-200"
-          >
-            {chartType === "candle" ? "CANDLES" : "AREA"}
-          </button>
+          <span className="mx-0.5 h-4 w-px bg-line" />
 
-          <button
+          <Segmented
+            size="xs"
+            value={chartType}
+            onChange={setChartType}
+            options={[
+              { value: "candle", label: <ChartCandlestick size={13} />, title: "Candles" },
+              { value: "area", label: <ChartArea size={13} />, title: "Area" },
+            ]}
+          />
+          <ChipToggle
+            active={autoScaleY}
+            tone="up"
             onClick={() => {
               const nextAuto = !autoScaleY;
               setAutoScaleY(nextAuto);
               chartRef.current?.priceScale("right").applyOptions({ autoScale: nextAuto });
             }}
-            className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
-              autoScaleY ? "bg-emerald-50 text-emerald-700 border-emerald-300" : "bg-white text-slate-500 border-slate-200"
-            }`}
-            title="Toggle Vertical Y-Axis Auto-Scale (or drag price axis directly)"
+            title="Auto-scale the price axis (or drag the axis to scale manually)"
           >
-            AUTO Y
-          </button>
-
-          <button
+            Auto
+          </ChipToggle>
+          <IconButton
+            title="Reset zoom and scale"
             onClick={() => {
               setAutoScaleY(true);
               chartRef.current?.priceScale("right").applyOptions({ autoScale: true });
               chartRef.current?.timeScale().fitContent();
             }}
-            className="p-1 text-slate-500 hover:text-sky-600 rounded"
-            title="Reset horizontal & vertical chart scale"
           >
-            <RotateCcw size={12} />
-          </button>
-
-          {onToggleMaximize && (
-            <button
-              onClick={onToggleMaximize}
-              className={`p-1 rounded transition-colors ${isMaximized ? "text-sky-700 bg-sky-100" : "text-slate-500 hover:text-sky-600"}`}
-              title={isMaximized ? "Restore split IDE layout" : "Maximize chart panel"}
-            >
-              {isMaximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-            </button>
-          )}
-
-          <button
+            <RotateCcw size={14} />
+          </IconButton>
+          <IconButton
+            title={displayedCandles.length > 0 ? `Reload candles (${sourceLabel} · ${displayedCandles.length} bars)` : "Reload candles"}
             onClick={() => void fetchCandles(activeTab, timeframe, range, true)}
-            className="p-1 text-slate-500 hover:text-sky-600 rounded"
-            title="Reload OHLC data"
           >
-            <RefreshCw size={12} className={loading ? "animate-spin text-sky-600" : ""} />
-          </button>
+            <RefreshCw size={14} className={loading ? "animate-spin text-accent" : ""} />
+          </IconButton>
+          {onToggleMaximize && (
+            <IconButton title={isMaximized ? "Restore layout" : "Maximize chart"} onClick={onToggleMaximize} active={isMaximized}>
+              {isMaximized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            </IconButton>
+          )}
         </div>
       </div>
 
-      {/* Live OHLCV Crosshair Readout Bar */}
-      <div className="px-3 py-1 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[10px] shrink-0">
-        {displayLegend ? (
-          <div className="flex flex-wrap items-center gap-3 text-slate-600">
-            <span className="text-sky-700 font-bold">{displayLegend.timeLabel} IST</span>
-            <span>O: <b className="text-slate-900">{displayLegend.open.toFixed(2)}</b></span>
-            <span>H: <b className="text-emerald-700">{displayLegend.high.toFixed(2)}</b></span>
-            <span>L: <b className="text-rose-600">{displayLegend.low.toFixed(2)}</b></span>
-            <span>
-              C: <b className={displayLegend.changePct >= 0 ? "text-emerald-700" : "text-rose-600"}>{displayLegend.close.toFixed(2)}</b>
-              {" "}({displayLegend.changePct >= 0 ? "+" : ""}{displayLegend.changePct.toFixed(2)}%)
+      {/* Chart canvas with legend overlay */}
+      <div className="relative min-h-[140px] w-full flex-1 overflow-hidden">
+        <div ref={containerRef} className="h-full w-full" />
+
+        <div className="pointer-events-none absolute left-3 top-2 z-10 space-y-1">
+          <div className="flex items-baseline gap-2">
+            <span className="text-[13px] font-semibold text-fg">{SYMBOL_LABEL[activeTab]}</span>
+            <span className="text-[11px] text-muted">
+              {timeframe} · {range}
             </span>
-            {displayLegend.volume > 0 && (
-              <span>VOL: <b className="text-slate-800">{displayLegend.volume.toLocaleString("en-IN")}</b></span>
+            {currentLTP > 0 && (
+              <>
+                <span className="num text-[15px] font-semibold text-fg">{fmt(currentLTP, 2)}</span>
+                {typeof symbolChange.abs === "number" && (
+                  <span className={cx("num text-[12px] font-medium", changeGood ? "text-up" : "text-down")}>
+                    {fmtSigned(symbolChange.abs, 2)}
+                    {typeof symbolChange.pct === "number" && ` (${fmtPct(symbolChange.pct)})`}
+                  </span>
+                )}
+              </>
             )}
           </div>
-        ) : (
-          <span className="text-slate-500">Hover chart to inspect OHLCV bars • Scroll to zoom • Drag to pan</span>
-        )}
 
-        {activeTab !== "INDIAVIX" && currentVWAP > 0 && !isLongTerm && (
-          <div className="flex items-center gap-2">
-            <span className="text-amber-700 font-semibold">
-              {Math.abs(futuresPremium) > 5 ? `FUT VWAP: ${currentVWAP.toFixed(1)}` : `VWAP: ${currentVWAP.toFixed(2)}`}
-            </span>
-            {Math.abs(futuresPremium) > 5 && spotEquivalentVWAP > 0 && (
-              <span className="text-amber-600 font-medium">
-                (Spot Eq: {spotEquivalentVWAP.toFixed(1)})
+          {displayLegend ? (
+            <div className="num flex flex-wrap items-center gap-x-2.5 text-[11px] text-muted">
+              <span>{displayLegend.timeLabel}</span>
+              <span>
+                O <span className="text-fg-2">{displayLegend.open.toFixed(2)}</span>
               </span>
-            )}
-            <span className={`font-bold ${isAboveVwap ? "text-emerald-700" : "text-rose-600"}`}>
-              ({isAboveVwap ? "+" : ""}{(currentLTP - vwapBenchmark).toFixed(1)} pts)
+              <span>
+                H <span className="text-fg-2">{displayLegend.high.toFixed(2)}</span>
+              </span>
+              <span>
+                L <span className="text-fg-2">{displayLegend.low.toFixed(2)}</span>
+              </span>
+              <span>
+                C{" "}
+                <span className={displayLegend.changePct >= 0 ? "text-up" : "text-down"}>
+                  {displayLegend.close.toFixed(2)} ({fmtPct(displayLegend.changePct)})
+                </span>
+              </span>
+              {displayLegend.volume > 0 && (
+                <span>
+                  Vol <span className="text-fg-2">{displayLegend.volume.toLocaleString("en-IN")}</span>
+                </span>
+              )}
+            </div>
+          ) : null}
+
+          {activeTab !== "INDIAVIX" && currentVWAP > 0 && !isLongTerm && (
+            <div className="num flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
+              <span className="text-warn">
+                {Math.abs(futuresPremium) > 5 ? `Fut VWAP ${currentVWAP.toFixed(1)}` : `VWAP ${currentVWAP.toFixed(2)}`}
+              </span>
+              {Math.abs(futuresPremium) > 5 && spotEquivalentVWAP > 0 && <span>spot eq {spotEquivalentVWAP.toFixed(1)}</span>}
+              <span className={isAboveVwap ? "text-up" : "text-down"}>
+                {fmtSigned(currentLTP - vwapBenchmark, 1)} pts
+              </span>
+            </div>
+          )}
+        </div>
+
+        {displayedCandles.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-surface/70 text-[12px] text-muted">
+            <span className="flex items-center gap-2">
+              {loading && <Loader2 size={14} className="animate-spin text-accent" />}
+              {loading
+                ? `Loading ${SYMBOL_LABEL[activeTab]} ${timeframe} candles…`
+                : `Waiting for ${SYMBOL_LABEL[activeTab]} candles…`}
             </span>
           </div>
         )}
-      </div>
-
-      {/* Lightweight Charts Canvas Container */}
-      <div className="relative flex-1 w-full min-h-[140px] overflow-hidden bg-white">
-        <div ref={containerRef} className="w-full h-full" />
-        {(displayedCandles.length === 0 || (loading && displayedCandles.length === 0)) && (
-          <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-slate-600 text-xs pointer-events-none">
-            {loading ? `Loading ${activeTab} ${timeframe.toUpperCase()} (${range}) real exchange bars...` : `Waiting for ${activeTab} candles...`}
-          </div>
-        )}
-      </div>
-
-      {/* Footer Info Strip */}
-      <div className="h-6 px-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-[10px] text-slate-600 shrink-0">
-        <div className="flex items-center gap-3">
-          <span>
-            SOURCE: <span className="text-emerald-700 font-bold">{feedSource} ({displayedCandles.length} BARS • {timeframe.toUpperCase()} / {range})</span>
-          </span>
-          {pdh > 0 && <span>PDH: <span className="text-slate-900 font-semibold">{pdh.toFixed(1)}</span></span>}
-          {pdl > 0 && <span>PDL: <span className="text-slate-900 font-semibold">{pdl.toFixed(1)}</span></span>}
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="text-sky-700 font-bold">INTERACTIVE ZOOM &amp; PAN</span>
-        </div>
       </div>
     </div>
   );

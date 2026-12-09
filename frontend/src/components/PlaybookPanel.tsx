@@ -1,0 +1,224 @@
+"use client";
+
+import React from "react";
+import { Check, X, Minus, ShieldCheck, Crosshair, FlaskConical } from "lucide-react";
+import { MarketStateData, Position } from "@/types/market";
+import { Badge, Card, KV, StatusDot, cx } from "@/components/ui/primitives";
+import { fmt, fmtSigned, isNum } from "@/utils/format";
+import { PLAYBOOK_NAME, StepState, isValidatedPosition, orbStatusMeta, orbStepStates } from "@/utils/playbook";
+
+const STEPS = [
+  { title: "Opening range", hint: "High and low of 09:15–09:30" },
+  { title: "Narrow filter", hint: "Width ≤ 40th percentile of the last 20 sessions" },
+  { title: "Breakout", hint: "First 1-minute close beyond the range, by 14:44" },
+  { title: "Managed exit", hint: "Index stop at the far side, or 15:10" },
+];
+
+function StepIcon({ state, index }: { state: StepState; index: number }) {
+  const base = "relative flex size-6 shrink-0 items-center justify-center rounded-full ring-1";
+  if (state === "done")
+    return (
+      <span className={cx(base, "bg-up/15 text-up ring-up/30")}>
+        <Check size={13} strokeWidth={2.75} />
+      </span>
+    );
+  if (state === "failed")
+    return (
+      <span className={cx(base, "bg-down/10 text-down ring-down/30")}>
+        <X size={13} strokeWidth={2.75} />
+      </span>
+    );
+  if (state === "active")
+    return (
+      <span className={cx(base, "bg-accent/15 text-accent ring-accent/40")}>
+        <span className="absolute inset-0 animate-ping rounded-full bg-accent/20" />
+        <span className="num text-[11px] font-semibold">{index + 1}</span>
+      </span>
+    );
+  if (state === "skipped")
+    return (
+      <span className={cx(base, "bg-surface-2 text-faint ring-line")}>
+        <Minus size={12} />
+      </span>
+    );
+  return (
+    <span className={cx(base, "bg-surface-2 text-muted ring-line-strong")}>
+      <span className="num text-[11px] font-medium">{index + 1}</span>
+    </span>
+  );
+}
+
+interface PlaybookPanelProps {
+  marketState?: MarketStateData | null;
+  positions?: Record<string, Position> | null;
+}
+
+export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
+  const orb = marketState?.indices?.NIFTY50?.orb_trend_day;
+  const spot = marketState?.indices?.NIFTY50?.ltp ?? 0;
+  const meta = orbStatusMeta(orb);
+  const orbPosition = Object.values(positions || {}).find(
+    (p) => isValidatedPosition(p) && Math.abs(p.net_qty ?? p.qty ?? 0) > 0,
+  );
+  const states = orbStepStates(orb, Boolean(orbPosition));
+
+  const width = orb?.or_width;
+  const threshold = orb?.width_threshold ?? null;
+  const hasGauge = isNum(width) && isNum(threshold) && threshold > 0;
+  const scaleMax = hasGauge ? threshold * 1.6 : 1;
+  const fillPct = hasGauge ? Math.min(100, (width / scaleMax) * 100) : 0;
+  const thresholdPct = hasGauge ? (threshold / scaleMax) * 100 : 0;
+  const narrow = orb?.narrow ?? (hasGauge ? width <= threshold : undefined);
+
+  const orHigh = orb?.or_high;
+  const orLow = orb?.or_low;
+  const spotLive = spot > 0;
+  const spotVsRange =
+    spotLive && isNum(orHigh) && isNum(orLow)
+      ? spot > orHigh
+        ? { text: `${fmt(spot - orHigh, 1)} pts above the range`, tone: "up" as const }
+        : spot < orLow
+          ? { text: `${fmt(orLow - spot, 1)} pts below the range`, tone: "down" as const }
+          : { text: "inside the range", tone: "neutral" as const }
+      : null;
+  const side = orb?.side;
+  const stopDist = spotLive && isNum(orb?.index_stop) ? spot - orb.index_stop : null;
+
+  return (
+    <div className="grid gap-3 @3xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      <Card className="p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <Crosshair size={15} className="text-accent" />
+              <h3 className="text-[14px] font-semibold text-fg">{PLAYBOOK_NAME}</h3>
+              <Badge tone="accent">Auto-executes</Badge>
+              {orbPosition && (
+                <Badge tone="up" dot>
+                  In position
+                </Badge>
+              )}
+            </div>
+            <p className="mt-1 text-[12px] text-muted">
+              NIFTY options, 2 strikes in the money, 1 lot. The only setup allowed to place orders.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5">
+            <StatusDot tone={meta.tone} pulse={meta.pulse} />
+            <span className="text-[12px] font-semibold text-fg">{meta.label}</span>
+          </div>
+        </div>
+
+        <p className="mt-2 text-[12px] leading-relaxed text-fg-2">{meta.detail}</p>
+
+        <ol className="mt-4 grid grid-cols-2 gap-x-3 gap-y-4 @xl:grid-cols-4">
+          {STEPS.map((step, i) => {
+            const st = states[i];
+            return (
+              <li key={step.title} className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <StepIcon state={st} index={i} />
+                  {i < STEPS.length - 1 && (
+                    <span className={cx("hidden h-px flex-1 md:block", st === "done" ? "bg-up/40" : "bg-line-strong")} />
+                  )}
+                </div>
+                <div className={cx("mt-2 text-[12px] font-semibold", st === "pending" || st === "skipped" ? "text-muted" : "text-fg")}>
+                  {step.title}
+                </div>
+                <div className="mt-0.5 text-[11px] leading-snug text-muted">{step.hint}</div>
+              </li>
+            );
+          })}
+        </ol>
+
+        <div className="mt-5 rounded-lg border border-line bg-surface-2 p-3">
+          {hasGauge ? (
+            <>
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <span className="text-[12px] text-muted">Opening-range width</span>
+                <span className="num text-[12px] text-fg">
+                  <span className="font-semibold">{fmt(width, 1)} pts</span>
+                  <span className="text-muted"> vs {fmt(threshold, 1)} threshold</span>
+                </span>
+              </div>
+              <div className="relative mt-2.5 h-2 rounded-full bg-surface-3">
+                <div
+                  className={cx("absolute inset-y-0 left-0 rounded-full transition-[width] duration-500", narrow ? "bg-up" : "bg-warn")}
+                  style={{ width: `${fillPct}%` }}
+                />
+                <div
+                  className="absolute -bottom-1 -top-1 w-0.5 rounded-full bg-fg-2"
+                  style={{ left: `calc(${thresholdPct}% - 1px)` }}
+                  title="Narrow threshold (40th percentile)"
+                />
+              </div>
+              <div className="mt-1.5 flex justify-between text-[10.5px] text-muted">
+                <span>Narrow: trade the breakout</span>
+                <span>Wide: stand aside</span>
+              </div>
+            </>
+          ) : (
+            <div className="text-[12px] text-muted">
+              {orb?.status === "INSUFFICIENT_HISTORY"
+                ? `Building width history (${orb.history_sessions ?? 0} of 10 sessions).`
+                : "The width check runs once the 09:15–09:30 range is complete."}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      <div className="flex min-w-0 flex-col gap-3">
+        <Card className="p-4">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="caps text-muted">Levels</span>
+            {spotVsRange && (
+              <span className="text-[11px] text-muted">
+                Spot <span className="num text-fg">{fmt(spot, 2)}</span>{" "}
+                <span className={spotVsRange.tone === "up" ? "text-up" : spotVsRange.tone === "down" ? "text-down" : "text-fg-2"}>
+                  {spotVsRange.text}
+                </span>
+              </span>
+            )}
+          </div>
+          <div className="divide-y divide-line">
+            <KV label="Opening-range high" value={fmt(orHigh, 2)} hint={spotLive && isNum(orHigh) ? fmtSigned(spot - orHigh, 1) : undefined} />
+            <KV label="Opening-range low" value={fmt(orLow, 2)} hint={spotLive && isNum(orLow) ? fmtSigned(spot - orLow, 1) : undefined} />
+            <KV
+              label="Breakout"
+              value={side ? `${side} · ${orb?.breakout_time ?? "—"}` : "—"}
+              tone={side === "PUT" ? "down" : side === "CALL" ? "up" : undefined}
+              hint={isNum(orb?.breakout_close) ? `close ${fmt(orb.breakout_close, 2)}` : undefined}
+            />
+            <KV
+              label="Index stop"
+              value={fmt(orb?.index_stop, 2)}
+              hint={isNum(stopDist) ? `${fmtSigned(stopDist, 1)} from spot` : undefined}
+            />
+            <KV label="Time exit" value={`${orb?.time_exit || "15:10"} IST`} />
+            <KV label="Disaster stop" value="−55% premium" hint="broker SL" />
+          </div>
+        </Card>
+
+        <Card className="p-4">
+          <div className="flex items-center gap-2">
+            <ShieldCheck size={15} className="text-up" />
+            <span className="text-[12.5px] font-semibold text-fg">Execution policy</span>
+          </div>
+          <ul className="mt-2 space-y-1.5 text-[12px] leading-relaxed text-fg-2">
+            <li>Only this playbook places orders, at most once per session.</li>
+            <li>AI and every other setup are logged as advisory. They never trade on their own.</li>
+            <li>Paper and live follow the same rules.</li>
+          </ul>
+          <div className="mt-3 flex items-start gap-2 rounded-md border border-line bg-surface-2 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+            <FlaskConical size={13} className="mt-0.5 shrink-0" />
+            <span>
+              Backtest Jan 2022 – Mar 2026: <span className="num text-fg-2">521</span> trades, profit factor{" "}
+              <span className="num text-fg-2">1.32</span>, win rate <span className="num text-fg-2">42%</span>. Winners are
+              larger than losers, so judge it by profit factor rather than win rate.
+            </span>
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}

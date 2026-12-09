@@ -18,6 +18,42 @@ export interface Position {
   highest_price?: number;
   entry_time?: number;
   lots?: number;
+  exit_profile?: string | null;
+  setup?: string | null;
+  index_key?: string | null;
+  orb_side?: "CALL" | "PUT" | string | null;
+  index_stop?: number | null;
+  time_exit?: string | null;
+}
+
+export type OrbTrendDayStatus =
+  | "WAITING_OPENING_RANGE"
+  | "OPENING_RANGE_UNAVAILABLE"
+  | "INSUFFICIENT_HISTORY"
+  | "RANGE_TOO_WIDE"
+  | "ARMED"
+  | "NO_BREAKOUT"
+  | "TRIGGERED"
+  | "TRIGGERED_EARLIER";
+
+export interface OrbTrendDayState {
+  playbook?: string;
+  index_key?: string;
+  session_date?: string;
+  status?: OrbTrendDayStatus | string;
+  entry_signal?: boolean;
+  side?: "CALL" | "PUT" | null;
+  time_exit?: string;
+  or_high?: number;
+  or_low?: number;
+  or_width?: number;
+  width_threshold?: number | null;
+  history_sessions?: number;
+  narrow?: boolean;
+  breakout_time?: string;
+  breakout_close?: number;
+  index_stop?: number;
+  signal_age_sec?: number;
 }
 
 export interface LLMProviderStatus {
@@ -102,6 +138,7 @@ export interface LLMDecisionContract {
     position_size_validated?: boolean;
     broker_state_reconciled?: boolean;
     execution_authorized?: boolean;
+    validated_playbook?: boolean;
     max_lots_permitted?: number;
     min_confidence_required?: number;
     block_reasons?: string[];
@@ -340,6 +377,7 @@ export interface MarketStateData {
       dist_to_vwap?: number;
       delta_dist_to_vwap?: number;
       short_term?: ShortTermTechnicalsData;
+      orb_trend_day?: OrbTrendDayState;
       source?: string;
     };
     BANKNIFTY?: {

@@ -15,13 +15,23 @@ import {
   TerminalConfirmSpec,
   TerminalToastMessage,
 } from "@/components/TerminalModal";
-import { WifiOff, Terminal, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from "lucide-react";
+import { useTheme } from "@/hooks/useTheme";
+import { Loader2, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from "lucide-react";
 
 const subscribeNoop = () => () => {};
+
+function defaultPanelWidths() {
+  const vw = typeof window === "undefined" ? 1920 : window.innerWidth;
+  return {
+    left: Math.round(Math.max(272, Math.min(340, vw * 0.19))),
+    right: Math.round(Math.max(320, Math.min(400, vw * 0.22))),
+  };
+}
 
 export default function QuantTerminalDashboard() {
   // Guarantees SSR HTML and initial hydration frame are 100% identical even when browser extensions mutate DOM attributes
   const hasMounted = useSyncExternalStore(subscribeNoop, () => true, () => false);
+  const { theme, toggleTheme } = useTheme();
 
   const [data, setData] = useState<DashboardWebSocketPayload | null>(null);
   const [connected, setConnected] = useState(false);
@@ -31,8 +41,8 @@ export default function QuantTerminalDashboard() {
   const [toast, setToast] = useState<TerminalToastMessage | null>(null);
 
   // Interactive IDE Resizable Layout State
-  const [leftWidth, setLeftWidth] = useState(340);
-  const [rightWidth, setRightWidth] = useState(400);
+  const [leftWidth, setLeftWidth] = useState(() => defaultPanelWidths().left);
+  const [rightWidth, setRightWidth] = useState(() => defaultPanelWidths().right);
   const [chartHeightPct, setChartHeightPct] = useState(58);
   const [showLeftPanel, setShowLeftPanel] = useState(true);
   const [showRightPanel, setShowRightPanel] = useState(true);
@@ -207,8 +217,8 @@ export default function QuantTerminalDashboard() {
         { label: "Market Session", value: `${sess}${isMktOpen ? " (OPEN)" : " (CLOSED)"}`, tone: isMktOpen ? "positive" : "warning" },
         { label: "Order Policy", value: "MIS/NRML · Auto Broker SL", tone: "neutral" },
       ],
-      confirmLabel: "ENABLE LIVE MODE",
-      cancelLabel: "STAY IN PAPER",
+      confirmLabel: "Enable live mode",
+      cancelLabel: "Stay in paper",
       onConfirm: async () => {
         await executeModeSwitch("LIVE");
       },
@@ -227,8 +237,8 @@ export default function QuantTerminalDashboard() {
         { label: "Active Mode", value: data?.trading_mode || "PAPER", tone: "danger" },
         { label: "Open Positions", value: `${openCount} active`, tone: openCount > 0 ? "danger" : "neutral" },
       ],
-      confirmLabel: "EXECUTE KILL SWITCH",
-      cancelLabel: "CANCEL",
+      confirmLabel: "Execute kill switch",
+      cancelLabel: "Cancel",
       onConfirm: async () => {
         try {
           const resp = await fetch(`${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.KILL_SWITCH}`, {
@@ -259,8 +269,8 @@ export default function QuantTerminalDashboard() {
         { label: "Instrument", value: symbol, tone: "neutral" },
         { label: "Route", value: modeNow === "LIVE" ? "Groww F&O Market Exit" : "Paper Simulator", tone: modeNow === "LIVE" ? "danger" : "neutral" },
       ],
-      confirmLabel: "CLOSE POSITION",
-      cancelLabel: "KEEP OPEN",
+      confirmLabel: "Close position",
+      cancelLabel: "Keep open",
       onConfirm: async () => {
         try {
           const resp = await fetch(`${API_CONFIG.BASE_URL}/api/close_position`, {
@@ -306,9 +316,10 @@ export default function QuantTerminalDashboard() {
     return (
       <div
         suppressHydrationWarning
-        className="h-screen w-screen bg-slate-50 text-slate-600 font-mono flex items-center justify-center text-xs"
+        className="flex h-screen w-screen items-center justify-center gap-2 bg-canvas text-[12px] text-muted"
       >
-        Loading JINI Quant Terminal IDE...
+        <Loader2 size={14} className="animate-spin text-accent" />
+        Loading JINI terminal…
       </div>
     );
   }
@@ -321,27 +332,27 @@ export default function QuantTerminalDashboard() {
 
   if (!connected && !data) {
     return (
-      <div className="h-screen w-screen bg-slate-100 text-slate-800 font-mono flex items-center justify-center p-4">
-        <div className="w-96 bg-white border border-slate-200 rounded-md shadow-lg overflow-hidden">
-          <div className="h-8 bg-slate-50 border-b border-slate-200 px-3 flex items-center justify-between text-xs">
-            <div className="flex items-center gap-1.5 font-bold text-slate-800">
-              <Terminal size={12} className="text-sky-600" />
-              <span>JINI QUANT TERMINAL IDE</span>
+      <div className="flex h-screen w-screen items-center justify-center bg-canvas p-4">
+        <div className="animate-pop-in w-full max-w-sm overflow-hidden rounded-xl border border-line bg-surface shadow-2xl shadow-black/30">
+          <div className="flex items-center gap-3 border-b border-line px-5 py-4">
+            <div className="flex size-9 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-400 to-blue-600 shadow-sm">
+              <span className="text-[15px] font-bold text-white">J</span>
             </div>
-            <WifiOff size={12} className="text-rose-600 animate-pulse" />
+            <div className="leading-tight">
+              <div className="text-[14px] font-semibold text-fg">JINI Quant Terminal</div>
+              <div className="text-[11.5px] text-muted">Connecting to the market engine…</div>
+            </div>
           </div>
-
-          <div className="p-4 space-y-3 text-xs">
-            <p className="text-slate-600">Connecting to Python Real-Time Market Engine...</p>
-            <div className="text-[10px] bg-slate-50 p-2 rounded border border-slate-200 text-sky-700 break-all font-mono">
+          <div className="space-y-3 px-5 py-4">
+            <div className="num break-all rounded-md border border-line bg-surface-2 px-2.5 py-2 text-[11px] text-fg-2">
               {API_CONFIG.WS_URL}
             </div>
-            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
-              <div className="h-full bg-sky-600 animate-pulse w-3/4" />
+            <div className="h-1 w-full overflow-hidden rounded-full bg-surface-3">
+              <div className="h-full w-2/3 animate-pulse rounded-full bg-accent" />
             </div>
-            <div className="flex items-center justify-between text-[10px] text-slate-500 pt-1">
-              <span>Awaiting live WebSocket handshake...</span>
-              <span className="text-sky-600 animate-spin">◒</span>
+            <div className="flex items-center gap-2 text-[11.5px] text-muted">
+              <Loader2 size={13} className="animate-spin text-accent" />
+              Waiting for the WebSocket handshake. Retrying every 2 seconds.
             </div>
           </div>
         </div>
@@ -350,7 +361,7 @@ export default function QuantTerminalDashboard() {
   }
 
   return (
-    <div className="h-screen w-screen bg-slate-100 text-slate-900 font-mono flex flex-col overflow-hidden select-none">
+    <div className="flex h-screen w-screen select-none flex-col overflow-hidden bg-canvas text-fg">
       <HeaderIDE
         connected={connected}
         marketState={ms}
@@ -359,52 +370,57 @@ export default function QuantTerminalDashboard() {
         tradingMode={tradingMode}
         paperFunds={paperFunds}
         executionState={data?.execution_state}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         onUpdateFunds={handleUpdateFunds}
         onToggleMode={handleToggleMode}
         onKillSwitch={handleKillSwitch}
       />
 
-      <main ref={mainRef} className="flex-1 flex overflow-hidden min-h-0 relative">
+      <main ref={mainRef} className="relative flex min-h-0 flex-1 gap-0 overflow-hidden p-1.5">
         {/* Left Dimensions Sidebar */}
         {showLeftPanel && !chartMaximized && (
-          <div style={{ width: `${leftWidth}px` }} className="hidden md:flex shrink-0 h-full overflow-hidden">
-            <LeftCategorizedData
-              marketState={ms}
-              lastDecision={lastDecision}
-            />
+          <div
+            style={{ width: `${leftWidth}px` }}
+            className="hidden h-full shrink-0 overflow-hidden rounded-lg border border-line bg-surface shadow-[var(--shadow-panel)] md:flex"
+          >
+            <LeftCategorizedData marketState={ms} lastDecision={lastDecision} />
           </div>
         )}
 
         {/* Left Horizontal Splitter */}
         {!chartMaximized && (
-          <div className="hidden md:flex flex-col items-center justify-between bg-slate-50 border-r border-slate-200 shrink-0">
+          <div className="group hidden w-2.5 shrink-0 flex-col items-center md:flex">
             <button
               onClick={() => setShowLeftPanel(!showLeftPanel)}
-              className="p-1 text-slate-500 hover:text-sky-600 transition-colors"
-              title={showLeftPanel ? "Collapse left sidebar" : "Expand left sidebar"}
+              className="mt-1 rounded p-0.5 text-faint transition-colors hover:bg-surface-3 hover:text-fg"
+              title={showLeftPanel ? "Collapse market panel" : "Expand market panel"}
             >
-              {showLeftPanel ? <PanelLeftClose size={12} /> : <PanelLeftOpen size={12} />}
+              {showLeftPanel ? <PanelLeftClose size={13} /> : <PanelLeftOpen size={13} />}
             </button>
             {showLeftPanel && (
               <div
                 onMouseDown={() => startDrag("left")}
-                onDoubleClick={() => setLeftWidth(340)}
-                className="flex-1 w-1.5 cursor-col-resize hover:bg-sky-400/40 active:bg-sky-500/60 transition-colors"
-                title="Drag to resize left panel horizontally (double-click to reset)"
-              />
+                onDoubleClick={() => setLeftWidth(defaultPanelWidths().left)}
+                className="flex w-full flex-1 cursor-col-resize justify-center"
+                title="Drag to resize (double-click to reset)"
+              >
+                <span className="h-full w-px bg-transparent transition-colors group-hover:bg-accent/50" />
+              </div>
             )}
           </div>
         )}
 
         {/* Center Chart & Bottom Trade Details */}
-        <section ref={centerRef} className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        <section ref={centerRef} className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
           <div
             style={{ height: chartMaximized ? "100%" : `${chartHeightPct}%` }}
-            className="min-h-[200px] w-full shrink-0 overflow-hidden"
+            className="min-h-[220px] w-full shrink-0 overflow-hidden rounded-lg border border-line bg-surface shadow-[var(--shadow-panel)]"
           >
             <CenterChart
               marketState={ms}
               lastDecision={lastDecision}
+              theme={theme}
               isMaximized={chartMaximized}
               onToggleMaximize={() => setChartMaximized(!chartMaximized)}
             />
@@ -416,13 +432,13 @@ export default function QuantTerminalDashboard() {
               <div
                 onMouseDown={() => startDrag("vertical")}
                 onDoubleClick={() => setChartHeightPct(58)}
-                className="h-1.5 w-full bg-slate-100 border-y border-slate-200 hover:bg-sky-400/35 active:bg-sky-500/50 cursor-row-resize flex items-center justify-center shrink-0 transition-colors"
-                title="Drag up/down to resize chart vertically (double-click to reset)"
+                className="group flex h-2.5 w-full shrink-0 cursor-row-resize items-center justify-center"
+                title="Drag to resize (double-click to reset)"
               >
-                <span className="w-10 h-0.5 rounded bg-slate-300" />
+                <span className="h-1 w-10 rounded-full bg-line-strong transition-colors group-hover:bg-accent/70" />
               </div>
 
-              <div className="flex-1 min-h-[140px] w-full overflow-hidden flex flex-col">
+              <div className="flex min-h-[160px] w-full flex-1 flex-col overflow-hidden rounded-lg border border-line bg-surface shadow-[var(--shadow-panel)]">
                 <CenterTradeDetails
                   positions={positions}
                   lastDecision={lastDecision}
@@ -438,33 +454,34 @@ export default function QuantTerminalDashboard() {
 
         {/* Right Horizontal Splitter */}
         {!chartMaximized && (
-          <div className="hidden md:flex flex-col items-center justify-between bg-slate-50 border-l border-slate-200 shrink-0">
+          <div className="group hidden w-2.5 shrink-0 flex-col items-center md:flex">
             <button
               onClick={() => setShowRightPanel(!showRightPanel)}
-              className="p-1 text-slate-500 hover:text-sky-600 transition-colors"
-              title={showRightPanel ? "Collapse right sidebar" : "Expand right sidebar"}
+              className="mt-1 rounded p-0.5 text-faint transition-colors hover:bg-surface-3 hover:text-fg"
+              title={showRightPanel ? "Collapse diagnostics panel" : "Expand diagnostics panel"}
             >
-              {showRightPanel ? <PanelRightClose size={12} /> : <PanelRightOpen size={12} />}
+              {showRightPanel ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
             </button>
             {showRightPanel && (
               <div
                 onMouseDown={() => startDrag("right")}
-                onDoubleClick={() => setRightWidth(400)}
-                className="flex-1 w-1.5 cursor-col-resize hover:bg-sky-400/40 active:bg-sky-500/60 transition-colors"
-                title="Drag to resize right panel horizontally (double-click to reset)"
-              />
+                onDoubleClick={() => setRightWidth(defaultPanelWidths().right)}
+                className="flex w-full flex-1 cursor-col-resize justify-center"
+                title="Drag to resize (double-click to reset)"
+              >
+                <span className="h-full w-px bg-transparent transition-colors group-hover:bg-accent/50" />
+              </div>
             )}
           </div>
         )}
 
         {/* Right Health & JSON Inspector */}
         {showRightPanel && !chartMaximized && (
-          <div style={{ width: `${rightWidth}px` }} className="hidden md:flex shrink-0 h-full overflow-hidden">
-            <RightTelemetryAndJSON
-              marketState={ms}
-              lastDecision={lastDecision}
-              lastSignal={lastSignal}
-            />
+          <div
+            style={{ width: `${rightWidth}px` }}
+            className="hidden h-full shrink-0 overflow-hidden rounded-lg border border-line bg-surface shadow-[var(--shadow-panel)] md:flex"
+          >
+            <RightTelemetryAndJSON marketState={ms} lastDecision={lastDecision} lastSignal={lastSignal} />
           </div>
         )}
       </main>
@@ -473,6 +490,7 @@ export default function QuantTerminalDashboard() {
         connected={connected}
         tradingMode={tradingMode}
         hasPositions={Object.keys(positions || {}).length > 0}
+        isHalted={Boolean(data?.execution_state?.is_halted)}
         marketState={ms}
       />
 

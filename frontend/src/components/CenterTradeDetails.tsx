@@ -1,18 +1,14 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import {
-  Briefcase, ShieldCheck, CheckCircle2, Target, XCircle, FileText, PauseCircle
-} from "lucide-react";
+import { Briefcase, Crosshair, Bot, ScrollText, XCircle, PauseCircle, ShieldCheck, AlertTriangle, Clock } from "lucide-react";
 import { API_CONFIG } from "@/config/api";
 import { resolveSpotEqVwap } from "@/utils/healthEvaluator";
-import {
-  Position,
-  LLMDecisionContract,
-  MarketStateData,
-  TradeLogRow,
-  RoundTripTrade,
-} from "@/types/market";
+import { Position, LLMDecisionContract, MarketStateData, TradeLogRow, RoundTripTrade } from "@/types/market";
+import { Badge, Card, EmptyState, Meter, Segmented, Stat, StatusDot, TabButton, Tone, cx } from "@/components/ui/primitives";
+import { fmt, fmtInr, fmtInrSigned, fmtPct, fmtSigned, humanize, isNum } from "@/utils/format";
+import { PlaybookPanel } from "@/components/PlaybookPanel";
+import { isValidatedPosition } from "@/utils/playbook";
 
 interface CenterTradeDetailsProps {
   positions?: Record<string, Position> | null;
@@ -22,6 +18,8 @@ interface CenterTradeDetailsProps {
   tradingMode?: string;
   onSquareOffPosition?: (symbol: string) => Promise<void>;
 }
+
+type BottomTab = "playbook" | "positions" | "plan" | "orders";
 
 function formatTs(ts?: string | null): string {
   if (!ts) return "—";
@@ -37,7 +35,21 @@ function formatDuration(secs?: number | null): string {
   if (typeof secs !== "number" || !Number.isFinite(secs)) return "—";
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
+  if (mins >= 60) return `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, "0")}m`;
   return mins > 0 ? `${mins}m ${String(rem).padStart(2, "0")}s` : `${rem}s`;
+}
+
+function prettySymbol(sym?: string | null): string {
+  const s = String(sym || "");
+  const m = s.match(/^OPT:([A-Z]+):(\d+)(CE|PE)$/i);
+  return m ? `${m[1].toUpperCase()} ${m[2]} ${m[3].toUpperCase()}` : s;
+}
+
+function minutesUntil(hhmm: string, marketTime?: string): number | null {
+  const [th, tm] = hhmm.split(":").map(Number);
+  const [nh, nm] = String(marketTime || "").split(":").map(Number);
+  if (![th, tm, nh, nm].every((n) => Number.isFinite(n))) return null;
+  return th * 60 + tm - (nh * 60 + nm);
 }
 
 export function CenterTradeDetails({
@@ -48,14 +60,13 @@ export function CenterTradeDetails({
   tradingMode = "PAPER",
   onSquareOffPosition,
 }: CenterTradeDetailsProps) {
-  const [activeTab, setActiveTab] = useState<"positions" | "plan" | "orders">("positions");
+  const [userTab, setUserTab] = useState<BottomTab | null>(null);
   const [historyView, setHistoryView] = useState<"journal" | "raw">("journal");
   const [tradeLogs, setTradeLogs] = useState<TradeLogRow[]>([]);
   const [roundTrips, setRoundTrips] = useState<RoundTripTrade[]>([]);
 
-  const posCount = Object.values(positions || {}).filter(
-    (p) => Math.abs(p.net_qty ?? p.qty ?? 0) > 0
-  ).length;
+  const posCount = Object.values(positions || {}).filter((p) => Math.abs(p.net_qty ?? p.qty ?? 0) > 0).length;
+  const activeTab: BottomTab = userTab ?? (posCount > 0 ? "positions" : "playbook");
   const decisionKey = lastDecision?.decision_id || "";
 
   const prevModeRef = React.useRef<string>(tradingMode);
@@ -95,20 +106,20 @@ export function CenterTradeDetails({
   const confidence = lastDecision?.confidence || lastSignal?.confidence || 0;
   const dirConfidence = lastDecision?.direction_confidence ?? confidence;
   const setupConfidence = lastDecision?.setup_confidence ?? confidence;
-  const entryConfidence = lastDecision?.entry_confidence ?? (action === "MARKET_CLOSED" || action === "OBSERVE" ? 0 : confidence);
+  const entryConfidence =
+    lastDecision?.entry_confidence ?? (action === "MARKET_CLOSED" || action === "OBSERVE" ? 0 : confidence);
   const execAuthorized = Boolean(lastDecision?.risk_controls?.execution_authorized);
+  const validatedPlaybook = Boolean(lastDecision?.risk_controls?.validated_playbook);
   const blockReasons = lastDecision?.risk_controls?.block_reasons || [];
   const sessionCtx = marketState?.session_context;
   const reason =
     lastDecision?.reason ||
     lastSignal?.reason ||
-    "System evaluating live 32 market dimensions. Entry requires >=90% Sniper multi-factor alignment.";
+    "Evaluating live market dimensions. The AI view is advisory; only the validated playbook auto-executes.";
   const setup = lastDecision?.setup || "PATIENCE_PROTOCOL";
   const direction = lastDecision?.direction || "NEUTRAL";
 
-  const posEntries = Object.entries(positions || {}).filter(
-    ([, p]) => Math.abs(p.net_qty ?? p.qty ?? 0) > 0
-  );
+  const posEntries = Object.entries(positions || {}).filter(([, p]) => Math.abs(p.net_qty ?? p.qty ?? 0) > 0);
   const hasPositions = posEntries.length > 0;
 
   const ind = marketState?.indices;
@@ -117,514 +128,426 @@ export function CenterTradeDetails({
   const fl = marketState?.orderflow;
   const llmStatus = marketState?.data_sources?.llm_status;
 
+  const aiTone: Tone =
+    action.includes("CALL") || action.includes("BUY")
+      ? "up"
+      : action.includes("PUT") || action.includes("SELL")
+        ? "down"
+        : action === "HOLD"
+          ? "warn"
+          : "neutral";
+
+  const closedTrips = roundTrips.filter((r) => r.status === "CLOSED");
+  const netTotal = closedTrips.reduce((s, r) => s + (r.net_pnl || 0), 0);
+  const wins = closedTrips.filter((r) => (r.net_pnl || 0) > 0);
+  const grossWin = wins.reduce((s, r) => s + r.net_pnl, 0);
+  const grossLoss = closedTrips.filter((r) => (r.net_pnl || 0) < 0).reduce((s, r) => s - r.net_pnl, 0);
+  const winRate = closedTrips.length > 0 ? (wins.length / closedTrips.length) * 100 : null;
+  const profitFactor = grossLoss > 0 ? grossWin / grossLoss : null;
+
   return (
-    <div className="flex-1 flex flex-col bg-slate-50 overflow-hidden select-none font-mono">
-      {/* Tab Header Bar */}
-      <div className="h-8 bg-white border-b border-slate-200 px-3 flex items-center justify-between text-xs shrink-0">
-        <div className="flex items-center gap-1">
-          <button
-            onClick={() => setActiveTab("positions")}
-            className={`px-3 py-1 rounded text-[11px] font-bold tracking-wider flex items-center gap-1.5 transition-colors ${
-              activeTab === "positions"
-                ? "bg-sky-50 text-sky-700 border-b-2 border-sky-600"
-                : "text-slate-500 hover:text-slate-900"
-            }`}
+    <div className="flex flex-1 select-none flex-col overflow-hidden">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line pl-1 pr-3">
+        <div className="flex min-w-0 items-center overflow-x-auto overflow-y-hidden">
+          <TabButton active={activeTab === "playbook"} onClick={() => setUserTab("playbook")} icon={<Crosshair size={13} />}>
+            Playbook
+          </TabButton>
+          <TabButton
+            active={activeTab === "positions"}
+            onClick={() => setUserTab("positions")}
+            icon={<Briefcase size={13} />}
+            count={posEntries.length}
+            countTone={posEntries.length > 0 ? "up" : "neutral"}
           >
-            <Briefcase size={12} />
-            <span>ACTIVE POSITIONS ({posEntries.length})</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab("plan")}
-            className={`px-3 py-1 rounded text-[11px] font-bold tracking-wider flex items-center gap-1.5 transition-colors ${
-              activeTab === "plan"
-                ? "bg-sky-50 text-sky-700 border-b-2 border-sky-600"
-                : "text-slate-500 hover:text-slate-900"
-            }`}
-          >
-            <Target size={12} />
-            <span>AI TRADE PLAN & REASON</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab("orders")}
-            className={`px-3 py-1 rounded text-[11px] font-bold tracking-wider flex items-center gap-1.5 transition-colors ${
-              activeTab === "orders"
-                ? "bg-sky-50 text-sky-700 border-b-2 border-sky-600"
-                : "text-slate-500 hover:text-slate-900"
-            }`}
-          >
-            <FileText size={12} />
-            <span>ORDER HISTORY ({tradeLogs.length})</span>
-            <span
-              className={`px-1 py-0.2 rounded text-[9px] font-bold border ${
-                tradingMode === "LIVE"
-                  ? "bg-rose-50 text-rose-700 border-rose-200"
-                  : "bg-sky-50 text-sky-700 border-sky-200"
-              }`}
-            >
-              {tradingMode}
-            </span>
-          </button>
+            Positions
+          </TabButton>
+          <TabButton active={activeTab === "plan"} onClick={() => setUserTab("plan")} icon={<Bot size={13} />}>
+            AI analysis
+          </TabButton>
+          <TabButton active={activeTab === "orders"} onClick={() => setUserTab("orders")} icon={<ScrollText size={13} />} count={roundTrips.length}>
+            Orders
+          </TabButton>
         </div>
 
-        <div className="text-[10px] text-slate-600 font-semibold flex items-center gap-1.5">
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-          <span>RISK MONITOR ACTIVE</span>
+        <div className="flex shrink-0 items-center gap-2">
+          <Badge tone={tradingMode === "LIVE" ? "down" : "accent"}>{tradingMode === "LIVE" ? "Live" : "Paper"}</Badge>
+          <span className="hidden items-center gap-1.5 text-[11px] text-muted sm:flex">
+            <StatusDot tone="up" pulse />
+            Risk monitor active
+          </span>
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-3 text-xs">
-        {/* TAB 1: ACTIVE POSITIONS (NO FAKE TRADES WHEN FLAT!) */}
+      <div className="@container flex-1 overflow-y-auto p-3">
+        {activeTab === "playbook" && <PlaybookPanel marketState={marketState} positions={positions} />}
+
         {activeTab === "positions" && (
-          <div className="space-y-3 h-full">
+          <div className="space-y-3">
             {!hasPositions ? (
-              <div className="bg-white border border-slate-200 rounded p-5 flex flex-col items-center justify-center text-center gap-2 shadow-2xs">
-                <PauseCircle size={22} className="text-sky-600" />
-                <div className="text-slate-900 font-bold text-xs tracking-wider">
-                  NO ACTIVE OPEN {tradingMode} POSITIONS (CAPITAL AT RISK: ₹0.00)
-                </div>
-                <div className="text-[11px] text-slate-600 max-w-md leading-relaxed">
-                  Patience Protocol engaged — AI state is <span className="text-sky-700 font-bold">{action}</span>.
-                  Positions appear here only when a {tradingMode === "LIVE" ? "real Groww live" : "simulated paper"} order fills in the execution router.
-                </div>
-              </div>
+              <EmptyState icon={<PauseCircle size={17} />} title={`No open ${tradingMode === "LIVE" ? "live" : "paper"} positions`}>
+                Capital at risk: ₹0. Positions appear here when a {tradingMode === "LIVE" ? "live Groww" : "paper"} order fills.
+                AI view: <span className="font-medium text-fg-2">{humanize(action)}</span>.
+              </EmptyState>
             ) : (
-              posEntries.map(([symKey, activePosition]) => {
-                const qty = activePosition.net_qty ?? activePosition.qty ?? 0;
-                const entry = activePosition.avg_price ?? activePosition.entry_price ?? 0;
-                const ltp = activePosition.current_ltp ?? entry;
+              posEntries.map(([symKey, pos]) => {
+                const qty = pos.net_qty ?? pos.qty ?? 0;
+                const entry = pos.avg_price ?? pos.entry_price ?? 0;
+                const ltp = pos.current_ltp ?? entry;
                 const pnlPoints = ltp - entry;
                 const unrealizedPnL = pnlPoints * qty;
                 const pnlPercent = entry > 0 ? ((qty >= 0 ? pnlPoints : -pnlPoints) / entry) * 100 : 0;
                 const isProfit = unrealizedPnL >= 0;
+                const validated = isValidatedPosition(pos);
+                const spot = nifty?.ltp ?? 0;
+                const cushion =
+                  validated && isNum(pos.index_stop) && spot > 0
+                    ? pos.orb_side === "PUT"
+                      ? pos.index_stop - spot
+                      : spot - pos.index_stop
+                    : null;
+                const exitAt = pos.time_exit || "15:10";
+                const minsLeft = validated ? minutesUntil(exitAt, marketState?.market_time) : null;
+                const symbol = pos.symbol || symKey;
 
                 return (
-                  <div key={symKey} className="bg-white border border-slate-200 rounded p-3 shadow-2xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
-                            qty >= 0
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                              : "bg-rose-50 text-rose-700 border-rose-200"
-                          }`}
-                        >
-                          {qty > 0 ? "LONG" : "SHORT"}
+                  <Card key={symKey} className="p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge tone={qty >= 0 ? "up" : "down"}>{qty > 0 ? "Long" : "Short"}</Badge>
+                        <span className="num text-[15px] font-semibold text-fg" title={symbol}>
+                          {prettySymbol(symbol)}
                         </span>
-                        <span className="text-slate-900 font-bold text-sm">
-                          {activePosition.symbol || symKey}
-                        </span>
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 font-mono font-bold">
-                          {Math.abs(qty)} Qty
-                        </span>
+                        <Badge>
+                          {Math.abs(qty)} qty{pos.lots ? ` · ${pos.lots} lot` : ""}
+                        </Badge>
+                        {validated && <Badge tone="accent">Narrow ORB</Badge>}
                       </div>
-
-                      <div className="flex items-baseline gap-2">
-                        <span className="text-[10px] text-slate-500">UNREALIZED P&L:</span>
-                        <span className={`text-base font-extrabold ${isProfit ? "text-emerald-700" : "text-rose-600"}`}>
-                          {isProfit ? "+" : ""}₹{unrealizedPnL.toFixed(2)}
-                        </span>
-                        <span className={`text-[11px] font-bold ${isProfit ? "text-emerald-700" : "text-rose-600"}`}>
-                          ({isProfit ? "+" : ""}{pnlPercent.toFixed(2)}%)
-                        </span>
+                      <div className="text-right">
+                        <div className="caps text-muted">Unrealized P&L</div>
+                        <div className={cx("num mt-0.5 text-[20px] font-semibold leading-none", isProfit ? "text-up" : "text-down")}>
+                          {fmtInrSigned(unrealizedPnL)}
+                          <span className="ml-1.5 text-[12px] font-medium">{fmtPct(pnlPercent)}</span>
+                        </div>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2.5 text-[11px]">
-                      <div className="bg-slate-50 p-2 rounded border border-slate-200">
-                        <span className="text-[9px] text-slate-500 block mb-0.5">AVG ENTRY PRICE</span>
-                        <span className="font-bold text-slate-900">₹{entry.toFixed(2)}</span>
-                      </div>
-                      <div className="bg-slate-50 p-2 rounded border border-slate-200">
-                        <span className="text-[9px] text-slate-500 block mb-0.5">CURRENT LTP</span>
-                        <span className="font-bold text-sky-700">₹{ltp.toFixed(2)}</span>
-                      </div>
-                      <div className="bg-slate-50 p-2 rounded border border-slate-200">
-                        <span className="text-[9px] text-slate-500 block mb-0.5">STOP LOSS (AUTO)</span>
-                        <span className="font-bold text-rose-600">
-                          {activePosition.stop_loss ? `₹${activePosition.stop_loss.toFixed(2)}` : "ATR Dynamic"}
-                        </span>
-                        {tradingMode === "LIVE" && activePosition.broker_sl_trigger ? (
-                          <span className="block text-[8px] text-emerald-700 font-semibold mt-0.5">
-                            GROWW SL @ ₹{activePosition.broker_sl_trigger.toFixed(2)}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="bg-slate-50 p-2 rounded border border-slate-200">
-                        <span className="text-[9px] text-emerald-700 font-bold block mb-0.5">TARGET (TP)</span>
-                        <span className="font-bold text-slate-900">
-                          {activePosition.take_profit ? `₹${activePosition.take_profit.toFixed(2)}` : "Dynamic TSL"}
-                        </span>
-                      </div>
-                      <div className="bg-slate-50 p-2 rounded border border-slate-200">
-                        <span className="text-[9px] text-sky-700 font-bold block mb-0.5">TRAILING SL</span>
-                        <span className="font-bold text-slate-900">
-                          {activePosition.trailing_sl ? `₹${activePosition.trailing_sl.toFixed(2)}` : "Auto Armed"}
-                        </span>
-                      </div>
+                    <div className="mt-4 grid grid-cols-2 gap-4 rounded-lg border border-line bg-surface-2 p-3 @lg:grid-cols-3 @3xl:grid-cols-5">
+                      <Stat label="Avg entry" value={fmtInr(entry)} />
+                      <Stat label="Last price" value={fmtInr(ltp)} tone={isProfit ? "up" : "down"} />
+                      {validated ? (
+                        <>
+                          <Stat
+                            label="Index stop"
+                            value={fmt(pos.index_stop, 2)}
+                            sub={isNum(cushion) ? `${fmt(cushion, 1)} pts cushion` : "NIFTY spot"}
+                            tone={isNum(cushion) && cushion < 20 ? "down" : "neutral"}
+                          />
+                          <Stat
+                            label="Time exit"
+                            value={`${exitAt} IST`}
+                            sub={isNum(minsLeft) && minsLeft > 0 ? `in ${Math.floor(minsLeft / 60)}h ${minsLeft % 60}m` : undefined}
+                          />
+                          <Stat label="Disaster stop" value={fmtInr(pos.stop_loss)} sub="−55% premium" />
+                        </>
+                      ) : (
+                        <>
+                          <Stat
+                            label="Stop loss"
+                            value={pos.stop_loss ? fmtInr(pos.stop_loss) : "ATR dynamic"}
+                            sub={tradingMode === "LIVE" && pos.broker_sl_trigger ? `Groww SL ${fmtInr(pos.broker_sl_trigger)}` : undefined}
+                            tone="down"
+                          />
+                          <Stat label="Target" value={pos.take_profit ? fmtInr(pos.take_profit) : "Dynamic"} />
+                          <Stat label="Trailing stop" value={pos.trailing_sl ? fmtInr(pos.trailing_sl) : "Auto armed"} />
+                        </>
+                      )}
                     </div>
 
-                    <div className="flex items-center justify-between pt-2.5 mt-2 border-t border-slate-200 text-[10px]">
-                      <span className="text-slate-500 font-semibold">
-                        AUTONOMOUS RISK GUARD: ATR SL + DYNAMIC TSL ACTIVE
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[11.5px] text-muted">
+                        <ShieldCheck size={13} className="text-up" />
+                        {validated
+                          ? "Exit plan: index stop, 15:10 time exit, broker disaster stop"
+                          : "Risk guard: ATR stop and dynamic trailing stop"}
                       </span>
                       <button
-                        onClick={() => onSquareOffPosition && onSquareOffPosition(activePosition.symbol || symKey)}
-                        className="px-3 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 font-bold tracking-wider flex items-center gap-1 transition-colors"
+                        onClick={() => onSquareOffPosition && onSquareOffPosition(symbol)}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-md border border-down/30 bg-down/10 px-3 text-[12px] font-medium text-down transition-colors hover:bg-down/20"
                       >
-                        <XCircle size={11} />
-                        <span>CLOSE POSITION (SQUARE OFF)</span>
+                        <XCircle size={13} />
+                        Square off
                       </button>
                     </div>
-                  </div>
+                  </Card>
                 );
               })
             )}
           </div>
         )}
 
-        {/* TAB 2: AI TRADE PLAN & REASON */}
         {activeTab === "plan" && (
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             {sessionCtx?.session_note && (!sessionCtx.is_market_open || !sessionCtx.new_entries_allowed) && (
-              <div className="bg-amber-50 border border-amber-300 rounded px-2.5 py-1.5 text-[10px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
-                <span className="font-bold uppercase text-amber-800">
-                  SESSION GUARD ({sessionCtx.market_session || "CLOSED"}):
+              <div className="flex items-start gap-2 rounded-lg border border-warn/25 bg-warn/10 px-3 py-2 text-[12px] text-fg-2">
+                <Clock size={14} className="mt-0.5 shrink-0 text-warn" />
+                <span>
+                  <span className="font-semibold text-fg">{humanize(sessionCtx.market_session || "CLOSED")}:</span> {sessionCtx.session_note}
                 </span>
-                <span className="text-amber-900">{sessionCtx.session_note}</span>
               </div>
             )}
 
-            <div className="bg-white border border-slate-200 rounded p-2.5 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] text-slate-500 font-semibold">STATE:</span>
-                  <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[11px] font-bold">
-                    {action}
+            <Card className="p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={aiTone} dot>
+                    {humanize(action)}
+                  </Badge>
+                  <span className="text-[12px] text-muted">
+                    Direction <span className="font-medium text-fg">{humanize(direction)}</span>
                   </span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] text-slate-500 font-semibold">DIRECTION:</span>
-                  <span className="text-sky-700 font-bold text-[11px]">{direction}</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] text-slate-500 font-semibold">SETUP:</span>
-                  <span className="text-amber-700 font-bold text-[11px]">{setup}</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] text-slate-500 font-semibold">GATE:</span>
-                  <span
-                    className={`px-1.5 py-0.2 rounded border text-[10px] font-bold ${
-                      execAuthorized
-                        ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                        : "bg-slate-100 text-slate-700 border-slate-300"
-                    }`}
-                  >
-                    {execAuthorized
-                      ? "AUTHORIZED"
-                      : blockReasons.length > 0
-                        ? `BLOCKED (${blockReasons[0]})`
-                        : "STANDBY"}
+                  <span className="text-[12px] text-muted">
+                    Setup <span className="num font-medium text-fg">{setup}</span>
                   </span>
+                  <Badge tone={execAuthorized ? "up" : blockReasons.length > 0 ? "warn" : "neutral"}>
+                    {execAuthorized ? "Authorized" : blockReasons.length > 0 ? `Blocked · ${humanize(blockReasons[0])}` : "Standby"}
+                  </Badge>
+                  {validatedPlaybook && <Badge tone="accent">Validated playbook</Badge>}
                 </div>
+                {lastDecision?.provider && <Badge tone="violet">{lastDecision.provider}</Badge>}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {lastDecision?.provider && (
-                  <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold uppercase">
-                    {lastDecision.provider}
-                  </span>
-                )}
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-700 font-semibold">
-                  DIR: <strong className="text-sky-700">{dirConfidence}%</strong>
-                </span>
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-700 font-semibold">
-                  SETUP: <strong className="text-slate-900">{setupConfidence}%</strong>
-                </span>
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-700 font-semibold">
-                  ENTRY: <strong className={entryConfidence > 0 ? "text-emerald-700" : "text-slate-500"}>{entryConfidence}%</strong>
-                </span>
-                <ShieldCheck size={14} className={execAuthorized ? "text-emerald-600" : "text-slate-400"} />
+              <div className="mt-4 grid grid-cols-1 gap-4 @xl:grid-cols-3">
+                {(
+                  [
+                    ["Direction", dirConfidence],
+                    ["Setup", setupConfidence],
+                    ["Entry", entryConfidence],
+                  ] as const
+                ).map(([label, value]) => (
+                  <div key={label}>
+                    <div className="flex items-baseline justify-between text-[11.5px]">
+                      <span className="text-muted">{label} confidence</span>
+                      <span className="num font-medium text-fg">{value}%</span>
+                    </div>
+                    <Meter value={value} tone={value >= 70 ? "up" : value >= 50 ? "accent" : "neutral"} className="mt-1.5" />
+                  </div>
+                ))}
               </div>
-            </div>
+            </Card>
 
             {llmStatus?.action_required && (
-              <div className="bg-amber-50 border border-amber-300 rounded p-2.5 text-[11px] text-amber-900 space-y-1">
-                <div className="font-bold text-amber-800 text-[10px] tracking-wider uppercase">
-                  LLM PROVIDER CONFIGURATION REQUIRED
-                </div>
-                <p className="text-[11px] text-amber-800 font-sans leading-relaxed">
-                  {llmStatus.action_required}
-                </p>
+              <div className="flex items-start gap-2 rounded-lg border border-warn/25 bg-warn/10 px-3 py-2.5 text-[12px] text-fg-2">
+                <AlertTriangle size={14} className="mt-0.5 shrink-0 text-warn" />
+                <span>
+                  <span className="font-semibold text-fg">LLM provider needs configuration.</span> {llmStatus.action_required}
+                </span>
               </div>
             )}
-
             {!llmStatus?.action_required && llmStatus?.transient_warning && (
-              <div className="bg-slate-100 border border-slate-300 rounded px-2.5 py-1.5 text-[10px] text-slate-700 flex items-center justify-between gap-2">
-                <span className="text-amber-700 font-bold uppercase shrink-0">LLM RETRY NOTICE:</span>
-                <span className="truncate text-slate-700">{llmStatus.transient_warning}</span>
+              <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] text-fg-2">
+                <AlertTriangle size={13} className="shrink-0 text-warn" />
+                <span className="truncate">{llmStatus.transient_warning}</span>
               </div>
             )}
 
-            <div className="bg-white border border-slate-200 rounded p-3 space-y-2 shadow-2xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-900">
-                <span className="flex items-center gap-1.5 text-sky-700">
-                  <CheckCircle2 size={13} className="text-emerald-600" />
-                  LIVE FACTOR CONFLUENCE &amp; REASONING
-                </span>
-                <span className="text-[9px] text-slate-500">
-                  PLAN AT: {lastDecision?.timestamp ? formatTs(lastDecision.timestamp) : "--"} IST • CLOCK: {marketState?.market_time || "--:--:--"} IST
+            <Card className="p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12.5px] font-semibold text-fg">Reasoning</span>
+                <span className="num text-[11px] text-muted">
+                  Plan {lastDecision?.timestamp ? formatTs(lastDecision.timestamp) : "—"} · clock {marketState?.market_time || "--:--:--"} IST
                 </span>
               </div>
+              <p className="mt-2 select-text text-[12.5px] leading-relaxed text-fg-2">{reason}</p>
 
-              <p className="text-[11px] text-slate-700 leading-relaxed font-sans bg-slate-50 p-2.5 rounded border border-slate-200">
-                {reason}
-              </p>
-
-              <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[10px]">
-                {nifty && nifty.ltp > 0 && resolveSpotEqVwap(nifty) > 0 && (() => {
-                  const refVwap = resolveSpotEqVwap(nifty);
-                  const diff = typeof nifty.dist_to_vwap === "number" ? nifty.dist_to_vwap : nifty.ltp - refVwap;
-                  return (
-                    <span className={`px-2 py-0.5 rounded border font-semibold ${diff >= 0 ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-rose-50 text-rose-700 border-rose-200"}`}>
-                      Spot vs VWAP: {diff >= 0 ? "+" : ""}{diff.toFixed(1)} pts
-                    </span>
-                  );
-                })()}
-                {vix && vix.ltp > 0 && (
-                  <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
-                    India VIX: {vix.ltp.toFixed(2)}
-                  </span>
-                )}
-                {fl?.NIFTY_PCR ? (
-                  <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 font-semibold">
-                    Nifty PCR: {fl.NIFTY_PCR.toFixed(2)}
-                  </span>
-                ) : null}
-                {fl?.AD_RATIO ? (
-                  <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 font-semibold">
-                    A/D Ratio: {fl.AD_RATIO.toFixed(2)}
-                  </span>
-                ) : null}
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                {nifty &&
+                  nifty.ltp > 0 &&
+                  resolveSpotEqVwap(nifty) > 0 &&
+                  (() => {
+                    const refVwap = resolveSpotEqVwap(nifty);
+                    const diff = typeof nifty.dist_to_vwap === "number" ? nifty.dist_to_vwap : nifty.ltp - refVwap;
+                    return <Badge tone={diff >= 0 ? "up" : "down"}>Spot vs VWAP {fmtSigned(diff, 1)} pts</Badge>;
+                  })()}
+                {vix && vix.ltp > 0 && <Badge tone="warn">India VIX {vix.ltp.toFixed(2)}</Badge>}
+                {fl?.NIFTY_PCR ? <Badge tone="info">PCR {fl.NIFTY_PCR.toFixed(2)}</Badge> : null}
+                {fl?.AD_RATIO ? <Badge tone="violet">A/D {fl.AD_RATIO.toFixed(2)}</Badge> : null}
                 {marketState?.quant_intel?.atm_straddle_px ? (
-                  <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
-                    Straddle: ₹{marketState.quant_intel.atm_straddle_px.toFixed(1)} (±{marketState.quant_intel.implied_move_pts?.toFixed(0)} pts)
-                  </span>
+                  <Badge>
+                    Straddle ₹{marketState.quant_intel.atm_straddle_px.toFixed(1)} (±{marketState.quant_intel.implied_move_pts?.toFixed(0)} pts)
+                  </Badge>
                 ) : null}
-                {marketState?.quant_intel?.gamma_regime && (
-                  <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300 font-semibold">
-                    {marketState.quant_intel.gamma_regime.replace(/_/g, " ")}
-                  </span>
-                )}
-                {marketState?.quant_intel?.oi_flow_bias && (
-                  <span className="px-2 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200 font-semibold">
-                    OI Flow: {marketState.quant_intel.oi_flow_bias.replace(/_/g, " ")}
-                  </span>
-                )}
+                {marketState?.quant_intel?.gamma_regime && <Badge>{humanize(marketState.quant_intel.gamma_regime)}</Badge>}
+                {marketState?.quant_intel?.oi_flow_bias && <Badge>OI flow · {humanize(marketState.quant_intel.oi_flow_bias)}</Badge>}
               </div>
-            </div>
+            </Card>
+
+            <p className="flex items-center gap-1.5 px-1 text-[11.5px] text-muted">
+              <Bot size={13} />
+              Advisory only: the AI view never places orders. Only the validated playbook auto-executes.
+            </p>
           </div>
         )}
 
-        {/* TAB 3: TRADE JOURNAL & ORDER HISTORY FROM SQLITE + LIVE OPTION LTP */}
         {activeTab === "orders" && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-[10px]">
-              <div className="flex items-center gap-1">
-                <button
-                  onClick={() => setHistoryView("journal")}
-                  className={`px-2 py-0.5 rounded border font-bold transition-colors ${
-                    historyView === "journal"
-                      ? "bg-sky-50 text-sky-700 border-sky-300"
-                      : "bg-white text-slate-600 border-slate-200 hover:text-slate-900"
-                  }`}
-                >
-                  TRADE JOURNAL ({roundTrips.length})
-                </button>
-                <button
-                  onClick={() => setHistoryView("raw")}
-                  className={`px-2 py-0.5 rounded border font-bold transition-colors ${
-                    historyView === "raw"
-                      ? "bg-sky-50 text-sky-700 border-sky-300"
-                      : "bg-white text-slate-600 border-slate-200 hover:text-slate-900"
-                  }`}
-                >
-                  RAW ORDERS ({tradeLogs.length})
-                </button>
-              </div>
-              <span className="text-slate-500">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Segmented
+                value={historyView}
+                onChange={setHistoryView}
+                options={[
+                  { value: "journal", label: `Trade journal · ${roundTrips.length}` },
+                  { value: "raw", label: `Raw orders · ${tradeLogs.length}` },
+                ]}
+              />
+              <span className="text-[11px] text-muted">
                 {tradingMode === "LIVE"
-                  ? "Showing LIVE Groww fills · Net PnL & Live Option LTP"
-                  : "Showing PAPER fills · Net PnL includes Paper brokerage (₹60/order) & Live Option LTP"}
+                  ? "Live Groww fills · net P&L"
+                  : "Paper fills · net P&L includes paper brokerage (₹60 per order)"}
               </span>
             </div>
 
-            {historyView === "journal" ? (
-              <div className="space-y-2">
-                {roundTrips.length === 0 ? (
-                  <div className="bg-white border border-slate-200 rounded py-6 text-center text-slate-500 italic text-[10px]">
-                    No executed {tradingMode} round-trip trades in SQLite audit ledger yet.
-                  </div>
-                ) : (
-                  roundTrips.map((rt) => {
-                    const grossProfit = rt.gross_pnl >= 0;
-                    const netProfit = rt.net_pnl >= 0;
-                    const ifHeldDiff = rt.if_held_pnl;
-                    return (
-                      <div key={rt.id} className="bg-white border border-slate-200 rounded p-2.5 space-y-2 text-[10px] shadow-2xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-200">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`px-1.5 py-0.5 rounded font-bold border ${
-                                rt.status === "OPEN"
-                                  ? "bg-sky-50 text-sky-700 border-sky-200"
-                                  : "bg-slate-100 text-slate-700 border-slate-300"
-                              }`}
-                            >
-                              {rt.status} · {rt.side}
-                            </span>
-                            <span className="text-sky-700 font-bold">{rt.mode}</span>
-                            <span className="text-slate-900 font-bold text-xs">{rt.symbol}</span>
-                            <span className="text-slate-600">{rt.qty} Qty</span>
-                            {rt.hold_seconds !== null && rt.hold_seconds !== undefined && (
-                              <span className="px-1.5 py-0.2 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">
-                                Held {formatDuration(rt.hold_seconds)}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2.5">
-                            <span>
-                              <span className="text-slate-500">GROSS: </span>
-                              <span className={`font-bold ${grossProfit ? "text-emerald-700" : "text-rose-600"}`}>
-                                {grossProfit ? "+" : ""}₹{rt.gross_pnl.toFixed(2)}
-                              </span>
-                            </span>
-                            <span>
-                              <span className="text-slate-500">NET (w/ ₹{rt.brokerage.toFixed(0)} fee): </span>
-                              <span className={`font-extrabold ${netProfit ? "text-emerald-700" : "text-rose-600"}`}>
-                                {netProfit ? "+" : ""}₹{rt.net_pnl.toFixed(2)}
-                              </span>
-                            </span>
-                            {typeof rt.fund_after === "number" && rt.fund_after > 0 && (
-                              <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-900 font-bold">
-                                Bal: ₹{rt.fund_after.toLocaleString("en-IN", { maximumFractionDigits: 2 })}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-                          <div className="bg-slate-50 px-2 py-1.5 rounded border border-slate-200">
-                            <div className="text-[9px] text-emerald-700 font-bold">ENTERED</div>
-                            <div className="font-bold text-slate-900">
-                              {rt.entry_price !== null && rt.entry_price !== undefined ? `₹${rt.entry_price.toFixed(2)}` : "—"}
-                            </div>
-                            <div className="text-[9px] text-slate-500">{formatTimeOnly(rt.entry_time)} IST</div>
-                          </div>
-
-                          <div className="bg-slate-50 px-2 py-1.5 rounded border border-slate-200">
-                            <div className="text-[9px] text-rose-600 font-bold">CLOSED</div>
-                            <div className="font-bold text-slate-900">
-                              {rt.exit_price !== null && rt.exit_price !== undefined ? `₹${rt.exit_price.toFixed(2)}` : "OPEN"}
-                            </div>
-                            <div className="text-[9px] text-slate-500">{formatTimeOnly(rt.exit_time)} IST</div>
-                          </div>
-
-                          <div className="bg-slate-50 px-2 py-1.5 rounded border border-slate-200">
-                            {rt.quote_status === "EXPIRED" || rt.quote_status === "PRIOR_SESSION" ? (
-                              <>
-                                <div className="text-[9px] text-slate-500 font-bold">
-                                  {rt.quote_status === "EXPIRED" ? "CONTRACT EXPIRED" : "PRIOR SESSION"}
-                                </div>
-                                <div className="font-bold text-slate-400">—</div>
-                                <div className="text-[9px] text-slate-500">
-                                  {rt.quote_status === "EXPIRED"
-                                    ? "Settled expiry • N/A"
-                                    : "Closed prior day • N/A"}
-                                </div>
-                              </>
-                            ) : (
-                              <>
-                                <div className="text-[9px] text-sky-700 font-bold">LIVE OPTION LTP</div>
-                                <div className="font-bold text-sky-700">
-                                  {typeof rt.current_ltp === "number" && rt.current_ltp > 0 ? `₹${rt.current_ltp.toFixed(2)}` : "—"}
-                                </div>
-                                <div className="text-[9px] text-slate-500">
-                                  {typeof ifHeldDiff === "number" ? (
-                                    <span className={ifHeldDiff >= 0 ? "text-emerald-700 font-semibold" : "text-rose-600 font-semibold"}>
-                                      If Held: {ifHeldDiff >= 0 ? "+" : ""}₹{ifHeldDiff.toFixed(2)}
-                                    </span>
-                                  ) : (
-                                    "Live quote pending"
-                                  )}
-                                </div>
-                              </>
-                            )}
-                          </div>
-
-                          <div className="bg-slate-50 px-2 py-1.5 rounded border border-slate-200">
-                            <div className="text-[9px] text-amber-700 font-bold">EXIT TRIGGER</div>
-                            <div className="text-slate-800 truncate font-semibold" title={rt.exit_reason || rt.entry_reason || ""}>
-                              {rt.exit_reason || (rt.status === "OPEN" ? "Position Active" : "—")}
-                            </div>
-                            <div className="text-[9px] text-slate-500 truncate">{rt.entry_time ? formatTs(rt.entry_time).slice(0, 10) : ""}</div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
+            {closedTrips.length > 0 && (
+              <div className="grid grid-cols-2 gap-4 rounded-lg border border-line bg-surface-2 px-4 py-3 @xl:grid-cols-4">
+                <Stat label="Closed trades" value={closedTrips.length} />
+                <Stat label="Net P&L" value={fmtInrSigned(netTotal, 0)} tone={netTotal >= 0 ? "up" : "down"} />
+                <Stat label="Win rate" value={isNum(winRate) ? `${winRate.toFixed(0)}%` : "—"} sub={`${wins.length} of ${closedTrips.length}`} />
+                <Stat
+                  label="Profit factor"
+                  value={isNum(profitFactor) ? profitFactor.toFixed(2) : wins.length > 0 ? "∞" : "—"}
+                  tone={isNum(profitFactor) ? (profitFactor >= 1 ? "up" : "down") : "neutral"}
+                />
               </div>
+            )}
+
+            {historyView === "journal" ? (
+              roundTrips.length === 0 ? (
+                <EmptyState icon={<ScrollText size={16} />} title="No round-trip trades yet">
+                  Executed {tradingMode === "LIVE" ? "live" : "paper"} trades from the SQLite audit ledger appear here.
+                </EmptyState>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-line">
+                  <table className="w-full min-w-[820px] text-[12px]">
+                    <thead className="bg-surface-2 text-left">
+                      <tr className="caps text-muted">
+                        <th className="px-3 py-2 font-semibold">Instrument</th>
+                        <th className="px-2 py-2 font-semibold">Status</th>
+                        <th className="px-2 py-2 text-right font-semibold">Qty</th>
+                        <th className="px-2 py-2 text-right font-semibold">Entry</th>
+                        <th className="px-2 py-2 text-right font-semibold">Exit</th>
+                        <th className="px-2 py-2 text-right font-semibold">Held</th>
+                        <th className="px-2 py-2 text-right font-semibold">Net P&L</th>
+                        <th className="px-3 py-2 font-semibold">Exit reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {roundTrips.map((rt) => {
+                        const netProfit = rt.net_pnl >= 0;
+                        const quoteDone = rt.quote_status === "EXPIRED" || rt.quote_status === "PRIOR_SESSION";
+                        return (
+                          <tr key={rt.id} className="transition-colors hover:bg-surface-2">
+                            <td className="px-3 py-2">
+                              <div className="num font-medium text-fg" title={rt.symbol}>
+                                {prettySymbol(rt.symbol)}
+                              </div>
+                              <div className="num text-[10.5px] text-muted">{rt.entry_time ? formatTs(rt.entry_time).slice(0, 10) : "—"}</div>
+                            </td>
+                            <td className="px-2 py-2">
+                              <Badge tone={rt.status === "OPEN" ? "accent" : "neutral"}>{rt.status === "OPEN" ? "Open" : "Closed"}</Badge>
+                            </td>
+                            <td className="num px-2 py-2 text-right text-fg-2">{rt.qty}</td>
+                            <td className="px-2 py-2 text-right">
+                              <div className="num text-fg">{isNum(rt.entry_price) ? fmtInr(rt.entry_price) : "—"}</div>
+                              <div className="num text-[10.5px] text-muted">{formatTimeOnly(rt.entry_time)}</div>
+                            </td>
+                            <td className="px-2 py-2 text-right">
+                              {rt.status === "OPEN" ? (
+                                <>
+                                  <div className="num text-accent">
+                                    {!quoteDone && isNum(rt.current_ltp) && rt.current_ltp > 0 ? fmtInr(rt.current_ltp) : "Open"}
+                                  </div>
+                                  <div className="text-[10.5px] text-muted">{quoteDone ? humanize(rt.quote_status) : "live"}</div>
+                                </>
+                              ) : (
+                                <>
+                                  <div className="num text-fg">{isNum(rt.exit_price) ? fmtInr(rt.exit_price) : "—"}</div>
+                                  <div className="num text-[10.5px] text-muted">{formatTimeOnly(rt.exit_time)}</div>
+                                </>
+                              )}
+                            </td>
+                            <td className="num px-2 py-2 text-right text-fg-2">{formatDuration(rt.hold_seconds)}</td>
+                            <td className="px-2 py-2 text-right">
+                              <div className={cx("num font-semibold", netProfit ? "text-up" : "text-down")}>{fmtInrSigned(rt.net_pnl)}</div>
+                              <div className="num text-[10.5px] text-muted" title="Gross P&L before brokerage">
+                                gross {fmtInrSigned(rt.gross_pnl, 0)} · fee ₹{rt.brokerage.toFixed(0)}
+                              </div>
+                            </td>
+                            <td className="max-w-[260px] px-3 py-2">
+                              <div className="truncate text-fg-2" title={rt.exit_reason || rt.entry_reason || ""}>
+                                {rt.exit_reason || (rt.status === "OPEN" ? "Position active" : "—")}
+                              </div>
+                              {typeof rt.fund_after === "number" && rt.fund_after > 0 && (
+                                <div className="num text-[10.5px] text-muted">balance {fmtInr(rt.fund_after, 0)}</div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )
             ) : (
-              <div className="bg-white border border-slate-200 rounded overflow-x-auto shadow-2xs">
-                <table className="w-full text-left text-[10px]">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                    <tr>
-                      <th className="py-2 px-2.5">TIMESTAMP</th>
-                      <th className="py-2 px-2">MODE</th>
-                      <th className="py-2 px-2">SYMBOL</th>
-                      <th className="py-2 px-2">SIDE</th>
-                      <th className="py-2 px-2">QTY</th>
-                      <th className="py-2 px-2">FILL PRICE</th>
-                      <th className="py-2 px-2">LIVE LTP</th>
-                      <th className="py-2 px-2">REALIZED P&amp;L</th>
-                      <th className="py-2 px-2.5 text-right">FUND BAL</th>
+              <div className="overflow-x-auto rounded-lg border border-line">
+                <table className="w-full min-w-[760px] text-left text-[12px]">
+                  <thead className="bg-surface-2">
+                    <tr className="caps text-muted">
+                      <th className="px-3 py-2 font-semibold">Time</th>
+                      <th className="px-2 py-2 font-semibold">Mode</th>
+                      <th className="px-2 py-2 font-semibold">Instrument</th>
+                      <th className="px-2 py-2 font-semibold">Side</th>
+                      <th className="px-2 py-2 text-right font-semibold">Qty</th>
+                      <th className="px-2 py-2 text-right font-semibold">Fill</th>
+                      <th className="px-2 py-2 text-right font-semibold">Live LTP</th>
+                      <th className="px-2 py-2 text-right font-semibold">Realized</th>
+                      <th className="px-3 py-2 text-right font-semibold">Balance</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y divide-line">
                     {tradeLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="py-6 text-center text-slate-500 italic">
-                          No recorded {tradingMode} trades in SQLite audit ledger yet.
+                        <td colSpan={9} className="py-8 text-center text-[12px] text-muted">
+                          No recorded {tradingMode === "LIVE" ? "live" : "paper"} orders in the audit ledger yet.
                         </td>
                       </tr>
                     ) : (
                       tradeLogs.slice(0, 50).map((t, idx) => (
-                        <tr key={t.id || idx} className="hover:bg-slate-50 text-slate-700">
-                          <td className="py-1.5 px-2.5 font-mono text-slate-500">
-                            {formatTs(t.timestamp)}
+                        <tr key={t.id || idx} className="transition-colors hover:bg-surface-2">
+                          <td className="num px-3 py-1.5 text-muted">{formatTs(t.timestamp)}</td>
+                          <td className="px-2 py-1.5">
+                            <Badge tone={t.mode === "LIVE" ? "down" : "accent"}>{humanize(t.mode)}</Badge>
                           </td>
-                          <td className="py-1.5 px-2 text-sky-700 font-bold">{t.mode}</td>
-                          <td className="py-1.5 px-2 font-bold text-slate-900">{t.symbol}</td>
-                          <td className={`py-1.5 px-2 font-bold ${t.action === "BUY" ? "text-emerald-700" : "text-rose-600"}`}>
-                            {t.action}
+                          <td className="num px-2 py-1.5 font-medium text-fg" title={t.symbol}>
+                            {prettySymbol(t.symbol)}
                           </td>
-                          <td className="py-1.5 px-2">{t.qty}</td>
-                          <td className="py-1.5 px-2 font-semibold text-slate-900">₹{t.price?.toFixed(2)}</td>
-                          <td className="py-1.5 px-2 text-sky-700 font-semibold">
-                            {t.quote_status === "EXPIRED" || t.quote_status === "PRIOR_SESSION"
-                              ? <span className="text-slate-400">—</span>
-                              : typeof t.current_ltp === "number" && t.current_ltp > 0
-                                ? `₹${t.current_ltp.toFixed(2)}`
-                                : "—"}
+                          <td className={cx("px-2 py-1.5 font-semibold", t.action === "BUY" ? "text-up" : "text-down")}>
+                            {humanize(t.action)}
                           </td>
-                          <td className={`py-1.5 px-2 font-bold ${(t.pnl || 0) >= 0 ? "text-emerald-700" : "text-rose-600"}`}>
-                            {t.action === "SELL" ? `${t.pnl >= 0 ? "+" : ""}₹${t.pnl.toFixed(2)}` : "—"}
+                          <td className="num px-2 py-1.5 text-right text-fg-2">{t.qty}</td>
+                          <td className="num px-2 py-1.5 text-right text-fg">{fmtInr(t.price)}</td>
+                          <td className="num px-2 py-1.5 text-right text-accent">
+                            {t.quote_status === "EXPIRED" || t.quote_status === "PRIOR_SESSION" ? (
+                              <span className="text-faint">—</span>
+                            ) : typeof t.current_ltp === "number" && t.current_ltp > 0 ? (
+                              fmtInr(t.current_ltp)
+                            ) : (
+                              "—"
+                            )}
                           </td>
-                          <td className="py-1.5 px-2.5 text-right text-slate-900 font-mono font-semibold">
-                            {typeof t.fund_balance === "number" && t.fund_balance > 0 ? `₹${t.fund_balance.toLocaleString("en-IN", { maximumFractionDigits: 2 })}` : "—"}
+                          <td className={cx("num px-2 py-1.5 text-right font-semibold", (t.pnl || 0) >= 0 ? "text-up" : "text-down")}>
+                            {t.action === "SELL" ? fmtInrSigned(t.pnl) : <span className="font-normal text-faint">—</span>}
+                          </td>
+                          <td className="num px-3 py-1.5 text-right text-fg-2">
+                            {typeof t.fund_balance === "number" && t.fund_balance > 0 ? fmtInr(t.fund_balance, 0) : "—"}
                           </td>
                         </tr>
                       ))
