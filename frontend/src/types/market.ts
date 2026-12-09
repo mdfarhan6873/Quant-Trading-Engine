@@ -321,6 +321,15 @@ export interface MarketSessionContext {
   session_note?: string;
 }
 
+export interface AiTradingPolicy {
+  mode?: string;
+  enabled?: boolean;
+  paper_enabled?: boolean;
+  live_enabled?: boolean;
+  min_entry_confidence?: number;
+  max_lots?: number;
+}
+
 export interface MarketStateData {
   market_time?: string;
   ist_datetime?: string;
@@ -330,6 +339,8 @@ export interface MarketStateData {
   is_market_open?: boolean;
   market_session?: string;
   new_entries_allowed?: boolean;
+  trading_mode?: string;
+  ai_trading?: AiTradingPolicy;
   session_context?: MarketSessionContext;
   analysis_window?: string | null;
   data_sources?: {

@@ -231,8 +231,8 @@ export default function AnalysisPage() {
                     />
                     {llm && typeof llm.healthy === "boolean" && (
                       <HealthRow
-                        label="LLM advisors"
-                        detail={llm.active_providers?.length ? llm.active_providers.join(" · ") : "advisory only"}
+                        label="LLM providers"
+                        detail={llm.active_providers?.length ? llm.active_providers.join(" · ") : "none active"}
                         status={llm.healthy}
                         soft
                       />

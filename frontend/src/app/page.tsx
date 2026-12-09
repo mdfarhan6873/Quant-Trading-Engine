@@ -206,6 +206,8 @@ export default function QuantTerminalDashboard() {
     }
     const sess = data?.market_state?.session_context?.market_session || data?.market_state?.market_session || "UNKNOWN";
     const isMktOpen = Boolean(data?.market_state?.is_market_open);
+    const aiPolicy = data?.market_state?.ai_trading;
+    const liveAi = Boolean(aiPolicy?.live_enabled);
     setConfirmModal({
       variant: "live",
       title: "Switch to LIVE Trading Mode",
@@ -216,6 +218,11 @@ export default function QuantTerminalDashboard() {
         { label: "Execution Broker", value: "Groww Trade API v1", tone: "neutral" },
         { label: "Market Session", value: `${sess}${isMktOpen ? " (OPEN)" : " (CLOSED)"}`, tone: isMktOpen ? "positive" : "warning" },
         { label: "Order Policy", value: "MIS/NRML · Auto Broker SL", tone: "neutral" },
+        {
+          label: "AI Trades",
+          value: liveAi ? `On · ${aiPolicy?.min_entry_confidence ?? 90}%+ entry confidence` : "Off · advisory only",
+          tone: liveAi ? "warning" : "neutral",
+        },
       ],
       confirmLabel: "Enable live mode",
       cancelLabel: "Stay in paper",

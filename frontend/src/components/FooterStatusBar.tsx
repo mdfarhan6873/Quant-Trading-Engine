@@ -85,7 +85,7 @@ export function FooterStatusBar({ connected, tradingMode = "PAPER", isHalted = f
         <Item
           icon={<Cpu size={12} />}
           tone={llmStatus?.healthy ? "up" : "warn"}
-          title={llmStatus?.action_required || llmStatus?.transient_warning || "AI analysis providers (advisory)"}
+          title={llmStatus?.action_required || llmStatus?.transient_warning || "AI analysis providers"}
           className="hidden md:flex"
         >
           <span className="text-muted">AI</span> {llmLabel}

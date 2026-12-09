@@ -12,7 +12,8 @@ Runs in < 2ms per tick on live 32-dimension state to evaluate:
        - VWAP_RECLAIM_BREAKDOWN
        - NO_EDGE_WAIT
   5. NARROW_ORB_TREND_DAY (NIFTY only, see orb_trend_day.py) — the only playbook flagged
-     `validated_playbook`; the others are advisory unless ALLOW_UNVALIDATED_ENTRIES is set.
+     `validated_playbook`; the others are advisory unless AI trading is on for the active mode
+     (AI_PAPER_TRADING_ENABLED / AI_LIVE_TRADING_ENABLED).
 """
 
 from __future__ import annotations

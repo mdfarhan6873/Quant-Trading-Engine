@@ -60,8 +60,20 @@ class Config:
     QUANT_FASTTRACK_ENABLED = (os.getenv("QUANT_FASTTRACK_ENABLED", "false") or "").strip().lower() in ("1", "true", "yes", "on")
     # Validated NARROW_ORB_TREND_DAY entries execute deterministically with their own exit plan
     ORB_TREND_DAY_ENABLED = (os.getenv("ORB_TREND_DAY_ENABLED", "true") or "").strip().lower() in ("1", "true", "yes", "on")
-    # LLM and unvalidated playbook entries are advisory-only unless explicitly enabled
+    # AI (LLM) entries execute only at >= LLM_MIN_CONFIDENCE entry confidence and must still pass every risk gate
+    AI_PAPER_TRADING_ENABLED = (os.getenv("AI_PAPER_TRADING_ENABLED", "true") or "").strip().lower() in ("1", "true", "yes", "on")
+    # Real-money AI entries stay off until the PAPER record shows an edge
+    AI_LIVE_TRADING_ENABLED = (os.getenv("AI_LIVE_TRADING_ENABLED", "false") or "").strip().lower() in ("1", "true", "yes", "on")
+    # Lot cap for AI entries; sizing never goes above 2 lots
+    AI_MAX_LOTS = max(1, min(2, int(os.getenv("AI_MAX_LOTS", "1") or 1)))
+    # Legacy override: allows LLM and unvalidated playbook entries in both PAPER and LIVE
     ALLOW_UNVALIDATED_ENTRIES = (os.getenv("ALLOW_UNVALIDATED_ENTRIES", "false") or "").strip().lower() in ("1", "true", "yes", "on")
+
+    def ai_entries_allowed(self, mode: str) -> bool:
+        """Whether LLM / unvalidated-playbook entries may execute in the given trading mode."""
+        if self.ALLOW_UNVALIDATED_ENTRIES:
+            return True
+        return self.AI_LIVE_TRADING_ENABLED if str(mode or "").upper() == "LIVE" else self.AI_PAPER_TRADING_ENABLED
 
     # Macro & News APIs
     NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")

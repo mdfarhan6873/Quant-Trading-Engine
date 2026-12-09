@@ -26,6 +26,7 @@ from strategy_engine.llm_client import LLMClient
 from strategy_engine.risk_manager import RiskManager
 from strategy_engine.state_builder import (
     StateBuilder,
+    build_ai_trading_policy,
     compute_32_factor_audit,
     compute_institutional_quant_intel,
     compute_short_term_technicals,
@@ -34,8 +35,9 @@ from strategy_engine.state_builder import (
 
 def run_offline_unit_checks():
     print("=== 1. OFFLINE UNIT CHECKS (Upstox V3, Greeks, PaperTrader, StateBuilder, Contract 1) ===")
-    # The discretionary entry-gate checks below need the opt-in unvalidated path; section (l) covers the default-off policy
+    # The discretionary entry-gate checks below need the opt-in unvalidated path and 2-lot sizing; section (l) covers the default policy
     settings.ALLOW_UNVALIDATED_ENTRIES = True
+    settings.AI_MAX_LOTS = 2
     pnode = PrimaryDataNode()
     v3_tick = {
         "feeds": {
@@ -2380,6 +2382,7 @@ def run_offline_unit_checks():
             assert not any(k in llm_spoof for k in ("validated_playbook", "exit_plan", "_quant_signal")), f"LLM output must not carry server-only keys: {llm_spoof}"
 
             settings.ALLOW_UNVALIDATED_ENTRIES = False
+            settings.AI_PAPER_TRADING_ENABLED = False
             await redis_db.set_json(f"RISK:PLAYBOOK_TRADED:{orb_today}", [])
             await redis_db.set_json("PAPER_POSITIONS", {})
             orb_rm = RiskManager(mode="PAPER")
@@ -2438,9 +2441,52 @@ def run_offline_unit_checks():
             assert time_req and "ORB_TIME_EXIT_1510" in time_req["reason"], f"{time_req}"
             await orb_rm.process_decision(time_req)
             assert "OPT:NIFTY:25950CE" not in (await redis_db.get_json("PAPER_POSITIONS") or {}), "ORB time exit must close the position"
-            settings.ALLOW_UNVALIDATED_ENTRIES = True
 
-            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Validated Narrow-ORB entry/exit policy, SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
+            settings.AI_PAPER_TRADING_ENABLED = True
+            settings.AI_MAX_LOTS = 1
+            assert build_ai_trading_policy("PAPER")["enabled"] and not build_ai_trading_policy("LIVE")["enabled"], "AI entries must default to PAPER-only"
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            ai_rm = RiskManager(mode="PAPER")
+            await ai_rm.paper_trader.hydrate_from_redis()
+            ai_rm.last_trade_closed_time = 0.0
+            ai_rm.daily_trades_count = 0
+            ai_rm.consecutive_losses = 0
+            ai_rm.daily_pnl = 0.0
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 26036.0, "timestamp": time.time()})
+            await redis_db.set_json("LTP:OPT:NIFTY:25950CE", {"ltp": 140.0, "bid": 139.8, "ask": 140.2, "timestamp": time.time()})
+            ai_mkt = {
+                "_short_term": {"adx14_5m": 24.0, "momentum_5m_pts": 18.0, "momentum_15m_pts": 22.0},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR"},
+                "_orderflow": {"delta_nifty_cvd_1m": 2500},
+                "_macro_embargo": {"embargo_active": False},
+                "_vix_chg_pct": 0.0,
+                "_vix_ltp": 14.0,
+            }
+            ai_low = _llm_entry(confidence=89, entry_confidence=89, **ai_mkt)
+            await ai_rm.process_decision(ai_low)
+            assert "LOW_ENTRY_CONFIDENCE:89<90" in ai_low["risk_controls"]["block_reasons"], f"AI entries below 90% must not trade: {ai_low['risk_controls']}"
+            ai_hi = _llm_entry(lots=2, confidence=97, entry_confidence=95, **ai_mkt)
+            assert await ai_rm.process_decision(ai_hi) is True and ai_hi["risk_controls"]["execution_authorized"] is True, f"90%+ AI entry must trade in PAPER: {ai_hi['risk_controls']}"
+            ai_open = {s: p for s, p in (await redis_db.get_json("PAPER_POSITIONS") or {}).items() if int((p or {}).get("net_qty") or 0) != 0}
+            assert len(ai_open) == 1 and all(int(p["net_qty"]) == 65 and not p.get("exit_profile") for p in ai_open.values()), (
+                f"AI entries must be AI_MAX_LOTS=1 on the normal SL/BE/TSL exits: {ai_open}"
+            )
+            ai_sym = next(iter(ai_open))
+            ai_exit = {"action": "EXIT", "symbol": ai_sym, "confidence": 92, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+            await ai_rm.process_decision(ai_exit)
+            assert ai_sym not in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"AI EXIT must close an AI position: {ai_exit.get('risk_controls')}"
+            prev_trading_mode = settings.TRADING_MODE
+            for mode_chk, executes in (("PAPER", True), ("LIVE", False)):
+                settings.TRADING_MODE = mode_chk
+                sys_p = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
+                assert (f"EXECUTE in {mode_chk}" in sys_p) is executes and (f"NOT executed in {mode_chk}" in sys_p) is not executes, (
+                    f"{mode_chk} system prompt must state the AI entry policy"
+                )
+            settings.TRADING_MODE = prev_trading_mode
+            settings.ALLOW_UNVALIDATED_ENTRIES = True
+            settings.AI_MAX_LOTS = 2
+
+            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Validated Narrow-ORB entry/exit policy, AI 90%+ PAPER-only entries, SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

@@ -1174,11 +1174,11 @@ class RiskManager:
 
             validated_sig = await self._verified_validated_signal(decision, raw_action)
             risk_controls["validated_playbook"] = validated_sig is not None
-            if validated_sig is None and not bool(getattr(settings, "ALLOW_UNVALIDATED_ENTRIES", False)):
+            if validated_sig is None and not settings.ai_entries_allowed(self.mode):
                 await self.sync_execution_state()
                 return _deny(
                     "UNVALIDATED_SETUP_ADVISORY_ONLY",
-                    f"ENTRY POLICY: {decision.get('setup') or raw_action} is not a validated playbook; recorded as advisory only.",
+                    f"ENTRY POLICY: {decision.get('setup') or raw_action} is not a validated playbook and AI trading is off in {self.mode}; recorded as advisory only.",
                 )
             if validated_sig is not None:
                 traded_today = await redis_db.get_json(f"RISK:PLAYBOOK_TRADED:{trade_day}") or []
@@ -1327,7 +1327,7 @@ class RiskManager:
                 )
 
             # Risk-budget, Drawdown-Adaptive & VIX-scaled lot sizing
-            # Throttles immediately to 1 lot while in intraday drawdown or after any loss; scales to 2 lots only when green!
+            # Throttles immediately to 1 lot while in intraday drawdown or after any loss; scales to 2 lots only when green and AI_MAX_LOTS allows it
             if validated_sig is not None:
                 lots = 1
             else:
@@ -1336,6 +1336,7 @@ class RiskManager:
                     lots = max(lots, 2)
                 if self.consecutive_losses >= 1 or self.daily_pnl < 0.0:
                     lots = 1
+                lots = min(lots, int(getattr(settings, "AI_MAX_LOTS", 1) or 1))
 
                 vix_tick = await redis_db.get_json("LTP:INDEX:INDIAVIX") or {}
                 vix_val = float(vix_tick.get("ltp") or 0.0)

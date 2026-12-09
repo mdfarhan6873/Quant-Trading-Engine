@@ -1698,6 +1698,27 @@ def build_session_metrics_payload(session_ctx: Dict[str, Any], feed_status: Dict
     }
 
 
+def build_ai_trading_policy(mode: str) -> Dict[str, Any]:
+    return {
+        "mode": str(mode or "PAPER").upper(),
+        "enabled": settings.ai_entries_allowed(mode),
+        "paper_enabled": settings.ai_entries_allowed("PAPER"),
+        "live_enabled": settings.ai_entries_allowed("LIVE"),
+        "min_entry_confidence": max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90)),
+        "max_lots": int(getattr(settings, "AI_MAX_LOTS", 1) or 1),
+    }
+
+
+def ai_entry_policy_text(mode: str) -> str:
+    policy = build_ai_trading_policy(mode)
+    if policy["enabled"]:
+        return (
+            f"Your ENTER_* calls for other setups EXECUTE in {policy['mode']} when `entry_confidence >= {policy['min_entry_confidence']}` and every risk gate passes "
+            f"(max {policy['max_lots']} lot, hard stop, breakeven lock, trailing stop), so give {policy['min_entry_confidence']}+ only when the data truly agrees."
+        )
+    return f"Your ENTER_* calls for other setups are recorded as advisory and are NOT executed in {policy['mode']}, so keep confidence honest."
+
+
 class StateBuilder:
     """
     Aggregates real-time Redis / In-Memory market metrics across all 32 dimensions,
@@ -2352,6 +2373,7 @@ class StateBuilder:
                 "new_entries_allowed": session_ctx["new_entries_allowed"] and (not bool(macro_embargo.get("embargo_active"))),
                 "macro_embargo": macro_embargo,
                 "trading_mode": active_mode,
+                "ai_trading": build_ai_trading_policy(active_mode),
                 "session_context": session_ctx,
                 "analysis_window": get_analysis_window(),
                 "latest_analysis_context": latest_analysis,
@@ -2689,8 +2711,9 @@ class StateBuilder:
             "part_c_current_execution_state": exec_part_c,
             "part_d_cognitive_instructions": {
                 "entry_policy_rule": (
-                    "Only `quant_signal.validated_playbook == true` setups (NARROW_ORB_TREND_DAY on NIFTY) auto-execute, with a fixed exit plan managed by the server; "
-                    "other ENTER_* outputs are advisory unless the operator enables unvalidated entries. Never output EXIT for an open NARROW_ORB_TREND_DAY position."
+                    "`quant_signal.validated_playbook == true` setups (NARROW_ORB_TREND_DAY on NIFTY) auto-execute with a fixed exit plan managed by the server. "
+                    f"{ai_entry_policy_text(state_dict.get('trading_mode') or getattr(settings, 'TRADING_MODE', 'PAPER'))} "
+                    "Never output EXIT for an open NARROW_ORB_TREND_DAY position."
                 ),
                 "continuity_rule": "Cite exact regime shift, reversal signal, or metric delta vs part_a_previous_decision.",
                 "dual_horizon_rule": (
@@ -2768,11 +2791,7 @@ class StateBuilder:
         entry_policy = (
             "ENTRY POLICY: `quant_signal.playbook == 'NARROW_ORB_TREND_DAY'` with `validated_playbook == true` is the only setup validated on untouched history. "
             "The server executes it itself (1 lot, index stop at the far side of the opening range, 15:10 time exit) and ignores EXIT/REDUCE or SL/TP edits for that position. "
-            + (
-                "Your ENTER_* calls for other setups still pass through the normal risk gates.\n"
-                if bool(getattr(settings, "ALLOW_UNVALIDATED_ENTRIES", False))
-                else "Your ENTER_* calls for other setups are recorded as advisory and are NOT executed, so keep confidence honest.\n"
-            )
+            f"{ai_entry_policy_text(getattr(settings, 'TRADING_MODE', 'PAPER'))}\n"
         )
 
         return (

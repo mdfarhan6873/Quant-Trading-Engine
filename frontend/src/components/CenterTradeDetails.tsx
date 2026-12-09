@@ -112,10 +112,18 @@ export function CenterTradeDetails({
   const validatedPlaybook = Boolean(lastDecision?.risk_controls?.validated_playbook);
   const blockReasons = lastDecision?.risk_controls?.block_reasons || [];
   const sessionCtx = marketState?.session_context;
+  const aiPolicy = marketState?.ai_trading;
+  const aiTrades = Boolean(aiPolicy?.enabled);
+  const aiMinConf = aiPolicy?.min_entry_confidence ?? 90;
+  const aiPolicyNote = aiTrades
+    ? `The AI places trades only at ${aiMinConf}%+ entry confidence: ${aiPolicy?.max_lots ?? 1} lot, stop-loss, breakeven lock and trailing stop.`
+    : "Advisory only: the AI view never places orders. Only the validated playbook auto-executes.";
   const reason =
     lastDecision?.reason ||
     lastSignal?.reason ||
-    "Evaluating live market dimensions. The AI view is advisory; only the validated playbook auto-executes.";
+    (aiTrades
+      ? `Evaluating live market dimensions. The AI trades only at ${aiMinConf}%+ entry confidence.`
+      : "Evaluating live market dimensions. The AI view is advisory; only the validated playbook auto-executes.");
   const setup = lastDecision?.setup || "PATIENCE_PROTOCOL";
   const direction = lastDecision?.direction || "NEUTRAL";
 
@@ -383,7 +391,7 @@ export function CenterTradeDetails({
 
             <p className="flex items-center gap-1.5 px-1 text-[11.5px] text-muted">
               <Bot size={13} />
-              Advisory only: the AI view never places orders. Only the validated playbook auto-executes.
+              {aiPolicyNote}
             </p>
           </div>
         )}

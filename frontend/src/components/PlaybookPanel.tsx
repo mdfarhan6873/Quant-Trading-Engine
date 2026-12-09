@@ -84,6 +84,18 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
   const side = orb?.side;
   const stopDist = spotLive && isNum(orb?.index_stop) ? spot - orb.index_stop : null;
 
+  const ai = marketState?.ai_trading;
+  const aiTrades = Boolean(ai?.enabled);
+  const aiMinConf = ai?.min_entry_confidence ?? 90;
+  const curMode = ai?.mode === "LIVE" ? "live" : "paper";
+  const otherMode = curMode === "live" ? "paper" : "live";
+  const modesLine =
+    Boolean(ai?.paper_enabled) === Boolean(ai?.live_enabled)
+      ? "Paper and live follow the same rules."
+      : aiTrades
+        ? `In ${otherMode} mode the AI stays advisory${otherMode === "live" ? ", so only this playbook trades real money" : ""}.`
+        : `In ${otherMode} mode the AI places its own ${aiMinConf}%+ trades.`;
+
   return (
     <div className="grid gap-3 @3xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
       <Card className="p-4">
@@ -100,7 +112,7 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
               )}
             </div>
             <p className="mt-1 text-[12px] text-muted">
-              NIFTY options, 2 strikes in the money, 1 lot. The only setup allowed to place orders.
+              NIFTY options, 2 strikes in the money, 1 lot.{!aiTrades && " The only setup allowed to place orders."}
             </p>
           </div>
           <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5">
@@ -205,9 +217,23 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
             <span className="text-[12.5px] font-semibold text-fg">Execution policy</span>
           </div>
           <ul className="mt-2 space-y-1.5 text-[12px] leading-relaxed text-fg-2">
-            <li>Only this playbook places orders, at most once per session.</li>
-            <li>AI and every other setup are logged as advisory. They never trade on their own.</li>
-            <li>Paper and live follow the same rules.</li>
+            <li>{aiTrades ? "This playbook places orders at most once per session." : "Only this playbook places orders, at most once per session."}</li>
+            {aiTrades ? (
+              <>
+                <li>
+                  The AI also trades, only at {aiMinConf}%+ entry confidence: {ai?.max_lots ?? 1} lot, stop-loss, breakeven lock and
+                  trailing stop.
+                </li>
+                <li>One position at a time, so an open AI trade can make this playbook skip its breakout.</li>
+              </>
+            ) : (
+              <li>
+                {ai?.paper_enabled || ai?.live_enabled
+                  ? `In ${curMode} mode, AI and every other setup are logged as advisory.`
+                  : "AI and every other setup are logged as advisory. They never trade on their own."}
+              </li>
+            )}
+            <li>{modesLine}</li>
           </ul>
           <div className="mt-3 flex items-start gap-2 rounded-md border border-line bg-surface-2 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
             <FlaskConical size={13} className="mt-0.5 shrink-0" />

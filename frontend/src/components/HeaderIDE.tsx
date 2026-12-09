@@ -89,6 +89,8 @@ export function HeaderIDE({
   const vix = ind?.INDIAVIX;
   const orb = nifty?.orb_trend_day;
   const orbMeta = orbStatusMeta(orb);
+  const aiTrades = Boolean(marketState?.ai_trading?.enabled);
+  const aiMinConf = marketState?.ai_trading?.min_entry_confidence ?? 90;
 
   const rawAction = lastDecision?.action || lastSignal?.action || "OBSERVE";
   const execAuth = lastDecision?.risk_controls?.execution_authorized;
@@ -200,11 +202,18 @@ export function HeaderIDE({
 
         <div
           className="hidden items-center gap-2 rounded-lg border border-line bg-surface-2 py-1 pl-2 pr-2.5 min-[1680px]:flex"
-          title={lastDecision?.reason || "LLM view: advisory only, never places trades on its own"}
+          title={
+            lastDecision?.reason ||
+            (aiTrades
+              ? `AI places trades only at ${aiMinConf}%+ entry confidence`
+              : "LLM view: advisory only, never places trades on its own")
+          }
         >
           <Bot size={14} className="text-muted" />
           <div className="flex flex-col leading-none">
-            <span className="text-[9.5px] font-medium uppercase tracking-wider text-faint">AI view · advisory</span>
+            <span className="text-[9.5px] font-medium uppercase tracking-wider text-faint">
+              {aiTrades ? `AI · trades ${aiMinConf}%+` : "AI view · advisory"}
+            </span>
             <span className="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[11.5px] font-semibold text-fg">
               <StatusDot tone={aiTone} />
               {humanize(action)}
