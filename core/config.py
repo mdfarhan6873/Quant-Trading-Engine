@@ -10,6 +10,8 @@ class Config:
     GROWW_API_SECRET = os.getenv("GROWW_API_SECRET", "")
     GROWW_ACCESS_TOKEN = os.getenv("GROWW_ACCESS_TOKEN", "")
     GROWW_BASE_URL = os.getenv("GROWW_BASE_URL", "https://api.groww.in")
+    # Groww WebSocket ticks + quote polling; off keeps Groww to order execution while Upstox supplies prices
+    GROWW_MARKET_DATA_ENABLED = (os.getenv("GROWW_MARKET_DATA_ENABLED", "false") or "").strip().lower() in ("1", "true", "yes", "on")
 
     # Upstox Market Data & Analytics Feed (Read-Only Data Only — NEVER used for LIVE order execution)
     UPSTOX_ANALYTICS_TOKEN = os.getenv("UPSTOX_ANALYTICS_TOKEN", "")

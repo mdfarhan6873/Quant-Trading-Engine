@@ -473,6 +473,11 @@ class GrowwFeedNode:
 
     async def run(self):
         """Main lifecycle: authenticates Groww API, maps instruments, launches GrowwFeed WS + REST enricher."""
+        if not settings.GROWW_MARKET_DATA_ENABLED:
+            self.mode_label = "disabled_execution_only"
+            await self._publish_status()
+            logger.info("Groww market data disabled (GROWW_MARKET_DATA_ENABLED=false): Upstox supplies prices, Groww only executes LIVE orders.")
+            return
         self.is_running = True
         self._loop = asyncio.get_running_loop()
         from strategy_engine.state_builder import get_active_market_window_status

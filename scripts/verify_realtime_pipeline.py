@@ -2218,6 +2218,15 @@ def run_offline_unit_checks():
             assert g_tick and g_tick["source"] == "groww_ws" and g_tick["vwap"] == 26050.0 and g_tick["imbalance"] == 3.0
             lmp_gws = LiveMarketPoller()
             assert await lmp_gws._is_upstox_ws_fresh("LTP:FUT:NIFTY:CURR") is True, "LiveMarketPoller must protect sub-second groww_ws ticks!"
+            prev_groww_md = settings.GROWW_MARKET_DATA_ENABLED
+            settings.GROWW_MARKET_DATA_ENABLED = False
+            gfn_off = GrowwFeedNode()
+            await asyncio.wait_for(gfn_off.run(), timeout=2.0)
+            g_status = await redis_db.get_json("SYSTEM:GROWW_FEED_STATUS") or {}
+            assert g_status.get("mode") == "disabled_execution_only" and gfn_off._feed_thread is None and not gfn_off.token_valid, (
+                f"Groww market data must stay off when GROWW_MARKET_DATA_ENABLED=false: {g_status}"
+            )
+            settings.GROWW_MARKET_DATA_ENABLED = prev_groww_md
 
             # 2. L2 Orderbook Absorption Detector (BULLISH_ABSORPTION & BEARISH_ABSORPTION)
             oe_abs = OrderflowEngine()
