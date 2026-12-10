@@ -67,10 +67,28 @@ class QuantEpisodicMemoryRAG:
                     pass
 
             self._backfill_legacy_sell_episodes(cursor)
+            self._purge_foreign_live_episodes(cursor)
             conn.commit()
             conn.close()
         except Exception as e:
             logger.error(f"Failed to initialize episodic memory database: {e}")
+
+    def _purge_foreign_live_episodes(self, cursor: sqlite3.Cursor) -> None:
+        """Drops trade lessons for contracts the engine never trades (e.g. manual SENSEX trades once adopted from Groww)."""
+        try:
+            cursor.execute(
+                """
+                DELETE FROM historical_episodes
+                WHERE regime_id LIKE 'LIVE_TRADE_%'
+                  AND COALESCE(symbol, '') <> ''
+                  AND symbol NOT LIKE 'OPT:NIFTY:%'
+                  AND symbol NOT LIKE 'OPT:BANKNIFTY:%'
+                """
+            )
+            if cursor.rowcount:
+                logger.info(f"Removed {cursor.rowcount} trade lessons for non-NIFTY/BANKNIFTY contracts from episodic memory.")
+        except Exception as e:
+            logger.debug(f"Foreign episode purge skipped: {e}")
 
     def _backfill_legacy_sell_episodes(self, cursor: sqlite3.Cursor) -> None:
         """

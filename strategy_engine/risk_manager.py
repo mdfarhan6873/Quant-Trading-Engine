@@ -22,6 +22,8 @@ from strategy_engine.orb_trend_day import (
 
 logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
+# Contracts this engine opened in LIVE today; every other Groww position is the user's own and is never adopted
+LIVE_OWNED_KEY = "LIVE_ENGINE_OWNED"
 
 
 class RiskManager:
@@ -72,6 +74,7 @@ class RiskManager:
         self._last_broker_sync_ts: float = 0.0
         self._last_sl_modify_ts: Dict[str, float] = {}
         self._recent_local_exits: Dict[str, float] = {}
+        self._ignored_live_positions: set[str] = set()
         self._stale_quote_warn_ts: Dict[str, float] = {}
         self._cached_live_capital: float = float(getattr(settings, "MAX_CAPITAL", 50000))
         self._live_margin_synced: bool = False
@@ -627,6 +630,54 @@ class RiskManager:
     def _positions_redis_key(self) -> str:
         return "LIVE_POSITIONS" if self.mode == "LIVE" else "PAPER_POSITIONS"
 
+    async def _owned_live_symbols(self) -> Dict[str, str]:
+        """
+        Today's engine-opened LIVE contracts: internal symbol -> Groww trading symbol ('' until the fill pins it).
+        Claims last the whole trading day so a position that briefly vanishes from Groww's positions
+        response is re-adopted instead of being left without engine stops.
+        """
+        doc = await redis_db.get_json(LIVE_OWNED_KEY) or {}
+        if doc.get("date") != datetime.datetime.now(IST).date().isoformat():
+            return {}
+        return {str(k): str(v or "").upper() for k, v in (doc.get("symbols") or {}).items()}
+
+    async def _save_owned_live_symbols(self, owned: Dict[str, str]) -> None:
+        await redis_db.set_json(LIVE_OWNED_KEY, {"date": datetime.datetime.now(IST).date().isoformat(), "symbols": owned})
+
+    async def _claim_live_symbol(self, symbol: str, broker_symbol: str = "") -> None:
+        owned = await self._owned_live_symbols()
+        owned[symbol] = str(broker_symbol or owned.get(symbol) or "").upper()
+        await self._save_owned_live_symbols(owned)
+
+    @staticmethod
+    def _is_owned_live(owned: Dict[str, str], symbol: str, broker_symbol: str = "") -> bool:
+        if symbol not in owned:
+            return False
+        pinned = owned.get(symbol) or ""
+        return not pinned or not broker_symbol or pinned == str(broker_symbol).upper()
+
+    async def _close_owned_live_positions(self) -> None:
+        """Cancels this engine's resting Groww orders and squares off its positions; the user's own trades stay untouched."""
+        live_now = await redis_db.get_json("LIVE_POSITIONS") or {}
+        owned = await self._owned_live_symbols()
+        now_t = time.time()
+        for sym_k in set(live_now) | set(owned):
+            self._recent_local_exits[sym_k] = now_t
+        if self.groww_router:
+            for ord_row in await self.groww_router.get_open_orders("FNO") or []:
+                if ord_row.get("groww_order_id") and self._is_owned_live(
+                    owned, str(ord_row.get("internal_symbol") or ""), str(ord_row.get("trading_symbol") or "")
+                ):
+                    await self.groww_router.cancel_order(ord_row["groww_order_id"], segment="FNO")
+            broker_pos = await self.groww_router.get_positions(segment="FNO")
+            if broker_pos is None:
+                logger.error("Groww positions unavailable: engine LIVE positions were not squared off.")
+            for sym_k, bpos in (broker_pos or {}).items():
+                broker_sym = str(bpos.get("broker_symbol") or "")
+                if int(bpos.get("net_qty") or 0) != 0 and self._is_owned_live(owned, sym_k, broker_sym):
+                    await self.groww_router.close_position(broker_sym or sym_k)
+        await redis_db.set_json("LIVE_POSITIONS", {})
+
     async def _reconcile_external_live_exit(
         self,
         symbol: str,
@@ -709,20 +760,32 @@ class RiskManager:
             self._cached_live_capital = max(0.0, float(margins.get("option_buy_balance_available") or 0.0))
             self._live_margin_synced = True
 
-        # Reconcile any previously open LIVE position that closed externally on Groww
+        owned = await self._owned_live_symbols()
+        # Reconcile any previously open engine LIVE position that closed externally on Groww
         for prev_sym, prev_data in list(existing_raw.items()):
             if abs(int((prev_data or {}).get("net_qty") or 0)) > 0 and prev_sym not in broker_pos:
                 recently_closed_locally = (now_ts - self._recent_local_exits.get(prev_sym, 0.0)) < 15.0
-                if not recently_closed_locally:
+                is_engine_pos = self._is_owned_live(owned, prev_sym, str((prev_data or {}).get("broker_symbol") or ""))
+                if not recently_closed_locally and is_engine_pos:
                     await self._reconcile_external_live_exit(prev_sym, prev_data)
 
         merged: Dict[str, Any] = {}
+        newly_pinned = False
         for sym, bpos in broker_pos.items():
             prev = existing_raw.get(sym) or {}
             avg_px = float(bpos.get("avg_price") or prev.get("avg_price") or 0.0)
             net_qty = int(bpos.get("net_qty") or 0)
             if net_qty == 0:
                 continue
+            broker_sym = str(bpos.get("broker_symbol") or "").upper()
+            if not self._is_owned_live(owned, sym, broker_sym):
+                if (broker_sym or sym) not in self._ignored_live_positions:
+                    self._ignored_live_positions.add(broker_sym or sym)
+                    logger.info(f"Ignoring Groww position {broker_sym or sym}: not opened by this engine.")
+                continue
+            if broker_sym and not owned.get(sym):
+                owned[sym] = broker_sym
+                newly_pinned = True
             cur_ltp = float(prev.get("current_ltp") or avg_px)
             merged[sym] = {
                 **prev,
@@ -741,6 +804,8 @@ class RiskManager:
             if sym in self._entry_rag_contexts and "entry_rag" not in merged[sym]:
                 merged[sym]["entry_rag"] = self._entry_rag_contexts[sym]
 
+        if newly_pinned:
+            await self._save_owned_live_symbols(owned)
         await redis_db.set_json("LIVE_POSITIONS", merged)
         return merged
 
@@ -1501,6 +1566,8 @@ class RiskManager:
 
                 est_ref = float(locals().get("est_px", 0.0) or 0.0)
                 pos_product = str((pos_src or {}).get("product") or "MIS")
+                if action == "BUY":
+                    await self._claim_live_symbol(symbol)
                 if action == "BUY" and est_ref > 0:
                     mkt_lmt_cap = round(min(est_ref * 1.02, est_ref + 12.0), 2)
                     order_id = await self.groww_router.place_order(symbol, qty, action, "MKT_LMT", price=mkt_lmt_cap, product="MIS")
@@ -1567,6 +1634,7 @@ class RiskManager:
                             live_pos["custom_stop_loss"] = init_sl
                         if ai_strike_matched and ai_tp_val > fill_price * 1.02:
                             live_pos["take_profit"] = round(ai_tp_val, 2)
+                    await self._claim_live_symbol(symbol, broker_tsym)
                     await self._sync_broker_sl_order(symbol, live_pos, qty, target_sl=init_sl)
                     live_doc[symbol] = live_pos
                     await redis_db.set_json("LIVE_POSITIONS", live_doc)
@@ -2293,15 +2361,9 @@ class RiskManager:
 
         self._live_eod_squared_off_date = trade_date
         logger.warning(
-            f"LIVE EOD AUTO SQUARE-OFF ({session_ctx.get('market_time')}): Closing Groww positions before 15:20 broker RMS cutoff."
+            f"LIVE EOD AUTO SQUARE-OFF ({session_ctx.get('market_time')}): Closing engine positions on Groww before 15:20 broker RMS cutoff."
         )
-        live_now = await redis_db.get_json("LIVE_POSITIONS") or {}
-        now_t = time.time()
-        for sym_k in live_now:
-            self._recent_local_exits[sym_k] = now_t
-        if self.groww_router:
-            await self.groww_router.close_all_positions()
-        await redis_db.set_json("LIVE_POSITIONS", {})
+        await self._close_owned_live_positions()
         await self.sync_execution_state()
         return True
 
@@ -2651,7 +2713,7 @@ class RiskManager:
         """Fires emergency liquidation safely without racing or deadlocking `_exec_lock`."""
         self._manual_kill_switch_halt = True
         self.is_halted = True
-        logger.critical("KILL SWITCH INITIATED: Liquidating all open positions at market!")
+        logger.critical("KILL SWITCH INITIATED: Liquidating the engine's open positions at market!")
 
         if self.mode == "PAPER":
             pos_raw = await redis_db.redis.get("PAPER_POSITIONS")
@@ -2672,13 +2734,7 @@ class RiskManager:
                 self.is_halted = True
 
         elif self.mode == "LIVE":
-            live_now = await redis_db.get_json("LIVE_POSITIONS") or {}
-            now_t = time.time()
-            for sym_k in live_now:
-                self._recent_local_exits[sym_k] = now_t
-            if self.groww_router:
-                await self.groww_router.close_all_positions()
-            await redis_db.set_json("LIVE_POSITIONS", {})
+            await self._close_owned_live_positions()
 
         await self.sync_execution_state()
 

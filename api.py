@@ -395,7 +395,7 @@ async def get_market_candles(
 
 @app.post("/api/kill_switch")
 async def trigger_kill_switch(_auth: None = Depends(_require_api_auth)):
-    """Emergency route to square off all positions and halt the system."""
+    """Emergency route to square off the engine's positions and halt the system."""
     logger.critical("KILL SWITCH TRIGGERED VIA API!")
     await ai_brain.risk_manager._trigger_kill_switch()
     ai_brain.is_running = False
@@ -409,10 +409,10 @@ async def trigger_kill_switch(_auth: None = Depends(_require_api_auth)):
             "symbol": "",
             "lots": 0,
             "confidence": 100,
-            "reason": "Emergency Kill Switch activated via API — all open positions liquidated and risk engine halted.",
+            "reason": "Emergency Kill Switch activated via API — engine positions liquidated and risk engine halted.",
         },
     )
-    return {"status": "success", "message": "Kill switch activated. All positions closed."}
+    return {"status": "success", "message": "Kill switch activated. Engine positions closed."}
 
 
 @app.post("/api/system/reset_halt")
@@ -455,7 +455,7 @@ async def close_single_position(payload: ClosePositionRequest, _auth: None = Dep
         closed_any = True
 
     if active_mode == "LIVE" and not closed_any and not target_sym and rm.groww_router:
-        await rm.groww_router.close_all_positions()
+        await rm._close_owned_live_positions()
         await rm.sync_execution_state()
         return {"status": "success", "message": "Live square-off request dispatched."}
 

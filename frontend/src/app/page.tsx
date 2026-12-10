@@ -244,7 +244,7 @@ export default function QuantTerminalDashboard() {
       title: "Emergency Kill Switch",
       subtitle: "Immediate Liquidation & Engine Halt",
       message:
-        "This immediately cancels all resting stop orders, squares off active positions at market price, and halts autonomous entries until manually reset.",
+        "This immediately cancels the engine's resting stop orders, squares off its open positions at market price, and halts autonomous entries until manually reset. Trades you placed yourself in Groww are not touched.",
       highlights: [
         { label: "Active Mode", value: data?.trading_mode || "PAPER", tone: "danger" },
         { label: "Open Positions", value: `${openCount} active`, tone: openCount > 0 ? "danger" : "neutral" },
@@ -262,7 +262,7 @@ export default function QuantTerminalDashboard() {
             return;
           }
           const res = await resp.json();
-          showToast("warning", "Kill Switch Executed", res.message || "All positions closed and engine halted.");
+          showToast("warning", "Kill Switch Executed", res.message || "Engine positions closed and trading halted.");
         } catch {
           showToast("error", "Kill Switch Error", "Failed to execute emergency kill switch.");
         }

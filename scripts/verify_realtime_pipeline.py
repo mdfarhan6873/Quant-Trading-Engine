@@ -605,20 +605,46 @@ def run_offline_unit_checks():
             assert executed is True and ok_entry["risk_controls"]["execution_authorized"] is True
             assert ok_entry["risk_controls"]["max_lots_permitted"] == 1
 
-            # Verify LIVE EOD 15:15+ square-off triggers once per day on groww_router
+            # Verify LIVE EOD 15:15+ square-off runs once per day and touches only the engine's own Groww contracts
             live_rm = RiskManager(mode="PAPER")
             live_rm.mode = "LIVE"
             called_close = []
+            cancelled_eod = []
 
             class _StubRouter:
-                async def close_all_positions(self):
-                    called_close.append(True)
+                session_token = "live-tok"
+
+                async def get_open_orders(self, segment="FNO"):
+                    return [
+                        {"groww_order_id": "ENGINE-SL", "internal_symbol": "OPT:NIFTY:25800CE", "trading_symbol": "NIFTY04DEC2625800CE"},
+                        {"groww_order_id": "USER-SL", "internal_symbol": "SENSEX26D1084600CE", "trading_symbol": "SENSEX26D1084600CE"},
+                    ]
+
+                async def cancel_order(self, order_id, segment="FNO"):
+                    cancelled_eod.append(order_id)
                     return True
 
+                async def get_positions(self, segment="FNO"):
+                    return {
+                        "OPT:NIFTY:25800CE": {"symbol": "OPT:NIFTY:25800CE", "broker_symbol": "NIFTY04DEC2625800CE", "net_qty": 65, "avg_price": 150.0},
+                        "OPT:NIFTY:26000PE": {"symbol": "OPT:NIFTY:26000PE", "broker_symbol": "NIFTY04DEC2626000PE", "net_qty": 65, "avg_price": 98.0, "product": "NRML"},
+                        "SENSEX26D1084600CE": {"symbol": "SENSEX26D1084600CE", "broker_symbol": "SENSEX26D1084600CE", "net_qty": 20, "avg_price": 410.0},
+                    }
+
+                async def close_position(self, symbol):
+                    called_close.append(symbol)
+                    return "EXIT-1"
+
+            await redis_db.set_json("LIVE_ENGINE_OWNED", {})
+            await live_rm._claim_live_symbol("OPT:NIFTY:25800CE", "NIFTY04DEC2625800CE")
             live_rm.groww_router = _StubRouter()
             assert await live_rm._maybe_square_off_live_eod(wed_sqoff) is True
-            assert len(called_close) == 1
+            assert called_close == ["NIFTY04DEC2625800CE"] and cancelled_eod == ["ENGINE-SL"], (
+                f"EOD square-off must leave the user's own Groww trades alone: closed={called_close} cancelled={cancelled_eod}"
+            )
             assert await live_rm._maybe_square_off_live_eod(wed_sqoff) is False  # Idempotent per day!
+            await redis_db.set_json("LIVE_ENGINE_OWNED", {})
+            await redis_db.set_json("LIVE_POSITIONS", {})
 
             # LLM-Driven Situational Cooldown & Max 5 Daily Trades regression tests
             import time as _t
@@ -735,6 +761,17 @@ def run_offline_unit_checks():
             assert "[Direction-Isolated]" in put_ep.get("quant_directive", ""), f"Expected Direction-Isolated tag: {put_ep}"
             assert put_ep.get("similarity_pct", 100.0) < 80.0, f"Expected dampened similarity <80%, got {put_ep}"
             assert rag.search_similar_regimes(bull_rev_state).get("matched_archetype") != "Live Execution Episode (PUT)"
+
+            # Lessons from manual SENSEX trades once adopted from Groww are purged on load; NIFTY lessons stay
+            def _live_episode_symbols():
+                with sqlite3.connect(em_mod.DB_PATH, timeout=5.0) as _ep_conn:
+                    return {r[0] for r in _ep_conn.execute("SELECT symbol FROM historical_episodes WHERE regime_id LIKE 'LIVE_TRADE_%'")}
+
+            rag.record_episode_outcome(bear_ep_state, "SELL", -427.0, "Broker SL / External LIVE Square-Off Reconciled", symbol="SENSEX26D1084600CE")
+            assert "SENSEX26D1084600CE" in _live_episode_symbols(), "SENSEX lesson fixture was not recorded"
+            em_mod.QuantEpisodicMemoryRAG()
+            live_ep_syms = _live_episode_symbols()
+            assert "SENSEX26D1084600CE" not in live_ep_syms and "OPT:NIFTY:25900PE" in live_ep_syms, f"Foreign trade lessons not purged: {live_ep_syms}"
 
             # Clear open position from ok_entry, reset cooldown, verify ANTI_LATE_CHASE block & 0-DTE 1-strike ITM upgrade
             await redis_db.set_json("PAPER_POSITIONS", {})
@@ -1233,8 +1270,33 @@ def run_offline_unit_checks():
             live_parity_rm.mode = "LIVE"
             live_parity_rm.groww_router = gr
             live_parity_rm.is_halted = False
+            # Only contracts the engine opened are adopted; the user's own Groww trades (SENSEX, other NIFTY strikes) are ignored
+            await redis_db.set_json("LIVE_ENGINE_OWNED", {})
+            await redis_db.set_json("LIVE_POSITIONS", {})
+            engine_pos_row = dict(mock_state["broker_positions"][0])
+            manual_nifty_row = {"trading_symbol": "NIFTY04DEC2626000PE", "quantity": 65, "net_price": 98.0, "realised_pnl": 0.0, "product": "NRML", "segment": "FNO"}
+            manual_sensex_row = {"trading_symbol": "SENSEX26D1084600CE", "quantity": 20, "net_price": 410.0, "realised_pnl": 0.0, "product": "MIS", "segment": "FNO"}
+            mock_state["broker_positions"] = [engine_pos_row, manual_nifty_row, manual_sensex_row]
+            unclaimed = await live_parity_rm._sync_live_positions_from_broker(force=True)
+            assert unclaimed == {} and {"NIFTY04DEC2625800CE", "NIFTY04DEC2626000PE", "SENSEX26D1084600CE"} <= live_parity_rm._ignored_live_positions, (
+                f"Groww positions the engine never opened must not be adopted: {unclaimed} ignored={live_parity_rm._ignored_live_positions}"
+            )
+            await live_parity_rm._claim_live_symbol("OPT:NIFTY:25800CE")
             synced = await live_parity_rm._sync_live_positions_from_broker(force=True)
-            assert "OPT:NIFTY:25800CE" in synced and synced["OPT:NIFTY:25800CE"]["avg_price"] == 152.5
+            assert list(synced) == ["OPT:NIFTY:25800CE"] and synced["OPT:NIFTY:25800CE"]["avg_price"] == 152.5, f"Expected only the engine contract: {synced}"
+            assert (await live_parity_rm._owned_live_symbols()).get("OPT:NIFTY:25800CE") == "NIFTY04DEC2625800CE", "First adoption must pin the exact Groww contract"
+            # A manual trade adopted before this rule existed must close silently (no engine P&L, ledger row or lesson)
+            await redis_db.set_json("LIVE_POSITIONS", {
+                **synced,
+                "SENSEX26D1084600CE": {"symbol": "SENSEX26D1084600CE", "broker_symbol": "SENSEX26D1084600CE", "net_qty": 20, "avg_price": 410.0, "current_ltp": 395.0},
+            })
+            mock_state["broker_positions"] = [engine_pos_row, manual_nifty_row]
+            pnl_before_manual_exit = live_parity_rm.daily_pnl
+            after_manual_exit = await live_parity_rm._sync_live_positions_from_broker(force=True)
+            assert live_parity_rm.daily_pnl == pnl_before_manual_exit and list(after_manual_exit) == ["OPT:NIFTY:25800CE"], (
+                f"Manual SENSEX close leaked into engine state: pnl={live_parity_rm.daily_pnl} positions={after_manual_exit}"
+            )
+            mock_state["broker_positions"] = [engine_pos_row]
 
             # Transient 503 on get_positions must preserve cached LIVE_POSITIONS (never false external exit)
             mock_state["positions_error"] = True
