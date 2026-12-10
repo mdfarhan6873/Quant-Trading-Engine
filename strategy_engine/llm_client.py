@@ -53,6 +53,14 @@ class LLMClient:
         self.freemodel_model = (
             getattr(settings, "FREEMODEL_MODEL", "deepseek-v4.1-flash-1017") or "deepseek-v4.1-flash-1017"
         ).strip()
+        raw_fm_fallbacks = (
+            getattr(settings, "FREEMODEL_FALLBACK_MODELS", "deepseek-v4-pro,kimi-k3,claude-haiku-5.5,glm-5.3-flash")
+            or ""
+        )
+        self.freemodel_fallback_models: List[str] = [
+            m.strip() for m in str(raw_fm_fallbacks).split(",") if m.strip() and m.strip() != self.freemodel_model
+        ]
+        self._freemodel_model_cooldowns: Dict[str, float] = {}
         self.gemini_key = (settings.GEMINI_API_KEY or "").strip()
         self.anthropic_key = (settings.ANTHROPIC_API_KEY or "").strip()
         self.groq_key = (getattr(settings, "GROQ_API_KEY", "") or "").strip()
@@ -329,14 +337,7 @@ class LLMClient:
             logger.info(
                 f"Primary LLM unavailable/cooling down — failing over immediately to FreeModel backup ({self.freemodel_model})."
             )
-            fm_res = await self._call_openai_compatible(
-                "freemodel",
-                f"{self.freemodel_base_url}/chat/completions",
-                self.freemodel_key,
-                self.freemodel_model,
-                system_prompt,
-                user_content,
-            )
+            fm_res = await self._call_freemodel(system_prompt, user_content)
             if isinstance(fm_res, dict):
                 fm_res["provider"] = "freemodel"
                 valid_decisions.append(fm_res)
@@ -777,9 +778,11 @@ class LLMClient:
 
         all_rate_limited = True
         earliest_resume = float("inf")
+        provider_outage = False
 
         for slot_idx in active_slots:
             api_key = keys[slot_idx]
+            slot_outage = False
             for model_name in models:
                 self.provider_status["tokenrouter"]["model"] = model_name
                 self.provider_status["tokenrouter"]["active_key_slot"] = f"{slot_idx + 1}/{n_keys}"
@@ -820,9 +823,14 @@ class LLMClient:
                 else:
                     all_rate_limited = False
                     earliest_resume = min(earliest_resume, time.time() + 60.0)
+                    if code in (0, 500, 502, 503, 504):
+                        slot_outage = True
+            if slot_outage:
+                provider_outage = True
+                break  # Server/worker outage (5xx/timeout) affects all keys; fail over to FreeModel immediately
 
         # All available keys exhausted or failed this cycle -> apply cooldown cleanly so FreeModel/backup activates
-        if all_rate_limited and n_keys > 0:
+        if all_rate_limited and n_keys > 0 and not provider_outage:
             cd_target = earliest_resume if earliest_resume < float("inf") else (time.time() + 90.0)
             wait_secs = max(15.0, cd_target - time.time())
             self._rate_limit_until["tokenrouter"] = time.time() + wait_secs
@@ -840,6 +848,82 @@ class LLMClient:
             self.provider_status["tokenrouter"].update({
                 "status": "AUTH_ERROR" if code in (401, 403) else "ERROR",
                 "last_error": meta.get("err_txt") or f"All {n_keys} TokenRouter key(s) failed this cycle",
+                "latency_ms": meta.get("latency_ms"),
+            })
+        return None
+
+    async def _call_freemodel(self, system_prompt: str, user_content: str) -> Optional[Dict[str, Any]]:
+        """Calls FreeModel backup with automatic model failover when the primary model is overloaded (503/5xx/timeout)."""
+        if not self.freemodel_key:
+            return None
+
+        url = f"{self.freemodel_base_url}/chat/completions"
+        all_models: List[str] = [self.freemodel_model]
+        for fb in self.freemodel_fallback_models:
+            if fb not in all_models:
+                all_models.append(fb)
+
+        now_ts = time.time()
+        active_models = [m for m in all_models if now_ts >= float(self._freemodel_model_cooldowns.get(m, 0.0) or 0.0)]
+        if not active_models:
+            active_models = all_models
+
+        all_rate_limited = True
+        earliest_resume = float("inf")
+
+        for idx, model_name in enumerate(active_models):
+            self.provider_status["freemodel"]["model"] = model_name
+            res = await self._call_openai_compatible(
+                "freemodel",
+                url,
+                self.freemodel_key,
+                model_name,
+                system_prompt,
+                user_content,
+                defer_error_status=True,
+            )
+            if isinstance(res, dict):
+                return res
+
+            meta = self._last_http_meta.get("freemodel") or {}
+            code = int(meta.get("status_code") or 0)
+            if code in (401, 402, 403):
+                all_rate_limited = False
+                self.provider_status["freemodel"].update({
+                    "status": "QUOTA_EXHAUSTED" if code == 402 else "AUTH_ERROR",
+                    "last_error": meta.get("err_txt") or f"HTTP {code}",
+                    "latency_ms": meta.get("latency_ms"),
+                })
+                return None
+            elif code == 429:
+                wait_sec = float(meta.get("wait_sec") or 90.0)
+                cd_until = time.time() + wait_sec
+                self._freemodel_model_cooldowns[model_name] = cd_until
+                earliest_resume = min(earliest_resume, cd_until)
+            else:
+                all_rate_limited = False
+                cd_until = time.time() + 120.0
+                self._freemodel_model_cooldowns[model_name] = cd_until
+                earliest_resume = min(earliest_resume, cd_until)
+            if idx < len(active_models) - 1:
+                logger.warning(
+                    f"FREEMODEL model {model_name} unavailable ({code or 'ERR'}): shifting to backup model {active_models[idx + 1]}..."
+                )
+
+        meta = self._last_http_meta.get("freemodel") or {}
+        if all_rate_limited:
+            cd_target = earliest_resume if earliest_resume < float("inf") else (time.time() + 90.0)
+            wait_secs = max(15.0, cd_target - time.time())
+            self._rate_limit_until["freemodel"] = time.time() + wait_secs
+            self.provider_status["freemodel"].update({
+                "status": "RATE_LIMITED",
+                "last_error": f"HTTP 429 across FreeModel backup models (cooling {int(wait_secs)}s)",
+                "latency_ms": meta.get("latency_ms"),
+            })
+        elif meta:
+            self.provider_status["freemodel"].update({
+                "status": "ERROR",
+                "last_error": meta.get("err_txt") or "All FreeModel backup models failed this cycle",
                 "latency_ms": meta.get("latency_ms"),
             })
         return None
