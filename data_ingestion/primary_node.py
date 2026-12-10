@@ -244,6 +244,7 @@ class PrimaryDataNode:
         self._opt_meta_cache: Dict[str, Dict[str, Any]] = {}
         self._reconnecting = False
         self._last_chain_hydrate_ts = 0.0
+        self._last_ws_attempt_ts = 0.0
 
         self.configuration = upstox_client.Configuration()
         self.configuration.access_token = settings.UPSTOX_DATA_TOKEN
@@ -657,6 +658,7 @@ class PrimaryDataNode:
 
     def start_streamer_thread(self, instrument_keys: List[str]):
         """Runs the Upstox websocket in a daemon thread."""
+        self._last_ws_attempt_ts = time.time()
         try:
             self.streamer = MarketDataStreamerV3(
                 api_client=self.api_client,
@@ -669,6 +671,8 @@ class PrimaryDataNode:
             self.streamer.on("close", self.on_close)
             self.streamer.connect()
         except Exception as e:
+            self.is_connected = False
+            self.ws_error = str(e)[:180]
             logger.error(f"Failed to start Upstox Streamer: {e}")
 
     def _fetch_upstox_option_chain_sync(self, token: str, idx_name: str, inst_key: str) -> Dict[str, Any]:
@@ -934,6 +938,25 @@ class PrimaryDataNode:
                         await self._hydrate_upstox_option_chain()
                     except Exception as he:
                         logger.debug(f"Periodic option chain refresh notice: {he}")
+                # Watchdog: recover Upstox WebSocket automatically even if initial connect() raised without firing on_close
+                if not self.is_connected and not self._reconnecting and (self.token_valid or self.rest_valid):
+                    slow_retry = (
+                        "UDAPI100058" in self.ws_error
+                        or "segment" in self.ws_error.lower()
+                        or "401" in self.ws_error
+                        or "unauthorized" in self.ws_error.lower()
+                    )
+                    ws_retry_gap = 300.0 if (slow_retry or not is_active_win) else 30.0
+                    if (time.time() - self._last_ws_attempt_ts) >= ws_retry_gap:
+                        try:
+                            fresh_keys = await self.get_dynamic_subscription_list()
+                            if fresh_keys and (self.token_valid or self.rest_valid):
+                                logger.info("Watchdog reconnecting Upstox WebSocket V3...")
+                                self._last_ws_attempt_ts = time.time()
+                                t = threading.Thread(target=self.start_streamer_thread, args=(fresh_keys,), daemon=True)
+                                t.start()
+                        except Exception as we:
+                            logger.debug(f"Upstox WebSocket watchdog retry skipped: {we}")
                 await redis_db.set_json(
                     "SYSTEM:UPSTOX_STATUS",
                     {
