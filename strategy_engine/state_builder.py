@@ -1766,7 +1766,7 @@ def build_ai_trading_policy(mode: str) -> Dict[str, Any]:
         "max_lots": int(getattr(settings, "AI_MAX_LOTS", 1) or 1),
         "orb_auto_execute": bool(getattr(settings, "ORB_AUTO_EXECUTE", False)),
         "factor_veto": bool(getattr(settings, "AI_FACTOR_VETO", False)),
-        "hold_min_confidence": int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 70) or 0),
+        "hold_min_confidence": int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 55) or 0),
     }
 
 
@@ -1783,7 +1783,13 @@ def ai_entry_policy_text(mode: str) -> str:
 
 
 def execution_policy_text(mode: str) -> str:
-    hold_floor = int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 70) or 0)
+    hold_floor = int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 55) or 0)
+    min_hold_s = int(getattr(settings, "MIN_HOLD_SECONDS", 180) or 180)
+    sell_note = (
+        "Defined-risk spreads enabled."
+        if bool(getattr(settings, "OPTION_SELLING_ENABLED", False))
+        else "OPTION_SELLING_ENABLED=false: Long Deep ITM BUY CALL/PUT ONLY (never propose short/sell entries)."
+    )
     if bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
         orb = (
             "The server executes the validated NARROW_ORB_TREND_DAY playbook itself (1 lot, index stop at the far side of the opening range, "
@@ -1799,9 +1805,9 @@ def execution_policy_text(mode: str) -> str:
         exits = "Output EXIT for any open position as soon as its scenario weakens; the exit executes at once."
         held = "an open trade"
     hold = (
-        f" While holding {held}, set `confidence` to how sure you are it still works; below {hold_floor}% the server closes it at once."
+        f" While holding {held}, set `confidence` to how sure you are it still works; below {hold_floor}% the server closes it at once (after MIN_HOLD_SECONDS={min_hold_s}s). {sell_note}"
         if hold_floor > 0
-        else ""
+        else f" {sell_note}"
     )
     return f"{orb} {ai_entry_policy_text(mode)} {exits}{hold}"
 
@@ -2846,7 +2852,7 @@ class StateBuilder:
                     "When `quant_signal.playbook == 'FAILED_AUCTION_REVERSAL'` (`reversal_detected` in BEARISH_TOP_REVERSAL / BULLISH_BOTTOM_REVERSAL) confirms with EMA9 break + CHoCH + CVD + >=2 structural failure signals, execute `ENTER_PUT` (`setup='REVERSAL_TOP_FADE_PUT'`) or `ENTER_CALL` (`setup='REVERSAL_BOTTOM_FADE_CALL'`) even while morning day_change disagrees. Conversely, NEVER short a mild pullback during active TREND_UP!"
                 ),
                 "patience_rule": (
-                    f"SNIPER EXECUTION (>= {min_conf}%): Prefer `TREND_PULLBACK_TO_VALUE` (pullback curl near EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT` (post-10:15 compression break even inside wide OR), `VWAP_ACCEPTANCE_TREND_DRIVE`, `SQUEEZE_WRITER_UNWIND`, `FAILED_AUCTION_REVERSAL`, OR `quant_intel.breakout_momentum_override` in ('CALL_BREAKOUT_ADX_WAIVED','PUT_BREAKOUT_ADX_WAIVED'). NEVER buy Calls into `top_trap_active == true`!"
+                    f"SNIPER EXECUTION (>= {min_conf}%): Prefer `TREND_PULLBACK_TO_VALUE` (pullback curl near EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT`, `VWAP_ACCEPTANCE_TREND_DRIVE`, `SQUEEZE_WRITER_UNWIND`, `FAILED_AUCTION_REVERSAL`, OR `quant_intel.breakout_momentum_override` in ('CALL_BREAKOUT_ADX_WAIVED','PUT_BREAKOUT_ADX_WAIVED'). Strict ORB rule: trend pullbacks & expansion breakouts REQUIRE `ABOVE_ORB_HIGH` (CALL) or `BELOW_ORB_LOW` (PUT) — NEVER enter trends `INSIDE_ORB`. Respect NSE VIX sweet-spot `13.0-18.5` & non-0-DTE (`dte_nifty >= 0.7`) on non-squeeze trend entries (unless `|mom15| >= 38` panic impulse), require BankNifty `spot_eq_vwap`/`ema_cross_5m` agreement, require `adx14_5m >= 23` in 11:10-11:55 lunch chop, and NEVER buy Calls into `top_trap_active == true`!"
                 ),
                 "anti_late_chase_rule": (
                     "NEVER trigger ENTER_PUT when `late_put_chase == true` or ENTER_CALL when `late_call_chase == true` or `|mom5| >= 50`. Conversely, when `late_call_chase==false` (or `late_put_chase==false`) on a fresh breakout/writer-unwind squeeze, do not fabricate a z-score override while `|mom5|<55`."
@@ -2854,7 +2860,7 @@ class StateBuilder:
                 "hold_vs_observe_rule": (
                     "STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP). "
                     "Output HOLD or EXIT ONLY when `part_c.open_positions` is non-empty. On every HOLD, act as an active R-multiple manager using `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
-                    "NEVER tighten `stop_loss` to breakeven before +1.1R open profit (+20 to +25 pts); wait through normal 10-15pt noise inside MIN_HOLD_SECONDS unless VWAP+EMA21 thesis breaks, tighten `stop_loss` above `avg_price` ONLY once +1.1R+ profit locks profit (never lower it), update `take_profit` if needed, state the new SL & profit-lock plan in `reason`, and output EXIT if structure genuinely breaks against the position."
+                    "NEVER tighten `stop_loss` to breakeven before +1.1R open profit (+20 to +25 pts); wait through normal 10-15pt noise inside MIN_HOLD_SECONDS unless VWAP+EMA21 thesis breaks, tighten `stop_loss` above `avg_price` ONLY once +1.1R+ profit locks profit (never lower it), use extended >= +4.5R `take_profit` on structural Spot Chandelier trends (+2.8 ATR Index BE + +4.0 ATR Chandelier manage runners automatically), state the new SL & profit-lock plan in `reason`, and output EXIT if structure genuinely breaks against the position."
                 ),
                 "vwap_coordinate_rule": (
                     "indices.*.vwap in part_b is Spot-Equivalent VWAP (`spot_eq_vwap`, aligned directly with Spot `ltp` and `dist_to_vwap`); compare Cash Spot strictly against `spot_eq_vwap`, NEVER `futures_vwap`. Prioritize LIVE 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`) over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support."
@@ -2926,7 +2932,7 @@ class StateBuilder:
             f"{phase_directive}"
             f"{entry_policy}"
             "SUPER-QUANT EXECUTION PLAYBOOKS (Use `part_b.quant_signal` (`intraday_regime`, `playbook`, `micro_score`) + `quant_intel` + live orderflow/options):\n"
-            f"1. TREND PULLBACK & EXPANSION PLAYBOOKS (`>= {min_conf}%`): Trade WITH active `intraday_regime` (`TREND_UP` / `TREND_DOWN`) via `TREND_PULLBACK_TO_VALUE` (shallow curl off EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT` (post-10:15 compression box break even inside wide OR), or `VWAP_ACCEPTANCE_TREND_DRIVE`. NEVER chase vertical spikes (`|mom5| >= 50`) or short healthy trend pullbacks in `TREND_UP`!\n"
+            f"1. TREND PULLBACK & EXPANSION PLAYBOOKS (`>= {min_conf}%`): Trade WITH active `intraday_regime` (`TREND_UP` / `TREND_DOWN`) via `TREND_PULLBACK_TO_VALUE` (5m pullback curl off EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT`, or `VWAP_ACCEPTANCE_TREND_DRIVE`. STRICT ORB & REGIME ALIGNMENT: require `ABOVE_ORB_HIGH` (CALL) or `BELOW_ORB_LOW` (PUT) — NEVER enter trends `INSIDE_ORB`; require `VIX 13.0-18.5` and `dte_nifty >= 0.7` on non-squeeze trend entries (unless extreme macro impulse `|mom15| >= 38`), BankNifty `spot_eq_vwap`/`ema_cross_5m` agreement, `adx14_5m >= 23` in 11:10-11:55 lunch chop, and NEVER chase vertical spikes (`|mom5| >= 50`) or short healthy pullbacks in `TREND_UP`!\n"
             "2. FAILED AUCTION REVERSAL (`FAILED_AUCTION_REVERSAL` / `REVERSAL_TOP_FADE_PUT` / `REVERSAL_BOTTOM_FADE_CALL`): Enter counter-trend ONLY when `quant_signal.reversal_detected` fires with >=2 genuine structural failure confirmations (SMT divergence, RSI divergence, L2 absorption, VAH/VAL rejection, VWAP loss, 15m opposing OI buildup) + EMA9 break.\n"
             "3. WRITER-UNWIND SQUEEZE (`SQUEEZE_WRITER_UNWIND`): Execute cleanly when `quant_intel.oi_unwind_signal` (`CALL_WRITERS_UNWINDING`/`PUT_WRITERS_UNWINDING`, 15m OI <= -500k) or `CALL_BREAKOUT_ADX_WAIVED`/`PUT_BREAKOUT_ADX_WAIVED` aligns with fresh rolling CVD & heavyweight momentum.\n"
             "4. TRUE GAMMA PIN / CHOP EMBARGO: Stay in `OBSERVE` during `EXPIRY_PIN` (`STRADDLE_WRITING_PIN` + `LONG_GAMMA_PIN` + `pin_risk == HIGH`) or `BALANCE_ROTATION` mid-range chop.\n"
@@ -2934,7 +2940,7 @@ class StateBuilder:
             "- OPTION CHAIN TRUTH: Prioritize live 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`), per-strike volume (`vol`, last-minute `vol1m`), "
             "order-book buy vs sell quantity (`tbq`/`tsq`), `NIFTY_DELTA_IV_5M`, Zero-Gamma strike, and Black-76 Greeks over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
-            "- POSITION MANAGEMENT: Always pick liquid 1-2 strike Deep ITM contracts (never OTM) and include option-premium `stop_loss` and `take_profit` on every `ENTER_*`. "
+            "- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM) and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` (use an extended >= +4.5R stretch `take_profit` on structural trends so server +2.8 ATR Index BE & +4.0 ATR Spot Chandelier can trail big runners without capping upside early). "
             "Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. On every `HOLD`, review `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`): respect MIN_HOLD_SECONDS and NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R in profit raise `stop_loss` above `avg_price` to lock profit (never lower it), update `take_profit` if the move changes, and explain the new SL & profit-lock status in `reason`. Exit only on genuine VWAP/EMA9 + momentum + CVD structural reversal.\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"
             "OUTPUT STRICTLY ONE valid JSON object (no markdown fences):\n"

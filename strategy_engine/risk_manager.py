@@ -1833,7 +1833,7 @@ class RiskManager:
                     else:
                         if ai_sl_applied:
                             live_pos["custom_stop_loss"] = init_sl
-                        if ai_strike_matched and ai_tp_val > fill_price * 1.02:
+                        if ai_strike_matched and ai_tp_val > fill_price * 1.02 and float(live_pos.get("structural_index_stop") or 0.0) <= 0:
                             live_pos["take_profit"] = round(ai_tp_val, 2)
                     await self._claim_live_symbol(symbol, broker_tsym)
                     await self._sync_broker_sl_order(symbol, live_pos, qty, target_sl=init_sl)
@@ -1985,7 +1985,7 @@ class RiskManager:
                     else:
                         if ai_sl_applied:
                             pos_doc[symbol]["custom_stop_loss"] = init_sl
-                        if ai_strike_matched and avg_p > 0 and ai_tp_val > avg_p * 1.02:
+                        if ai_strike_matched and avg_p > 0 and ai_tp_val > avg_p * 1.02 and float(pos_doc[symbol].get("structural_index_stop") or 0.0) <= 0:
                             pos_doc[symbol]["take_profit"] = round(ai_tp_val, 2)
                     if symbol in self._entry_rag_contexts:
                         pos_doc[symbol]["entry_rag"] = self._entry_rag_contexts[symbol]

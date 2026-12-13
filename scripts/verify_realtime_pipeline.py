@@ -3036,6 +3036,95 @@ def run_offline_unit_checks():
                 await redis_db.set_json("PAPER_POSITIONS", {})
                 await quant_rm.paper_trader.hydrate_from_redis()
 
+            # G) Prompt / Brain Fast-Track / RiskManager conflict alignment:
+            # - Brain fast-track omits 2.2R take_profit when suggested_index_stop is active
+            # - RiskManager skips setting take_profit cap on structural Spot Chandelier positions
+            # - System prompt strictly mirrors INSIDE_ORB block, VIX 13.0-18.5, 0-DTE guard & long-only policy
+            from strategy_engine.brain import StrategyBrain
+            ft_brain = StrategyBrain(mode="PAPER")
+            ft_brain.fasttrack_enabled = True
+            ft_state = {
+                "data_sources": {"data_age_seconds": 1.0},
+                "macro_embargo": {"embargo_active": False},
+                "indices": {"NIFTY50": {"ltp": 25900.0, "short_term": {"atr_5m_pts": 18.0}}},
+                "options_data": {"chain": {"NIFTY": {"25800CE": {"ltp": 180.0, "ask": 180.5, "bid": 179.5, "delta": 0.68, "oi": 2500000, "volume": 500000}}}},
+                "quant_signal": {
+                    "recommended_action": "ENTER_CALL",
+                    "signal_confidence": 94,
+                    "micro_score": 32.0,
+                    "playbook": "TREND_PULLBACK_TO_VALUE",
+                    "validated_playbook": False,
+                    "suggested_index_stop": 25855.0,
+                    "evidence": ["ABOVE_ORB_HIGH", "BULLISH_PULLBACK_CURL"],
+                },
+            }
+            ft_dec = ft_brain._build_quant_fasttrack_decision(ft_state, orb_ctx, None)
+            assert ft_dec and "take_profit" not in ft_dec and ft_dec.get("stop_loss"), (
+                f"Structural fast-track decision must omit fixed 2.2R take_profit cap: {ft_dec}"
+            )
+            ft_state_nosl = copy.deepcopy(ft_state)
+            del ft_state_nosl["quant_signal"]["suggested_index_stop"]
+            ft_dec_nosl = ft_brain._build_quant_fasttrack_decision(ft_state_nosl, orb_ctx, None)
+            assert ft_dec_nosl and float(ft_dec_nosl.get("take_profit") or 0) > 0, (
+                f"Non-structural fast-track decision should retain take_profit target: {ft_dec_nosl}"
+            )
+
+            # Structural entry via RiskManager must ignore fixed AI take_profit even when strike matches so Chandelier runner isn't capped
+            await redis_db.set_json("LTP:OPT:NIFTY:25950CE", {"ltp": 190.0, "bid": 189.5, "ask": 190.5, "timestamp": time.time()})
+            struct_dec = {
+                "action": "ENTER_CALL",
+                "symbol": "OPT:NIFTY:25950CE",
+                "lots": 1,
+                "confidence": 95,
+                "entry_confidence": 95,
+                "stop_loss": 165.0,
+                "take_profit": 225.0,
+                "provider": "tokenrouter",
+                "_session_ctx": orb_ctx,
+                "_vix_ltp": 14.5,
+                "_vix_chg_pct": -1.5,
+                "_dte": 2.0,
+                "_quant_intel": {"vwap_zscore": 1.1},
+                "_orderflow": {"delta_nifty_cvd_1m": 4000},
+                "_quant_signal": {
+                    "playbook": "TREND_PULLBACK_TO_VALUE",
+                    "suggested_index_stop": 25855.0,
+                },
+                "_short_term": {
+                    "atr_5m_pts": 18.0,
+                    "orb_state": "ABOVE_ORB_HIGH",
+                    "adx14_5m": 26.0,
+                    "momentum_5m_pts": 15.0,
+                    "momentum_15m_pts": 28.0,
+                    "ema_cross_5m": "BULLISH",
+                    "ema9_5m": 25890.0,
+                    "ema21_5m": 25855.0,
+                    "market_structure": "HH_HL_UPTREND",
+                },
+            }
+            quant_rm.enforce_market_hours = False
+            quant_rm.daily_trades_count = 0
+            quant_rm.last_trade_closed_time = 0.0
+            try:
+                ok_struct = await quant_rm.process_decision(struct_dec)
+                assert ok_struct and struct_dec["risk_controls"]["execution_authorized"] is True, (
+                    f"Structural entry should execute in PAPER: {struct_dec}"
+                )
+                pos_struct = (await redis_db.get_json("PAPER_POSITIONS") or {}).get(struct_dec["symbol"]) or {}
+                assert float(pos_struct.get("structural_index_stop") or 0.0) == 25855.0 and not pos_struct.get("take_profit"), (
+                    f"Structural Spot Chandelier position must NOT be capped by fixed take_profit: {pos_struct}"
+                )
+            finally:
+                quant_rm.enforce_market_hours = orig_enf_hours
+                quant_rm.daily_trades_count = 0
+                quant_rm.last_trade_closed_time = 0.0
+                await redis_db.set_json("PAPER_POSITIONS", {})
+                await quant_rm.paper_trader.hydrate_from_redis()
+
+            aligned_prompt = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
+            for req_phrase in ("NEVER enter trends `INSIDE_ORB`", "VIX 13.0-18.5", "dte_nifty >= 0.7", "OPTION_SELLING_ENABLED=false"):
+                assert req_phrase in aligned_prompt, f"System prompt missing aligned rule '{req_phrase}'"
+
             print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db

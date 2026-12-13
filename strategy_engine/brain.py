@@ -128,7 +128,8 @@ class StrategyBrain:
         if opt_ltp > 0:
             sl_dist = RiskManager.compute_dynamic_sl_distance(opt_ltp, opt_delta, atr_st, tight_mode=False)
             sl_px = round(max(1.0, opt_ltp - sl_dist), 2)
-            tp_px = round(opt_ltp + (sl_dist * 2.2), 2)
+            if not qsig.get("suggested_index_stop"):
+                tp_px = round(opt_ltp + (sl_dist * 2.2), 2)
         is_rev = bool(qsig.get("is_reversal_play"))
         playbook = str(qsig.get("playbook") or "QUANT_ALPHA")
         setup_tag = (
@@ -528,7 +529,7 @@ class StrategyBrain:
                             and (llm_fast.get("risk_controls") or {}).get("execution_authorized")
                         ):
                             decision = llm_fast
-                        elif llm_fast is None or int(fast_cand.get("confidence") or 0) >= 95:
+                        elif llm_fast is None or int(fast_cand.get("confidence") or 0) >= 92:
                             decision = fast_cand
                         else:
                             decision = llm_fast
@@ -552,6 +553,7 @@ class StrategyBrain:
                         # Run Risk Gauntlet BEFORE finalizing persistence so risk_controls reflect final approval
                         orig_action = str(decision.get("action") or "OBSERVE").upper()
                         idx_k = "BANKNIFTY" if "BANK" in (str(decision.get("symbol") or "") + str(decision.get("instrument") or "")).upper() else "NIFTY50"
+                        vix_st_doc = (state_dict.get("indices") or {}).get("INDIAVIX") or {}
                         decision["_session_ctx"] = session_ctx
                         decision["_data_age_seconds"] = (state_dict.get("data_sources") or {}).get("data_age_seconds")
                         decision["_ref_opt_quotes"] = ref_opt_quotes
@@ -560,8 +562,16 @@ class StrategyBrain:
                         decision["_quant_signal"] = state_dict.get("quant_signal_banknifty" if idx_k == "BANKNIFTY" else "quant_signal") or {}
                         decision["_macro_embargo"] = state_dict.get("macro_embargo") or {}
                         decision["_orderflow"] = state_dict.get("orderflow") or {}
+                        if vix_st_doc.get("ltp") is not None:
+                            decision["_vix_ltp"] = float(vix_st_doc["ltp"])
+                        if vix_st_doc.get("pct_change") is not None:
+                            decision["_vix_chg_pct"] = float(vix_st_doc["pct_change"])
+                        exp_dte_key = "dte_banknifty" if idx_k == "BANKNIFTY" else "dte_nifty"
+                        exp_ctx_doc = state_dict.get("expiry_context") or {}
+                        if exp_ctx_doc.get(exp_dte_key) is not None:
+                            decision["_dte"] = float(exp_ctx_doc[exp_dte_key])
                         await self.risk_manager.process_decision(decision)
-                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow"):
+                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_vix_ltp", "_vix_chg_pct", "_dte"):
                             decision.pop(tmp_k, None)
                         if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not (decision.get("risk_controls") or {}).get("execution_authorized"):
                             decision["blocked_action"] = orig_action
