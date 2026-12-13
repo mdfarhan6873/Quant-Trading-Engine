@@ -42,7 +42,9 @@ ENTRY_LAST_MINUTE = 329  # 14:44
 TIME_EXIT_HHMM = "15:10"
 # Entries are only taken close to the breakout bar's close; later fills are a different trade.
 MAX_SIGNAL_AGE_SEC = 180.0
-DISASTER_STOP_FRACTION = 0.55
+# Cap catastrophic premium drawdown at 22% (and/or Rupee cap) so a bad gap/feed never causes a -55% wipeout
+DISASTER_STOP_FRACTION = 0.22
+MAX_ORB_RUPEE_RISK = 1625.0
 SESSION_LAST_MINUTE = 374  # 15:29
 
 
@@ -250,8 +252,13 @@ def itm_strike(spot: float, side: str, step: int = STRIKE_STEP, itm_steps: int =
     return atm - itm_steps * step if side == "CALL" else atm + itm_steps * step
 
 
-def disaster_stop_price(entry_price: float) -> float:
-    return round(max(0.05, float(entry_price) * (1.0 - DISASTER_STOP_FRACTION)), 2)
+def disaster_stop_price(entry_price: float, lot_size: int = 65, max_rupee_risk: float = MAX_ORB_RUPEE_RISK) -> float:
+    entry = float(entry_price or 0.0)
+    pct_stop = entry * (1.0 - DISASTER_STOP_FRACTION)
+    if lot_size > 0 and max_rupee_risk > 0 and entry > 0:
+        cap_stop = entry - (float(max_rupee_risk) / float(lot_size))
+        return round(max(0.05, pct_stop, cap_stop), 2)
+    return round(max(0.05, pct_stop), 2)
 
 
 def build_exit_plan(signal_doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -285,6 +292,6 @@ def exit_reason(
             return "ORB_INDEX_STOP"
     entry = float(entry_price or 0.0)
     opt = float(option_ltp or 0.0)
-    if entry > 0 and 0 < opt <= entry * (1.0 - DISASTER_STOP_FRACTION):
+    if entry > 0 and 0 < opt <= disaster_stop_price(entry):
         return "ORB_DISASTER_STOP"
     return None

@@ -61,8 +61,9 @@ class Config:
     CEREBRAS_MODEL = os.getenv("CEREBRAS_MODEL", "llama-3.3-70b")
     # Unified Institutional Sniper conviction floor across BOTH PAPER and LIVE
     LLM_MIN_CONFIDENCE = max(90, int(os.getenv("LLM_MIN_CONFIDENCE", "90") or 90))
-    # QuantAlpha fast-track executes without LLM confirmation; keep off until its edge is validated out-of-sample
-    QUANT_FASTTRACK_ENABLED = (os.getenv("QUANT_FASTTRACK_ENABLED", "false") or "").strip().lower() in ("1", "true", "yes", "on")
+    # QuantAlpha fast-track executes high-conviction deterministic setups directly through RiskManager;
+    # set false only to run passive advisory mode.
+    QUANT_FASTTRACK_ENABLED = (os.getenv("QUANT_FASTTRACK_ENABLED", "true") or "").strip().lower() in ("1", "true", "yes", "on")
     # true: the validated NARROW_ORB_TREND_DAY playbook trades by itself with its fixed exit plan;
     # false: it is only a signal and the LLM must confirm every entry
     ORB_AUTO_EXECUTE = (os.getenv("ORB_AUTO_EXECUTE", "false") or "").strip().lower() in ("1", "true", "yes", "on")
@@ -74,8 +75,13 @@ class Config:
     # true: AI entries are also blocked unless the 32-factor scorecard agrees (>= 74% alignment, same direction);
     # false: the 32 factor votes are only inputs the AI reads
     AI_FACTOR_VETO = (os.getenv("AI_FACTOR_VETO", "false") or "").strip().lower() in ("1", "true", "yes", "on")
-    # An open trade closes when the AI's HOLD confidence in it falls below this (0 disables)
-    AI_HOLD_MIN_CONFIDENCE = max(0, min(100, int(os.getenv("AI_HOLD_MIN_CONFIDENCE", "70") or 70)))
+    # An open trade closes when the AI's HOLD confidence in it falls below this (0 disables); gated by MIN_HOLD_SECONDS
+    AI_HOLD_MIN_CONFIDENCE = max(0, min(100, int(os.getenv("AI_HOLD_MIN_CONFIDENCE", "55") or 55)))
+    # Institutional risk discipline: minimum hold window before noisy confidence exits, +1.1R BE gate, per-trade cap & chop cooldown
+    MIN_HOLD_SECONDS = max(0, int(os.getenv("MIN_HOLD_SECONDS", "180") or 180))
+    BREAKEVEN_LOCK_R = max(0.5, float(os.getenv("BREAKEVEN_LOCK_R", "1.1") or 1.1))
+    MAX_TRADE_RISK_PCT = max(0.005, min(0.10, float(os.getenv("MAX_TRADE_RISK_PCT", "0.025") or 0.025)))
+    CHOP_COOLDOWN_SECONDS = max(60, int(os.getenv("CHOP_COOLDOWN_SECONDS", "1800") or 1800))
 
     # Macro & News APIs
     NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")

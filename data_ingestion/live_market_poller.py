@@ -1559,39 +1559,39 @@ class LiveMarketPoller:
             return
 
         prev_f = self._prev_fut_state.get(metric_key)
-        if prev_f and prev_f.get("date") == today_iso and prev_f.get("source", fut_src) == fut_src:
+        prev_ts = float(prev_f.get("ts") or 0.0) if prev_f else 0.0
+        if prev_f and prev_f.get("date") == today_iso and prev_f.get("source", fut_src) == fut_src and (now_ts - prev_ts) <= 30.0:
             dv = fut_vol - int(prev_f.get("volume") or fut_vol)
-            if 0 < dv <= 2500000:
+            if 0 < dv <= 250000:
                 base_cvd = int(cvd_doc.get("cvd", self._cvd_state[metric_key])) if is_today else 0
                 px_diff = fut_ltp - float(prev_f["ltp"])
-                if fut_src == "upstox_ws":
-                    # Sub-second WS tick: exact Lee-Ready / tick rule
-                    b_bid = float(fut_doc.get("bid") or 0.0)
-                    b_ask = float(fut_doc.get("ask") or 0.0)
-                    if b_ask > b_bid > 0 and fut_ltp >= b_ask:
-                        signed_vol = dv
-                    elif b_ask > b_bid > 0 and fut_ltp <= b_bid:
-                        signed_vol = -dv
-                    else:
-                        signed_vol = dv if px_diff > 0 else (-dv if px_diff < 0 else 0)
-                else:
-                    # Coarse REST snapshot (1.5s-15s batch): Bulk Volume Classification (BVC)
-                    # Scales signed delta smoothly by price impulse so a ₹0.25 tick jitter on 30k volume
-                    # never invents a fake -30,000 sell spike on an up-trending minute!
-                    norm_step = max(3.5, fut_ltp * 0.00022)
-                    bvc_frac = max(-1.0, min(1.0, px_diff / norm_step))
-                    signed_vol = int(round(dv * bvc_frac))
+                # Smooth Bulk Volume Classification (BVC) prevents quote-lag / coarse REST snapshots
+                # from flipping a massive directional print into fake counter-trend negative CVD.
+                norm_step = max(2.5, fut_ltp * 0.00018)
+                bvc_frac = max(-1.0, min(1.0, px_diff / norm_step))
+                signed_vol = int(round(dv * bvc_frac))
                 if signed_vol != 0 or not is_today:
                     self._cvd_state[metric_key] = base_cvd + signed_vol
+                    prev_z = float(cvd_doc.get("cvd_zscore") or 0.0) if is_today else 0.0
+                    cur_z = round(max(-3.0, min(3.0, (0.65 * prev_z) + (0.35 * bvc_frac * 2.5))), 2)
                     await redis_db.set_json(
                         f"METRIC:CVD:{metric_key}",
-                        {"cvd": int(self._cvd_state[metric_key]), "date": today_iso, "updated_at": now_ts},
+                        {
+                            "cvd": int(self._cvd_state[metric_key]),
+                            "delta_5m": int(cvd_doc.get("delta_5m") or 0) + signed_vol if is_today else signed_vol,
+                            "delta_15m": int(cvd_doc.get("delta_15m") or 0) + signed_vol if is_today else signed_vol,
+                            "cvd_zscore": cur_z,
+                            "writer": "poller_fallback",
+                            "date": today_iso,
+                            "updated_at": now_ts,
+                        },
                     )
         self._prev_fut_state[metric_key] = {
             "ltp": fut_ltp,
             "volume": fut_vol,
             "source": fut_src,
             "date": today_iso,
+            "ts": now_ts,
         }
 
     async def poll_once(self):
@@ -1685,7 +1685,7 @@ class LiveMarketPoller:
                                 f"METRIC:VWAP:{metric_key}",
                                 {"vwap": tick_q["vwap"], "date": today_iso, "updated_at": now_ts},
                             )
-                        await self._advance_fut_cvd(metric_key, tick_q, today_iso, now_ts, require_stale=False)
+                        await self._advance_fut_cvd(metric_key, tick_q, today_iso, now_ts, require_stale=True)
                 elif internal_sym.startswith("OPT:"):
                     if not await self._is_upstox_ws_fresh(redis_key):
                         existing_o = await redis_db.get_json(redis_key) or {}
@@ -1793,7 +1793,7 @@ class LiveMarketPoller:
                                 f"METRIC:VWAP:{metric_key}",
                                 {"vwap": fut["vwap"], "date": today_iso, "updated_at": now_ts},
                             )
-                        await self._advance_fut_cvd(metric_key, fut, today_iso, now_ts, require_stale=False)
+                        await self._advance_fut_cvd(metric_key, fut, today_iso, now_ts, require_stale=True)
 
                 opts = deriv.get("options", [])
                 if opts:

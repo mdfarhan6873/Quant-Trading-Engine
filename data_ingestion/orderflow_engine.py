@@ -2,9 +2,10 @@ import asyncio
 import datetime
 import json
 import logging
+import math
 import time
 from collections import deque
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 import pytz
 from core.redis_client import redis_db
 
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 class OrderflowEngine:
     """
     Computes real-time institutional Orderflow & Microstructure metrics from live tick data:
-    1. Cumulative Volume Delta (CVD) with strict IST daily rollover reset & L1 Lee-Ready classification
+    1. Single-writer Normalized Cumulative Volume Delta (CVD) + rolling 5m/15m z-score & BVC protection
     2. VWAP (Volume Weighted Average Price)
     3. L2 Orderbook Absorption / Institutional Distribution & OBI Velocity (sub-second WS depth)
     4. Advance/Decline (A/D) Ratio & Order Book Imbalance (OBI)
@@ -33,6 +34,11 @@ class OrderflowEngine:
             "NIFTY50": deque(maxlen=180),
             "BANKNIFTY": deque(maxlen=180),
         }
+        # Rolling per-tick flow windows [(ts, signed_vol, total_vol)] for 5m/15m flow z-score
+        self._cvd_windows: Dict[str, deque] = {
+            "NIFTY50": deque(maxlen=1800),
+            "BANKNIFTY": deque(maxlen=1800),
+        }
 
     @staticmethod
     def _classify_aggressor(ltp: float, prev_ltp: float, tick: Dict[str, Any]) -> int:
@@ -44,11 +50,73 @@ class OrderflowEngine:
                 best_bid = float(depth[0].get("bidP") or 0.0)
                 best_ask = float(depth[0].get("askP") or 0.0)
         if best_ask > best_bid > 0:
+            # Guard against stale L1 depth during rapid directional ticks (e.g. price ticks up while L1 quote lags)
             if ltp >= best_ask:
-                return 1
+                return -1 if ltp < prev_ltp - 0.5 else 1
             if ltp <= best_bid:
-                return -1
+                return 1 if ltp > prev_ltp + 0.5 else -1
         return 1 if ltp > prev_ltp else (-1 if ltp < prev_ltp else 0)
+
+    @classmethod
+    def _compute_signed_volume(
+        cls,
+        ltp: float,
+        prev_ltp: float,
+        tick_volume: int,
+        tick: Dict[str, Any],
+        aggressor_dir: int,
+    ) -> int:
+        """
+        Combines L1 Lee-Ready classification for small WS prints with Bulk Volume Classification (BVC)
+        for coarse/REST ticks or large aggregated prints (>15k vol) so a 0.25-pt quote jitter cannot
+        invert a massive directional rally into fake negative CVD.
+        """
+        if tick_volume <= 0 or ltp <= 0:
+            return 0
+        src = str(tick.get("source") or "upstox_ws").lower()
+        is_ws = src in ("upstox_ws", "groww_ws")
+        px_diff = ltp - prev_ltp
+
+        # Bulk print or non-WS tick -> smooth BVC scaling
+        if not is_ws or tick_volume > 15000:
+            norm_step = max(2.5, ltp * 0.00018)
+            bvc_frac = max(-1.0, min(1.0, px_diff / norm_step))
+            if abs(bvc_frac) < 0.08 and aggressor_dir != 0:
+                bvc_frac = 0.25 * aggressor_dir
+            return int(round(tick_volume * bvc_frac))
+
+        # True sub-second WS tick with price disagreement vs stale L1 quote -> attenuate rather than invert
+        if aggressor_dir != 0:
+            if (px_diff > 0.75 and aggressor_dir < 0) or (px_diff < -0.75 and aggressor_dir > 0):
+                return int(round(tick_volume * (1 if px_diff > 0 else -1) * 0.5))
+            return int(aggressor_dir * tick_volume)
+        return 0
+
+    def _record_cvd_sample(self, metric_key: str, now_ts: float, signed_vol: int, tick_vol: int) -> Tuple[int, int, float]:
+        win = self._cvd_windows.setdefault(metric_key, deque(maxlen=1800))
+        if tick_vol > 0:
+            win.append((now_ts, int(signed_vol), int(tick_vol)))
+        cutoff_15m = now_ts - 900.0
+        while len(win) > 1 and win[0][0] < cutoff_15m:
+            win.popleft()
+        cutoff_5m = now_ts - 300.0
+        d5 = 0
+        v5 = 0
+        d15 = 0
+        v15 = 0
+        for ts_i, sv_i, tv_i in win:
+            d15 += sv_i
+            v15 += tv_i
+            if ts_i >= cutoff_5m:
+                d5 += sv_i
+                v5 += tv_i
+        # Dimensionless volume-normalized flow z-score in [-3.0, +3.0]
+        if v5 > 0:
+            imbalance_frac = d5 / max(1.0, float(v5))
+            zscore = round(max(-3.0, min(3.0, imbalance_frac * math.sqrt(min(25.0, max(1.0, v5 / 25000.0))) * 3.0)), 2)
+        else:
+            zscore = 0.0
+        return int(d5), int(d15), float(zscore)
 
     async def _ensure_daily_rollover(self, today_ist: str):
         """Resets intraday CVD and VWAP accumulators cleanly when the IST session date changes."""
@@ -60,9 +128,18 @@ class OrderflowEngine:
             if not existing or existing.get("date") != today_ist:
                 self.cumulative_volume_delta[metric_key] = 0
                 self.vwap_state[metric_key] = {"cumulative_pv": 0.0, "cumulative_vol": 0}
+                self._cvd_windows[metric_key] = deque(maxlen=1800)
                 await redis_db.set_json(
                     f"METRIC:CVD:{metric_key}",
-                    {"cvd": 0, "date": today_ist, "updated_at": time.time()},
+                    {
+                        "cvd": 0,
+                        "delta_5m": 0,
+                        "delta_15m": 0,
+                        "cvd_zscore": 0.0,
+                        "writer": "orderflow_engine",
+                        "date": today_ist,
+                        "updated_at": time.time(),
+                    },
                 )
             else:
                 self.cumulative_volume_delta[metric_key] = int(existing.get("cvd") or 0)
@@ -118,10 +195,13 @@ class OrderflowEngine:
                 vwap = self.vwap_state["BANKNIFTY"]["cumulative_pv"] / self.vwap_state["BANKNIFTY"]["cumulative_vol"]
                 await redis_db.set_json("METRIC:VWAP:BANKNIFTY", {"vwap": round(vwap, 2), "date": today_ist, "updated_at": now_ts})
 
-        # 2. Cumulative Volume Delta (CVD) - Lee-Ready when L1 depth exists, strictly day-isolated
+        # 2. Cumulative Volume Delta (CVD) - BVC-protected single-writer with rolling 5m/15m z-score
+        signed_vol_for_l2 = 0
         if prev_tick_str and same_day and tick_volume > 0:
             direction = self._classify_aggressor(ltp, prev_ltp, tick)
-            if direction != 0:
+            signed_v = self._compute_signed_volume(ltp, prev_ltp, tick_volume, tick, direction)
+            signed_vol_for_l2 = signed_v
+            if signed_v != 0:
                 metric_key = "NIFTY50" if symbol == "FUT:NIFTY:CURR" else ("BANKNIFTY" if symbol == "FUT:BANKNIFTY:CURR" else "")
                 if metric_key:
                     existing = await redis_db.get_json(f"METRIC:CVD:{metric_key}")
@@ -129,10 +209,19 @@ class OrderflowEngine:
                         base_cvd = int(existing["cvd"])
                     else:
                         base_cvd = self.cumulative_volume_delta[metric_key]
-                    self.cumulative_volume_delta[metric_key] = base_cvd + (direction * tick_volume)
+                    self.cumulative_volume_delta[metric_key] = base_cvd + signed_v
+                    d5, d15, z5 = self._record_cvd_sample(metric_key, now_ts, signed_v, tick_volume)
                     await redis_db.set_json(
                         f"METRIC:CVD:{metric_key}",
-                        {"cvd": int(self.cumulative_volume_delta[metric_key]), "date": today_ist, "updated_at": now_ts},
+                        {
+                            "cvd": int(self.cumulative_volume_delta[metric_key]),
+                            "delta_5m": d5,
+                            "delta_15m": d15,
+                            "cvd_zscore": z5,
+                            "writer": "orderflow_engine",
+                            "date": today_ist,
+                            "updated_at": now_ts,
+                        },
                     )
 
         prev_payload = dict(tick)
@@ -154,14 +243,12 @@ class OrderflowEngine:
 
         if symbol in ("FUT:NIFTY:CURR", "FUT:BANKNIFTY:CURR"):
             m_key = "NIFTY50" if symbol == "FUT:NIFTY:CURR" else "BANKNIFTY"
-            aggr_dir = self._classify_aggressor(ltp, prev_ltp, tick) if (prev_tick_str and same_day and tick_volume > 0) else 0
-            signed_v = aggr_dir * tick_volume
             await self._update_l2_absorption(
                 m_key,
                 now_ts=now_ts,
                 ltp=ltp,
                 tick_vol=tick_volume,
-                signed_vol=signed_v,
+                signed_vol=signed_vol_for_l2,
                 bid_q=total_bid_qty,
                 ask_q=total_ask_qty,
                 obi=imbalance,

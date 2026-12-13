@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -1720,17 +1721,21 @@ def run_offline_unit_checks():
             assert not (await redis_db.get_json("PAPER_POSITIONS") or {}), "Blocked OTM trade must not open a position"
             db_mod.set_setting("PAPER_FUNDS", "100000.0")
 
-            # Symmetric SL + Stage-1 Breakeven Lock (25500PE +₹11.17 MFE replay) + Stage-2 Step TSL + Thesis Invalidation + AI HOLD tightening
+            # Symmetric SL + +1.1R Breakeven Lock Gate (no premature choke at +0.6R, locks once >= +1.1R) + Stage-2 Step TSL + Thesis Invalidation + AI HOLD tightening
             sl_tight_158 = RiskManager.compute_dynamic_sl_distance(158.28, delta=0.65, atr_5m_pts=20.0, tight_mode=False)
             assert 8.0 <= sl_tight_158 <= 23.75, f"Expected symmetric <=15% SL distance, got {sl_tight_158}"
             await redis_db.set_json("FULL_MARKET_STATE", {})
             await redis_db.set_json("PAPER_POSITIONS", {
-                "OPT:NIFTY:25500PE": {"net_qty": 65, "avg_price": 158.28, "highest_price": 172.00, "entry_time": time.time() - 120.0}
+                "OPT:NIFTY:25500PE": {"net_qty": 65, "avg_price": 158.28, "initial_sl_dist": sl_tight_158, "highest_price": 172.00, "entry_time": time.time() - 120.0}
             })
             await redis_db.set_json("LTP:OPT:NIFTY:25500PE", {"ltp": 161.00, "bid": 160.80, "ask": 161.20, "timestamp": time.time()})
             await quant_rm.paper_trader.hydrate_from_redis()
+            no_premature_be = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
+            assert no_premature_be is None, f"Premature BE lock must NOT choke +0.6R open trades: {no_premature_be}"
+            quant_rm.paper_trader.open_positions["OPT:NIFTY:25500PE"]["highest_price"] = 185.00
+            await redis_db.set_json("PAPER_POSITIONS", quant_rm.paper_trader.open_positions)
             be_cmd = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
-            assert be_cmd and "Breakeven Cost-Lock" in be_cmd.get("reason", ""), f"Expected Stage-1 Breakeven Lock exit, got {be_cmd}"
+            assert be_cmd and "Breakeven Cost-Lock" in be_cmd.get("reason", ""), f"Expected +1.1R Breakeven Lock exit, got {be_cmd}"
 
             await redis_db.set_json("PAPER_POSITIONS", {
                 "OPT:NIFTY:25600PE": {"net_qty": 65, "avg_price": 150.0, "highest_price": 190.0, "entry_time": time.time() - 120.0}
@@ -2238,7 +2243,7 @@ def run_offline_unit_checks():
 
             # (i) StrategyBrain event-driven evaluation pacing (35s chop vs 12s breakout vs 10s open)
             hot_chop, int_chop = StrategyBrain.compute_live_eval_timing({"quant_intel": {"oi_unwind_signal": "NONE"}, "indices": {"NIFTY50": {"short_term": {"orb_state": "INSIDE_ORB", "momentum_5m_pts": 4.0}}}, "orderflow": {"delta_nifty_cvd_1m": 400}}, False)
-            assert (not hot_chop) and int_chop == 35.0, f"Expected (False, 35.0), got {(hot_chop, int_chop)}"
+            assert (not hot_chop) and int_chop == 45.0, f"Expected (False, 45.0), got {(hot_chop, int_chop)}"
             hot_brk, int_brk = StrategyBrain.compute_live_eval_timing({"quant_intel": {"oi_unwind_signal": "CALL_WRITERS_UNWINDING"}, "indices": {"NIFTY50": {"short_term": {"orb_state": "ABOVE_ORB_HIGH", "momentum_5m_pts": 22.0}}}, "orderflow": {"delta_nifty_cvd_1m": 9000}}, False)
             assert hot_brk and int_brk == 12.0, f"Expected (True, 12.0), got {(hot_brk, int_brk)}"
             hot_rev, int_rev = StrategyBrain.compute_live_eval_timing({"quant_signal": {"recommended_action": "ENTER_PUT", "reversal_detected": "BEARISH_TOP_REVERSAL"}}, False)
@@ -2733,7 +2738,165 @@ def run_offline_unit_checks():
             )
             settings.AI_MAX_LOTS = 2
 
-            print("  Orderflow rollover, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
+            # --- Forensic P0-P3 Regressions (Dec 8-11 Production Audit Fixes) ---
+            # A) OrderflowEngine BVC protection against lagging-bid large batch upward prints + rolling delta_5m/zscore
+            await redis_db.set_json("METRIC:CVD:NIFTY50", {"cvd": 0, "date": get_market_session_context()["trade_date"], "updated_at": time.time()})
+            await redis_db.set_json("PREV_TICK:FUT:NIFTY:CURR", {"ltp": 25800.0, "volume": 100000, "trade_date": get_market_session_context()["trade_date"], "source": "upstox_ws"})
+            oe_bvc = OrderflowEngine()
+            await oe_bvc.process_tick({
+                "symbol": "FUT:NIFTY:CURR",
+                "ltp": 25812.0,
+                "volume": 135000,  # 35k batch burst while stale bid sits above prev_ltp
+                "bid": 25812.0,
+                "ask": 25815.0,
+                "source": "upstox_ws",
+            })
+            bvc_doc = await redis_db.get_json("METRIC:CVD:NIFTY50") or {}
+            assert int(bvc_doc.get("cvd") or 0) > 0 and bvc_doc.get("delta_5m", 0) > 0 and bvc_doc.get("writer") == "orderflow_engine", (
+                f"Upward batch burst with stale bid must stay positive via BVC: {bvc_doc}"
+            )
+
+            # B) LLMClient + RiskManager MIN_HOLD_SECONDS anti-churn guard vs AI CONFIDENCE EXIT + +1.1R BE gate
+            c1_in_hold = LLMClient()._enforce_contract1(
+                {"action": "HOLD", "symbol": "OPT:NIFTY:25850CE", "confidence": 52, "reason": "Small 12pt pullback"},
+                session_ctx=orb_ctx,
+                has_open_position=True,
+                position_age_seconds=45.0,
+            )
+            assert c1_in_hold["action"] == "HOLD", f"HOLD below floor inside MIN_HOLD_SECONDS must NOT panic-exit: {c1_in_hold}"
+
+            await redis_db.set_json("PAPER_POSITIONS", {
+                "OPT:NIFTY:25850CE": {"net_qty": 65, "avg_price": 170.0, "initial_sl_dist": 22.0, "highest_price": 175.0, "entry_time": time.time() - 30.0}
+            })
+            await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 175.0, "bid": 174.8, "ask": 175.2, "timestamp": time.time()})
+            await quant_rm.paper_trader.hydrate_from_redis()
+            # Premature HOLD BE tighten (+5 pts < +1.1R=+24.2 pts) must be blocked
+            await quant_rm.process_decision({"action": "HOLD", "symbol": "OPT:NIFTY:25850CE", "stop_loss": 172.0, "confidence": 85, "_session_ctx": orb_ctx})
+            p_noblock = (await redis_db.get_json("PAPER_POSITIONS") or {})["OPT:NIFTY:25850CE"]
+            assert not p_noblock.get("breakeven_locked"), f"Premature HOLD BE lock at +5pts must be ignored: {p_noblock}"
+            # Confidence exit <180s on small scratch must be blocked by MIN_HOLD_TIME_ACTIVE
+            prem_conf_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:25850CE", "confidence": 52, "_ai_confidence_exit": True, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+            await quant_rm.process_decision(prem_conf_exit)
+            assert "OPT:NIFTY:25850CE" in (await redis_db.get_json("PAPER_POSITIONS") or {}) and any(
+                "MIN_HOLD_TIME_ACTIVE" in b for b in prem_conf_exit["risk_controls"]["block_reasons"]
+            ), f"Premature confidence exit inside 180s should be blocked: {prem_conf_exit}"
+
+            # C) Chop cooldown vs full-day halt: 3 small losses (-630 total out of -5000) -> 30m cooldown, NOT halted!
+            quant_rm.is_halted = False
+            quant_rm.daily_pnl = 0.0
+            quant_rm.consecutive_losses = 0
+            quant_rm.post_trade_cooldown_seconds = 300.0
+            for idx_ch in range(3):
+                await redis_db.set_json("PAPER_POSITIONS", {"OPT:NIFTY:25850CE": {"net_qty": 65, "avg_price": 170.0}})
+                await quant_rm.paper_trader.hydrate_from_redis()
+                await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 166.7, "bid": 166.5, "ask": 166.9, "timestamp": time.time()})
+                await quant_rm.process_decision({"action": "SELL", "symbol": "OPT:NIFTY:25850CE", "qty": 65, "confidence": 100, "reason": f"Chop scratch {idx_ch + 1}"})
+                quant_rm.last_trade_closed_time = 0.0
+            assert quant_rm.is_halted is False and quant_rm.post_trade_cooldown_seconds >= 1800.0, (
+                f"Small chop losses must trigger 30m cooldown instead of halting full day: halted={quant_rm.is_halted}, cd={quant_rm.post_trade_cooldown_seconds}"
+            )
+            quant_rm.consecutive_losses = 0
+            quant_rm.daily_pnl = 0.0
+            quant_rm.post_trade_cooldown_seconds = 300.0
+
+            # D) Narrow ORB disaster stop cap (<= 22% / ₹1625 vs old -55%) & QuantAlpha TREND_PULLBACK_TO_VALUE with RSI=78
+            assert orb.disaster_stop_price(170.0) >= 145.0, f"ORB disaster stop must cap max loss cleanly: {orb.disaster_stop_price(170.0)}"
+            trend_pb_state = {
+                "market_time": "11:15:00",
+                "session_context": {"market_time": "11:15:00", "is_market_open": True, "new_entries_allowed": True, "market_session": "MORNING_TREND", "minutes_since_open": 120},
+                "indices": {
+                    "NIFTY50": {
+                        "ltp": 25860.0, "vwap": 25790.0, "spot_eq_vwap": 25790.0, "dist_to_vwap": 70.0,
+                        "short_term": {
+                            "momentum_5m_pts": 11.5, "momentum_15m_pts": 22.0, "ema9_5m": 25848.0, "ema21_5m": 25812.0,
+                            "ema9_dist_pts": 12.0, "ema9_slope_pts": 4.5, "ema_cross_5m": "BULLISH", "atr_5m_pts": 18.0,
+                            "adx14_5m": 27.0, "rsi14_5m": 78.2, "rsi_divergence": "NONE", "market_structure": "HH_HL_UPTREND",
+                            "orb_state": "ABOVE_ORB_HIGH", "or_width_pts": 92.0, "drop_from_30m_high_pts": 14.0,
+                            "drop_from_day_high_pts": 14.0, "bounce_from_day_low_pts": 240.0, "runway_to_vwap_pts": -70.0,
+                            "late_call_chase": False, "late_put_chase": False,
+                        },
+                    },
+                    "BANKNIFTY": {"ltp": 64400.0, "short_term": {"momentum_5m_pts": 22.0, "momentum_15m_pts": 45.0}},
+                    "INDIAVIX": {"ltp": 14.2, "pct_change": -1.5},
+                },
+                "orderflow": {"NIFTY_CVD": 45000, "delta_nifty_cvd_1m": 3200, "nifty_cvd_zscore": 1.1, "NIFTY_PCR": 1.25},
+                "options_data": {"NIFTY_GEX": -45e9, "NIFTY_MAXPAIN": 25800.0},
+                "heavyweights_meta": {"hw_momentum_5m_pct": 0.14, "hw_momentum_15m_pct": 0.32},
+                "expiry_context": {"dte_nifty": 1.2},
+            }
+            trend_pb_state["quant_intel"] = compute_institutional_quant_intel(trend_pb_state)
+            q_tpb = evaluate_quant_alpha(trend_pb_state, "NIFTY50")
+            assert q_tpb["intraday_regime"] == "TREND_UP" and q_tpb["playbook"] == "TREND_PULLBACK_TO_VALUE" and q_tpb["recommended_action"] == "ENTER_CALL", (
+                f"QuantAlpha must trigger TREND_PULLBACK_TO_VALUE on RSI=78 pullback in TREND_UP: {q_tpb}"
+            )
+
+            # E) Strict ORB Guard, Lunch-Chop Filter, 5m Pullback-Curl Detection & Structural Index Chandelier Exit
+            inside_orb_state = copy.deepcopy(trend_pb_state)
+            inside_orb_state["indices"]["NIFTY50"]["short_term"]["orb_state"] = "INSIDE_ORB"
+            inside_orb_state["indices"]["NIFTY50"]["short_term"]["pullback_curl_signal"] = "BULLISH_PULLBACK_CURL"
+            inside_orb_state["indices"]["NIFTY50"]["short_term"]["bars_5m_count"] = 20
+            inside_orb_state["quant_intel"] = compute_institutional_quant_intel(inside_orb_state)
+            q_in_orb = evaluate_quant_alpha(inside_orb_state, "NIFTY50")
+            assert q_in_orb["recommended_action"] == "OBSERVE", f"INSIDE_ORB pullback must stay blocked: {q_in_orb}"
+
+            lunch_chop_state = copy.deepcopy(trend_pb_state)
+            lunch_chop_state["indices"]["NIFTY50"]["short_term"]["adx14_5m"] = 19.0
+            lunch_chop_state["quant_intel"] = compute_institutional_quant_intel(lunch_chop_state)
+            q_lunch = evaluate_quant_alpha(lunch_chop_state, "NIFTY50")
+            assert q_lunch["recommended_action"] == "OBSERVE", f"Low-ADX midday lunch chop must stay blocked: {q_lunch}"
+
+            # Build 65 1m bars (13 x 5m): ORB [25700..25740], steady trend up to ~25860, then 5m bar 12 dips near EMA9 & closes 25825,
+            # bar 13 reclaims above bar 12 high -> BULLISH_PULLBACK_CURL + suggested_idx_stop_call
+            import datetime as _pb_dt
+            import pytz as _pb_pytz
+            _pb_ist = _pb_pytz.timezone("Asia/Kolkata")
+            pb_bars = []
+            t_pb0 = int(_pb_ist.localize(_pb_dt.datetime(2026, 12, 8, 9, 15, 0)).timestamp())
+            for bi in range(65):
+                b5 = bi // 5
+                if b5 < 3:
+                    op, hi, lo, cl = 25705.0, 25738.0, 25702.0, 25732.0
+                elif b5 < 11:
+                    base = 25735.0 + (b5 - 3) * 14.0
+                    op, hi, lo, cl = base, base + 12.0, base - 4.0, base + 9.0
+                elif b5 == 11:
+                    # Pullback 5m bar dipping to test EMA9 with prior 5m high 25828
+                    op, hi, lo, cl = 25826.0, 25828.0, 25800.0, 25812.0
+                else:
+                    # Curl reclaim above 25828 while staying within 1.4x ATR of EMA9
+                    op, hi, lo, cl = 25814.0, 25835.0, 25812.0, 25833.0
+                pb_bars.append({"timestamp": t_pb0 + bi * 60, "open": op, "high": hi, "low": lo, "close": cl, "volume": 12000})
+            st_pb = compute_short_term_technicals(
+                pb_bars, spot=25833.0, vwap=25775.0, pdh=25730.0, pdl=25640.0,
+                prev_close=25700.0, vix_ltp=14.2, is_open=True, session_date="2026-12-08"
+            )
+            assert st_pb.get("pullback_curl_signal") == "BULLISH_PULLBACK_CURL", f"Expected BULLISH_PULLBACK_CURL, got {st_pb.get('pullback_curl_signal')}"
+            assert st_pb.get("suggested_idx_stop_call") and float(st_pb["suggested_idx_stop_call"]) < 25833.0, f"Invalid idx stop: {st_pb.get('suggested_idx_stop_call')}"
+
+            # Spot Chandelier exit (+4.0 ATR runner protection on structural_index_stop)
+            ch_positions = {
+                "OPT:NIFTY:25750CE": {
+                    "net_qty": 65, "avg_price": 160.0, "entry_time": time.time() - 300,
+                    "initial_sl_dist": 35.2, "entry_spot": 25850.0, "entry_atr_5m": 15.0,
+                    "highest_spot": 25920.0, "lowest_spot": 25845.0, "structural_index_stop": 25825.0,
+                }
+            }
+            await redis_db.set_json("PAPER_POSITIONS", ch_positions)
+            await quant_rm.paper_trader.hydrate_from_redis()
+            await redis_db.set_json("LTP:OPT:NIFTY:25750CE", {"ltp": 195.0, "bid": 194.5, "ask": 195.5, "timestamp": time.time()})
+            ch_state = {
+                "data_sources": {"last_poll_ts": time.time()},
+                "indices": {"NIFTY50": {"ltp": 25894.0, "vwap": 25780.0, "short_term": {"atr_5m_pts": 15.0}}},
+            }
+            await redis_db.set_json("FULL_MARKET_STATE", ch_state)
+            ch_exit = await quant_rm._evaluate_position_risk_rules(
+                ch_positions, {"is_market_open": True, "square_off_window": False}
+            )
+            assert ch_exit and "Structural Index Stop" in str(ch_exit.get("reason")), (
+                f"Spot Chandelier (+4.0 ATR=60 -> hi 25920 - 24 = 25896) must stop out spot=25894: {ch_exit}"
+            )
+
+            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

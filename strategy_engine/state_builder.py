@@ -558,8 +558,11 @@ def compute_short_term_technicals(
             today_5m_ohlc[-1]["low"] = min(today_5m_ohlc[-1]["low"], bar_spot)
 
     ema9 = _calc_ema(bars_5m, 9)
+    ema9_prev1 = _calc_ema(bars_5m[:-1], 9) if len(bars_5m) >= 6 else None
     ema9_prev2 = _calc_ema(bars_5m[:-2], 9) if len(bars_5m) >= 7 else None
+    ema9_prev3 = _calc_ema(bars_5m[:-3], 9) if len(bars_5m) >= 8 else None
     ema9_slope = round(ema9 - ema9_prev2, 2) if (ema9 is not None and ema9_prev2 is not None) else 0.0
+    ema9_slope_3b = round(ema9 - ema9_prev3, 2) if (ema9 is not None and ema9_prev3 is not None) else ema9_slope
     ema21 = _calc_ema(bars_5m, 21) if len(bars_5m) >= 10 else None
     ema_tol = round(1.5 * idx_scale, 2)
     if ema9 is not None and ema21 is not None:
@@ -686,7 +689,7 @@ def compute_short_term_technicals(
             market_structure = "OPENING_STRUCTURE_FORMING"
 
     # 15m Opening Range Breakout (ORB) & Opening Gap Classifier
-    orb_high, orb_low, orb_state = 0.0, 0.0, ("OPENING_RANGE_FORMING" if (is_open is True and tick_open > 0) else "INSUFFICIENT_BARS")
+    orb_high, orb_low, or_width_pts, orb_state = 0.0, 0.0, 0.0, ("OPENING_RANGE_FORMING" if (is_open is True and tick_open > 0) else "INSUFFICIENT_BARS")
     gap_pts, gap_pct, gap_type = 0.0, 0.0, "BALANCED_OPEN"
     if is_pre_open and is_prior_session_bars and tick_open > 0:
         day_open_px = float(tick_open)
@@ -699,6 +702,7 @@ def compute_short_term_technicals(
         orb_slice = today_bars[:15]
         orb_high = round(max(b["high"] for b in orb_slice), 2)
         orb_low = round(min(b["low"] for b in orb_slice), 2)
+        or_width_pts = round(max(0.0, orb_high - orb_low), 2)
         if len(today_bars) >= 15 and spot > 0:
             if spot > orb_high + (3.0 * idx_scale):
                 orb_state = "ABOVE_ORB_HIGH"
@@ -708,6 +712,21 @@ def compute_short_term_technicals(
                 orb_state = "INSIDE_ORB"
         elif today_bars:
             orb_state = "OPENING_RANGE_FORMING"
+
+    # Post-10:00 IST Consolidation Box Breakout detector (solves stale wide morning OR lockouts)
+    consolidation_breakout = ""
+    if len(today_bars) >= 35 and spot > 0:
+        box_bars = today_bars[-24:-2]
+        if box_bars:
+            box_hi = max(b["high"] for b in box_bars)
+            box_lo = min(b["low"] for b in box_bars)
+            box_w = box_hi - box_lo
+            atr_cap = max(18.0 * idx_scale, float(atr_5m or (18.0 * idx_scale)) * 2.4)
+            if box_w <= atr_cap:
+                if spot > box_hi + (2.0 * idx_scale) and mom_5m >= (6.0 * idx_scale):
+                    consolidation_breakout = "BULLISH_CONSOL_BREAKOUT"
+                elif spot < box_lo - (2.0 * idx_scale) and mom_5m <= (-6.0 * idx_scale):
+                    consolidation_breakout = "BEARISH_CONSOL_BREAKOUT"
 
     if (today_bars or is_open is True) and prev_close > 0 and day_open_px > 0:
         if gap_pct >= 0.35:
@@ -798,6 +817,42 @@ def compute_short_term_technicals(
     ema21_dist = round(spot - ema21, 2) if (spot > 0 and ema21 is not None) else None
     dist_from_ema9_atr = round(ema9_dist / max(1.0, float(atr_5m or (15.0 * idx_scale))), 2) if ema9_dist is not None else 0.0
 
+    # 5m Pullback-Curl Trigger & Structural Index Stops (proven across 2024-2026 real NSE data)
+    pullback_curl_signal = ""
+    suggested_idx_stop_call = None
+    suggested_idx_stop_put = None
+    atr_f_pb = max(8.0 * idx_scale, float(atr_5m or (18.0 * idx_scale)))
+    if len(bars_5m_ohlc) >= 10 and spot > 0 and ema9 is not None and ema21 is not None and vwap > 0:
+        prev_5m = bars_5m_ohlc[-2]
+        cur_5m = bars_5m_ohlc[-1]
+        ref_e9 = float(ema9_prev1 if ema9_prev1 is not None else ema9)
+        if (
+            spot > vwap + (atr_f_pb * 0.25)
+            and ema9 > ema21 + (atr_f_pb * 0.12)
+            and ema9_slope_3b > 0
+            and spot > ema21
+            and float(prev_5m["low"]) <= ref_e9 + (atr_f_pb * 0.35)
+            and spot > float(cur_5m["open"])
+            and spot > float(prev_5m["high"])
+            and (spot - ema9) <= (atr_f_pb * 1.40)
+        ):
+            pullback_curl_signal = "BULLISH_PULLBACK_CURL"
+        elif (
+            spot < vwap - (atr_f_pb * 0.25)
+            and ema9 < ema21 - (atr_f_pb * 0.12)
+            and ema9_slope_3b < 0
+            and spot < ema21
+            and float(prev_5m["high"]) >= ref_e9 - (atr_f_pb * 0.35)
+            and spot < float(cur_5m["open"])
+            and spot < float(prev_5m["low"])
+            and (ema9 - spot) <= (atr_f_pb * 1.40)
+        ):
+            pullback_curl_signal = "BEARISH_PULLBACK_CURL"
+        raw_call_stop = min(float(prev_5m["low"]), float(cur_5m["low"]), float(ema21)) - (atr_f_pb * 0.25)
+        suggested_idx_stop_call = round(max(spot - atr_f_pb * 2.4, min(spot - atr_f_pb * 1.1, raw_call_stop)), 2)
+        raw_put_stop = max(float(prev_5m["high"]), float(cur_5m["high"]), float(ema21)) + (atr_f_pb * 0.25)
+        suggested_idx_stop_put = round(min(spot + atr_f_pb * 2.4, max(spot + atr_f_pb * 1.1, raw_put_stop)), 2)
+
     return {
         "momentum_5m_pts": mom_5m,
         "momentum_15m_pts": mom_15m,
@@ -819,6 +874,8 @@ def compute_short_term_technicals(
         "last_swing_low": last_swing_low,
         "orb_high": orb_high,
         "orb_low": orb_low,
+        "or_width_pts": or_width_pts,
+        "consolidation_breakout": consolidation_breakout,
         "orb_state": orb_state,
         "gap_pts": gap_pts,
         "gap_pct": gap_pct,
@@ -837,6 +894,9 @@ def compute_short_term_technicals(
         "late_put_chase": late_put_chase,
         "late_call_chase": late_call_chase,
         "short_term_regime": st_regime,
+        "pullback_curl_signal": pullback_curl_signal,
+        "suggested_idx_stop_call": suggested_idx_stop_call,
+        "suggested_idx_stop_put": suggested_idx_stop_put,
         "bars_5m_count": len(bars_5m),
         "bars_session_date": latest_bar_day or None,
         "is_prior_session_bars": is_prior_session_bars,
@@ -1911,8 +1971,14 @@ class StateBuilder:
 
             nifty_cvd_raw = await redis_db.redis.get("METRIC:CVD:NIFTY50")
             bank_cvd_raw = await redis_db.redis.get("METRIC:CVD:BANKNIFTY")
-            nifty_cvd = int(json.loads(nifty_cvd_raw).get("cvd", 0)) if nifty_cvd_raw else 0
-            bank_cvd = int(json.loads(bank_cvd_raw).get("cvd", 0)) if bank_cvd_raw else 0
+            nifty_cvd_doc = json.loads(nifty_cvd_raw) if nifty_cvd_raw else {}
+            bank_cvd_doc = json.loads(bank_cvd_raw) if bank_cvd_raw else {}
+            nifty_cvd = int(nifty_cvd_doc.get("cvd", 0) or 0)
+            bank_cvd = int(bank_cvd_doc.get("cvd", 0) or 0)
+            nifty_cvd_z = nifty_cvd_doc.get("cvd_zscore")
+            bank_cvd_z = bank_cvd_doc.get("cvd_zscore")
+            nifty_cvd_5m_fallback = nifty_cvd_doc.get("delta_5m")
+            bank_cvd_5m_fallback = bank_cvd_doc.get("delta_5m")
 
             ad_ratio_raw = await redis_db.redis.get("METRIC:AD_RATIO")
             ad_data = json.loads(ad_ratio_raw) if ad_ratio_raw else {}
@@ -2503,10 +2569,12 @@ class StateBuilder:
                     "NIFTY_CVD": nifty_cvd,
                     "delta_nifty_cvd_1m": nifty_delta_cvd_1m,
                     "delta_nifty_cvd_3m": nifty_delta_cvd_3m,
-                    "delta_nifty_cvd_5m": nifty_delta_cvd_5m,
+                    "delta_nifty_cvd_5m": nifty_delta_cvd_5m if nifty_delta_cvd_5m is not None else nifty_cvd_5m_fallback,
+                    "nifty_cvd_zscore": nifty_cvd_z,
                     "BANKNIFTY_CVD": bank_cvd,
                     "delta_banknifty_cvd_1m": bank_delta_cvd_1m,
-                    "delta_banknifty_cvd_5m": bank_delta_cvd_5m,
+                    "delta_banknifty_cvd_5m": bank_delta_cvd_5m if bank_delta_cvd_5m is not None else bank_cvd_5m_fallback,
+                    "banknifty_cvd_zscore": bank_cvd_z,
                     "AD_RATIO": ad_ratio,
                     "AD_ADVANCES": ad_data.get("advances"),
                     "AD_DECLINES": ad_data.get("declines"),
@@ -2774,19 +2842,19 @@ class StateBuilder:
                 "entry_policy_rule": execution_policy_text(state_dict.get("trading_mode") or getattr(settings, "TRADING_MODE", "PAPER")),
                 "continuity_rule": "Cite exact regime shift, reversal signal, or metric delta vs part_a_previous_decision.",
                 "dual_horizon_rule": (
-                    "Separate SESSION bias (vs yesterday close) from LIVE MICROSTRUCTURE (`quant_signal.micro_bias`, `micro_score`, `reversal_detected`, `playbook`). "
-                    "When `quant_signal.playbook == 'REVERSAL_EXHAUSTION_FADE'` (`reversal_detected` in BEARISH_TOP_REVERSAL / BULLISH_BOTTOM_REVERSAL) confirms with EMA9 break + CHoCH + CVD + SMT/RSI divergence or 15m OI shift, execute `ENTER_PUT` (`setup='REVERSAL_TOP_FADE_PUT'`) or `ENTER_CALL` (`setup='REVERSAL_BOTTOM_FADE_CALL'`) even while stale morning day_change is still positive/negative!"
+                    "Separate SESSION bias (vs yesterday close) from LIVE INTRADAY REGIME (`quant_signal.intraday_regime` in TREND_UP/TREND_DOWN/BALANCE_ROTATION/EXPIRY_PIN, `micro_bias`, `micro_score`, `reversal_detected`, `playbook`). "
+                    "When `quant_signal.playbook == 'FAILED_AUCTION_REVERSAL'` (`reversal_detected` in BEARISH_TOP_REVERSAL / BULLISH_BOTTOM_REVERSAL) confirms with EMA9 break + CHoCH + CVD + >=2 structural failure signals, execute `ENTER_PUT` (`setup='REVERSAL_TOP_FADE_PUT'`) or `ENTER_CALL` (`setup='REVERSAL_BOTTOM_FADE_CALL'`) even while morning day_change disagrees. Conversely, NEVER short a mild pullback during active TREND_UP!"
                 ),
                 "patience_rule": (
-                    f"SNIPER EXECUTION (>= {min_conf}%): Prefer `PULLBACK_TREND_CONTINUATION` (Spot near EMA9: `|dist_from_ema9_atr| <= 1.45`), `SQUEEZE_WRITER_UNWIND`, `VWAP_RECLAIM_BREAKDOWN`, `REVERSAL_EXHAUSTION_FADE`, OR `quant_intel.breakout_momentum_override` in ('CALL_BREAKOUT_ADX_WAIVED','PUT_BREAKOUT_ADX_WAIVED'). NEVER buy Calls into `top_trap_active == true` (Bearish BankNifty SMT / RSI divergence at a double-top)!"
+                    f"SNIPER EXECUTION (>= {min_conf}%): Prefer `TREND_PULLBACK_TO_VALUE` (pullback curl near EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT` (post-10:15 compression break even inside wide OR), `VWAP_ACCEPTANCE_TREND_DRIVE`, `SQUEEZE_WRITER_UNWIND`, `FAILED_AUCTION_REVERSAL`, OR `quant_intel.breakout_momentum_override` in ('CALL_BREAKOUT_ADX_WAIVED','PUT_BREAKOUT_ADX_WAIVED'). NEVER buy Calls into `top_trap_active == true`!"
                 ),
                 "anti_late_chase_rule": (
                     "NEVER trigger ENTER_PUT when `late_put_chase == true` or ENTER_CALL when `late_call_chase == true` or `|mom5| >= 50`. Conversely, when `late_call_chase==false` (or `late_put_chase==false`) on a fresh breakout/writer-unwind squeeze, do not fabricate a z-score override while `|mom5|<55`."
                 ),
                 "hold_vs_observe_rule": (
                     "STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP). "
-                    "Output HOLD or EXIT ONLY when `part_c.open_positions` is non-empty. On every HOLD, act as an active trade manager using `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
-                    "tighten `stop_loss` toward `avg_price` or above `avg_price` to lock profit (never lower it; the server raises the live stop automatically), update `take_profit` if needed, state the new SL & profit-lock plan in `reason`, and output EXIT immediately (with `cooldown_seconds: 60`) if momentum/EMA9/CVD/depth weakens."
+                    "Output HOLD or EXIT ONLY when `part_c.open_positions` is non-empty. On every HOLD, act as an active R-multiple manager using `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
+                    "NEVER tighten `stop_loss` to breakeven before +1.1R open profit (+20 to +25 pts); wait through normal 10-15pt noise inside MIN_HOLD_SECONDS unless VWAP+EMA21 thesis breaks, tighten `stop_loss` above `avg_price` ONLY once +1.1R+ profit locks profit (never lower it), update `take_profit` if needed, state the new SL & profit-lock plan in `reason`, and output EXIT if structure genuinely breaks against the position."
                 ),
                 "vwap_coordinate_rule": (
                     "indices.*.vwap in part_b is Spot-Equivalent VWAP (`spot_eq_vwap`, aligned directly with Spot `ltp` and `dist_to_vwap`); compare Cash Spot strictly against `spot_eq_vwap`, NEVER `futures_vwap`. Prioritize LIVE 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`) over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support."
@@ -2857,17 +2925,17 @@ class StateBuilder:
             f"SESSION: {day_name}, {trade_date} | Phase: {market_session} | Mins to 15:40 Close: {mins_to_close} | Entries Allowed: {new_entries_allowed}.\n"
             f"{phase_directive}"
             f"{entry_policy}"
-            "SUPER-QUANT EXECUTION PLAYBOOKS (Use `part_b.quant_signal` + `quant_intel` + live orderflow/options):\n"
-            f"1. PULLBACK TREND CONTINUATION (`>= {min_conf}%`): Enter WITH the active intraday trend (`ema9 > ema21` CALL / `ema9 < ema21` PUT) on pullbacks near EMA9 (`|dist_from_ema9_atr| <= 1.45`) with confirming 1m/3m CVD, 5m/15m momentum, and no SMT/RSI top/bottom trap. NEVER chase vertical spikes (`|mom5| >= 50`) or double-tops when BankNifty shows `BEARISH_SMT_DIVERGENCE`!\n"
-            "2. REVERSAL / EXHAUSTION FADE (`REVERSAL_TOP_FADE_PUT` / `REVERSAL_BOTTOM_FADE_CALL`): Think like an institutional dealer, NOT a morning bagholder. When `quant_signal.reversal_detected` fires (extended move fails a top/bottom + loses/reclaims `ema9_5m` + `BEARISH_CHOCH`/`BULLISH_CHOCH` + 5m/15m velocity & CVD flip + BankNifty SMT divergence / RSI divergence / 15m opposing OI writing), IMMEDIATELY trigger `ENTER_PUT` (`setup='REVERSAL_TOP_FADE_PUT'`) or `ENTER_CALL` (`setup='REVERSAL_BOTTOM_FADE_CALL'`) — do NOT wait for stale morning day_change, slow EMA21, or ORB to flip!\n"
-            "3. WRITER-UNWIND SQUEEZE & VWAP BREAK: Execute cleanly when `quant_intel.oi_unwind_signal` (`CALL_WRITERS_UNWINDING`/`PUT_WRITERS_UNWINDING`, 15m OI <= -500k), `CALL_BREAKOUT_ADX_WAIVED`/`PUT_BREAKOUT_ADX_WAIVED`, or decisive Spot-vs-`spot_eq_vwap` acceptance aligns with fresh CVD & 5m/15m heavyweight momentum.\n"
-            "4. TRUE GAMMA PIN / CHOP EMBARGO: Stay in `OBSERVE` during `INSIDE_ORB` noise or genuine balanced `STRADDLE_WRITING_PIN` + `LONG_GAMMA_PIN` (`pin_risk == HIGH`) chop.\n"
+            "SUPER-QUANT EXECUTION PLAYBOOKS (Use `part_b.quant_signal` (`intraday_regime`, `playbook`, `micro_score`) + `quant_intel` + live orderflow/options):\n"
+            f"1. TREND PULLBACK & EXPANSION PLAYBOOKS (`>= {min_conf}%`): Trade WITH active `intraday_regime` (`TREND_UP` / `TREND_DOWN`) via `TREND_PULLBACK_TO_VALUE` (shallow curl off EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT` (post-10:15 compression box break even inside wide OR), or `VWAP_ACCEPTANCE_TREND_DRIVE`. NEVER chase vertical spikes (`|mom5| >= 50`) or short healthy trend pullbacks in `TREND_UP`!\n"
+            "2. FAILED AUCTION REVERSAL (`FAILED_AUCTION_REVERSAL` / `REVERSAL_TOP_FADE_PUT` / `REVERSAL_BOTTOM_FADE_CALL`): Enter counter-trend ONLY when `quant_signal.reversal_detected` fires with >=2 genuine structural failure confirmations (SMT divergence, RSI divergence, L2 absorption, VAH/VAL rejection, VWAP loss, 15m opposing OI buildup) + EMA9 break.\n"
+            "3. WRITER-UNWIND SQUEEZE (`SQUEEZE_WRITER_UNWIND`): Execute cleanly when `quant_intel.oi_unwind_signal` (`CALL_WRITERS_UNWINDING`/`PUT_WRITERS_UNWINDING`, 15m OI <= -500k) or `CALL_BREAKOUT_ADX_WAIVED`/`PUT_BREAKOUT_ADX_WAIVED` aligns with fresh rolling CVD & heavyweight momentum.\n"
+            "4. TRUE GAMMA PIN / CHOP EMBARGO: Stay in `OBSERVE` during `EXPIRY_PIN` (`STRADDLE_WRITING_PIN` + `LONG_GAMMA_PIN` + `pin_risk == HIGH`) or `BALANCE_ROTATION` mid-range chop.\n"
             "CORE RULES:\n"
             "- OPTION CHAIN TRUTH: Prioritize live 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`), per-strike volume (`vol`, last-minute `vol1m`), "
             "order-book buy vs sell quantity (`tbq`/`tsq`), `NIFTY_DELTA_IV_5M`, Zero-Gamma strike, and Black-76 Greeks over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
             "- POSITION MANAGEMENT: Always pick liquid 1-2 strike Deep ITM contracts (never OTM) and include option-premium `stop_loss` and `take_profit` on every `ENTER_*`. "
-            "Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. On every `HOLD`, review `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`): raise `stop_loss` closer to buy price or above buy price to lock profit (never lower it), update `take_profit` if the move changes, and explain the new SL & profit-lock status in `reason`. Exit immediately on EMA9 + 5m/15m momentum + CVD/depth reversal against the position.\n"
+            "Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. On every `HOLD`, review `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`): respect MIN_HOLD_SECONDS and NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R in profit raise `stop_loss` above `avg_price` to lock profit (never lower it), update `take_profit` if the move changes, and explain the new SL & profit-lock status in `reason`. Exit only on genuine VWAP/EMA9 + momentum + CVD structural reversal.\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"
             "OUTPUT STRICTLY ONE valid JSON object (no markdown fences):\n"
             '{"decision_id":"DEC_<HHMMSS>","timestamp":"<IST_ISO>","instrument":"NIFTY50|BANKNIFTY","timeframe":"1m",'

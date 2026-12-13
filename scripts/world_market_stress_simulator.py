@@ -683,7 +683,18 @@ def _passes_risk_entry_gates(
         if not (strong_orb or v_rev_call or v_rev_put):
             return "LOW_TREND_ADX:CHOP_GUARD"
 
-    if orb_state == "INSIDE_ORB":
+    setup_u = str(decision.get("setup") or "").upper()
+    consol_break_ok = (
+        setup_u in ("CONSOLIDATION_EXPANSION_BREAKOUT", "VWAP_ACCEPTANCE_TREND_DRIVE")
+        or bool(st.get("consolidation_breakout"))
+        or (
+            float(st.get("or_width_pts") or 0.0) >= 85.0
+            and (adx_val is None or float(adx_val) >= 18.0)
+            and ((is_call and mom_15m >= 18.0 and mom_5m >= 8.0) or (is_put and mom_15m <= -18.0 and mom_5m <= -8.0))
+            and ((is_call and dcvd >= 1500) or (is_put and dcvd <= -1500) or not has_cvd)
+        )
+    )
+    if orb_state == "INSIDE_ORB" and not consol_break_ok:
         if not (abs(mom_5m) >= 25.0 and abs(mom_15m) >= 30.0 and ((is_call and dcvd >= 2500) or (is_put and dcvd <= -2500))):
             return "ORB_INSIDE_CHOP_GUARD"
 
@@ -829,8 +840,8 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
                     or (open_pos["side"] == "PUT" and spot <= float(ema9_live) - 3.0)
                 )
             )
-            be_pct = 0.14 if ema9_hold_runner else 0.085
-            be_trigger = max(14.0 if ema9_hold_runner else 10.0, round(entry_opt * be_pct, 2))
+            be_pct = 0.145 if ema9_hold_runner else 0.115
+            be_trigger = max(16.0, round(sl_dist * 1.1, 2), round(entry_opt * be_pct, 2))
             be_floor = round(entry_opt + 4.5, 2)
             if open_pos["be_locked"]:
                 hard_sl = max(hard_sl, be_floor)
@@ -867,12 +878,18 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
                     open_pos["partial_taken"] = True
                     open_pos["trailing_sl"] = max(open_pos["trailing_sl"], be_floor)
 
-                eff_tsl_trig = round(tsl_trig * 1.25, 2) if ema9_hold_runner else tsl_trig
+                eff_tsl_trig = max(round(sl_dist * 1.55, 2), round(tsl_trig * 1.25, 2) if ema9_hold_runner else tsl_trig)
                 if profit_pts >= eff_tsl_trig:
                     eff_trail = round(tsl_trail * 1.30, 2) if ema9_hold_runner else tsl_trail
-                    lock_ratio = 0.38 if ema9_hold_runner else 0.48
+                    if profit_pts >= sl_dist * 2.2:
+                        lock_ratio = 0.56 if ema9_hold_runner else 0.62
+                        r_floor = entry_opt + max(4.5, sl_dist * 1.25)
+                        eff_trail = min(eff_trail, max(6.0, round(0.85 * abs(open_pos["entry_delta"]) * atr_5m, 2)))
+                    else:
+                        lock_ratio = 0.42 if ema9_hold_runner else 0.48
+                        r_floor = entry_opt + max(4.5, sl_dist * 0.55)
                     pct_lock = round(entry_opt + max(4.5, profit_pts * lock_ratio), 2)
-                    open_pos["trailing_sl"] = max(open_pos["trailing_sl"], be_floor, round(open_pos["high_opt"] - eff_trail, 2), pct_lock)
+                    open_pos["trailing_sl"] = max(open_pos["trailing_sl"], be_floor, r_floor, round(open_pos["high_opt"] - eff_trail, 2), pct_lock)
 
                 if i >= 355:
                     exit_reason = "EOD_SQUARE_OFF"
@@ -932,8 +949,10 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
                 else:
                     consec_losses = 0
                     cooldown_until = i + 5
-                if daily_pnl <= -5000.0 or consec_losses >= 3:
+                if daily_pnl <= -5000.0 or consec_losses >= 5 or (consec_losses >= 3 and daily_pnl <= -2000.0):
                     halted_today = True
+                elif consec_losses >= 3:
+                    cooldown_until = max(cooldown_until, i + 30)
                 open_pos = None
             continue
 
@@ -1148,7 +1167,8 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
         ask_slip = round(m["spread"] * 0.55 + (0.45 if m["vix"] < 20.0 else 0.85), 2)
         entry_fill = round(entry_mid + ask_slip, 2)
         vix_chg_sz = float(m.get("vix_chg_pct") or 0.0)
-        lots = 1 if (m["vix"] >= 20.5 or vix_chg_sz <= -8.0 or consec_losses >= 1 or daily_pnl < 0.0) else min(2, int(validated["lots"]))
+        max_lots = max(1, int(getattr(settings, "AI_MAX_LOTS", 1) or 1))
+        lots = 1 if (m["vix"] >= 20.5 or vix_chg_sz <= -8.0 or consec_losses >= 1 or daily_pnl < 0.0) else min(max_lots, int(validated["lots"]))
 
         open_pos = {
             "side": raw_dir_side,

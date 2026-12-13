@@ -93,7 +93,7 @@ class StrategyBrain:
                 and bool(qsig.get("validated_playbook"))
                 and str(qsig.get("playbook") or "").upper() in VALIDATED_PLAYBOOKS
             )
-            if not validated and not (self.fasttrack_enabled and sig_conf >= 94 and not has_breaking_news):
+            if not validated and not (self.fasttrack_enabled and sig_conf >= 91 and not has_breaking_news):
                 continue
             score_rank = abs(float(qsig.get("micro_score") or 0.0)) + (10.0 if idx_k == "NIFTY50" else 0.0)
             candidates.append((int(validated), sig_conf, score_rank, idx_k, opt_pfx, step, qsig, idx_doc))
@@ -106,9 +106,29 @@ class StrategyBrain:
         rec_action = str(qsig["recommended_action"]).upper()
         spot = float(idx_doc["ltp"])
         opt_side = "CE" if rec_action == "ENTER_CALL" else "PE"
-        atm = int(round(spot / float(step))) * step
-        itm_strike = (atm - (2 * step)) if opt_side == "CE" else (atm + (2 * step))
-        symbol = f"OPT:{opt_pfx}:{itm_strike}{opt_side}"
+        chain_idx = (((state_dict.get("options_data") or {}).get("chain") or {}).get(opt_pfx)) or {}
+        symbol = RiskManager.select_optimal_itm_symbol(
+            spot_px=spot,
+            opt_side=opt_side,
+            chain=chain_idx,
+            idx_key=opt_pfx,
+            base_lot=(30 if idx_k == "BANKNIFTY" else 65),
+        )
+        if not symbol:
+            atm = int(round(spot / float(step))) * step
+            itm_strike = (atm - (2 * step)) if opt_side == "CE" else (atm + (2 * step))
+            symbol = f"OPT:{opt_pfx}:{itm_strike}{opt_side}"
+        strike_tok = symbol.split(":")[-1]
+        opt_quote = chain_idx.get(strike_tok) or {}
+        opt_ltp = float(opt_quote.get("ask") or opt_quote.get("ltp") or 0.0)
+        atr_st = float(((idx_doc.get("short_term") or {}).get("atr_5m_pts")) or (45.0 if idx_k == "BANKNIFTY" else 20.0))
+        opt_delta = abs(float(opt_quote.get("delta") or 0.62))
+        sl_px = None
+        tp_px = None
+        if opt_ltp > 0:
+            sl_dist = RiskManager.compute_dynamic_sl_distance(opt_ltp, opt_delta, atr_st, tight_mode=False)
+            sl_px = round(max(1.0, opt_ltp - sl_dist), 2)
+            tp_px = round(opt_ltp + (sl_dist * 2.2), 2)
         is_rev = bool(qsig.get("is_reversal_play"))
         playbook = str(qsig.get("playbook") or "QUANT_ALPHA")
         setup_tag = (
@@ -124,11 +144,13 @@ class StrategyBrain:
             "direction": "BULLISH" if opt_side == "CE" else "BEARISH",
             "setup": setup_tag,
             "symbol": symbol,
-            "lots": 1 if validated else (2 if sig_conf >= 95 else 1),
+            "lots": 1,
             "confidence": sig_conf,
             "direction_confidence": sig_conf,
             "setup_confidence": sig_conf,
             "entry_confidence": sig_conf,
+            **({"stop_loss": sl_px} if sl_px is not None else {}),
+            **({"take_profit": tp_px} if tp_px is not None else {}),
             "provider": "validated_playbook" if validated else "quant_alpha_fasttrack",
             "reason": (
                 f"[{'VALIDATED' if validated else 'FAST-TRACK'} {idx_k} {playbook}] {rec_action} {symbol} (conf={sig_conf}%, micro={qsig.get('micro_score')}, "
@@ -194,7 +216,7 @@ class StrategyBrain:
         )
         if has_open_positions:
             return breakout_hot, 10.0
-        return breakout_hot, (12.0 if breakout_hot else 35.0)
+        return breakout_hot, (12.0 if breakout_hot else 45.0)
 
     async def _stamp_closed_llm_ts(self, now_ts: float) -> None:
         """Records off-hours LLM timestamp in memory & Redis so 1-hour spacing survives restarts."""
@@ -308,6 +330,17 @@ class StrategyBrain:
                     for p in raw_portfolio.values()
                 ) if isinstance(raw_portfolio, dict) else False
 
+                open_pos_ages = []
+                if has_open_positions and isinstance(raw_portfolio, dict):
+                    now_pos_t = time.time()
+                    for p in raw_portfolio.values():
+                        if abs(int((p or {}).get("net_qty", (p or {}).get("qty", 0)) or 0)) > 0 and (p or {}).get("entry_time"):
+                            try:
+                                open_pos_ages.append(max(0.0, now_pos_t - float(p["entry_time"])))
+                            except (TypeError, ValueError):
+                                pass
+                pos_age_s = min(open_pos_ages) if open_pos_ages else None
+
                 time_since_last_call = time.time() - self.last_llm_call
                 decision = None
                 is_analysis_call = False
@@ -349,6 +382,7 @@ class StrategyBrain:
                             session_ctx=session_ctx,
                             server_factor_audit=server_factor_audit,
                             has_open_position=has_open_positions,
+                            position_age_seconds=pos_age_s,
                         )
                         if decision:
                             self._last_failed_window_ts.pop(analysis_window, None)
@@ -417,6 +451,7 @@ class StrategyBrain:
                             session_ctx=session_ctx,
                             server_factor_audit=server_factor_audit,
                             has_open_position=has_open_positions,
+                            position_age_seconds=pos_age_s,
                         )
                         if decision:
                             await self._stamp_closed_llm_ts(time.time())
@@ -475,6 +510,7 @@ class StrategyBrain:
                                     session_ctx=session_ctx,
                                     server_factor_audit=server_factor_audit,
                                     has_open_position=False,
+                                    position_age_seconds=None,
                                 ),
                                 timeout=self.fasttrack_llm_timeout_s,
                             )
@@ -506,6 +542,7 @@ class StrategyBrain:
                             session_ctx=session_ctx,
                             server_factor_audit=server_factor_audit,
                             has_open_position=has_open_positions,
+                            position_age_seconds=pos_age_s,
                         )
                     else:
                         logger.debug(f"Throttling LLM query to preserve rate limits (Next call in {eval_interval - time_since_last_call:.1f}s)")

@@ -249,6 +249,7 @@ class LLMClient:
         session_ctx: Optional[Dict[str, Any]] = None,
         server_factor_audit: Optional[Dict[str, Any]] = None,
         has_open_position: Optional[bool] = None,
+        position_age_seconds: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Queries all configured cloud LLM providers concurrently (with local Ollama fallback).
@@ -361,6 +362,7 @@ class LLMClient:
                 session_ctx=session_ctx,
                 server_factor_audit=server_factor_audit,
                 has_open_position=has_open_position,
+                position_age_seconds=position_age_seconds,
             )
 
         # Multi-brain Consensus (2+ active providers)
@@ -369,6 +371,7 @@ class LLMClient:
             session_ctx=session_ctx,
             server_factor_audit=server_factor_audit,
             has_open_position=has_open_position,
+            position_age_seconds=position_age_seconds,
         )
 
     def _merge_consensus(
@@ -377,6 +380,7 @@ class LLMClient:
         session_ctx: Optional[Dict[str, Any]] = None,
         server_factor_audit: Optional[Dict[str, Any]] = None,
         has_open_position: Optional[bool] = None,
+        position_age_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Merges 2+ valid provider decisions with safety-first consensus while preserving Contract 1 audit."""
         primary = next((d for d in decisions if d.get("factor_audit")), decisions[0])
@@ -386,6 +390,7 @@ class LLMClient:
             "session_ctx": session_ctx,
             "server_factor_audit": server_factor_audit,
             "has_open_position": has_open_position,
+            "position_age_seconds": position_age_seconds,
         }
 
         if any(a == "CLOSE_ALL" for a in actions):
@@ -483,6 +488,7 @@ class LLMClient:
         session_ctx: Optional[Dict[str, Any]] = None,
         server_factor_audit: Optional[Dict[str, Any]] = None,
         has_open_position: Optional[bool] = None,
+        position_age_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Recomputes factor_audit.summary_metrics independently in Python, separates confidences, and enforces session/audit locks."""
         tz = pytz.timezone("Asia/Kolkata")
@@ -599,11 +605,23 @@ class LLMClient:
                 block_reasons.append(f"SESSION_EMBARGO:{mkt_phase}")
                 decision["reason"] = f"[SESSION GUARD: {mkt_phase} blocks new option entries] {decision.get('reason', '')}"
 
-        hold_floor = int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 70) or 0)
-        if action == "HOLD" and has_open_position is True and decision.get("confidence") is not None and confidence < hold_floor:
-            action = "EXIT"
-            decision["action"] = "EXIT"
-            decision["reason"] = f"[AI CONFIDENCE EXIT: {confidence}% < {hold_floor}%] {decision.get('reason', '')}"
+        hold_floor = int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 55) or 0)
+        min_hold_secs = max(0, int(getattr(settings, "MIN_HOLD_SECONDS", 180) or 0))
+        inside_min_hold = position_age_seconds is not None and float(position_age_seconds) < float(min_hold_secs)
+        if (
+            action == "HOLD"
+            and has_open_position is True
+            and hold_floor > 0
+            and decision.get("confidence") is not None
+            and confidence < hold_floor
+        ):
+            if inside_min_hold:
+                block_reasons.append(f"HOLD_CONF_LOW_IN_MIN_WINDOW:{int(float(position_age_seconds))}s<{min_hold_secs}s")
+            else:
+                action = "EXIT"
+                decision["action"] = "EXIT"
+                decision["_ai_confidence_exit"] = True
+                decision["reason"] = f"[AI CONFIDENCE EXIT: {confidence}% < {hold_floor}%] {decision.get('reason', '')}"
 
         is_entry = action in ("ENTER_CALL", "ENTER_PUT", "BUY")
         min_conf_req = max(90, int(getattr(self, "min_confidence", 90) or 90))
@@ -634,7 +652,11 @@ class LLMClient:
                     and (
                         rev_det_v == "BEARISH_TOP_REVERSAL"
                         or (
-                            (setup_u.startswith("REVERSAL_") or setup_u.startswith("SCALP_REJECTION"))
+                            (
+                                setup_u.startswith("REVERSAL_")
+                                or setup_u.startswith("SCALP_REJECTION")
+                                or setup_u == "FAILED_AUCTION_REVERSAL"
+                            )
                             and micro_bias_v == "BEARISH"
                             and micro_align_v >= 68.0
                         )
@@ -645,7 +667,11 @@ class LLMClient:
                     and (
                         rev_det_v == "BULLISH_BOTTOM_REVERSAL"
                         or (
-                            (setup_u.startswith("REVERSAL_") or setup_u.startswith("SCALP_BOUNCE"))
+                            (
+                                setup_u.startswith("REVERSAL_")
+                                or setup_u.startswith("SCALP_BOUNCE")
+                                or setup_u == "FAILED_AUCTION_REVERSAL"
+                            )
                             and micro_bias_v == "BULLISH"
                             and micro_align_v >= 68.0
                         )

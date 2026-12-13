@@ -1,19 +1,17 @@
 """
 JINI Institutional Deterministic Quant Alpha & Multi-Playbook Signal Engine.
 Runs in < 2ms per tick on live 32-dimension state to evaluate:
-  1. Real-Time Microstructure & Orderflow Score (5m/15m horizon, immune to yesterday-close anchoring)
-  2. Institutional Reversal Detection (SMT BankNifty divergence, RSI divergence, CHoCH, EMA9 break, 15m OI shift)
-  3. Pullback-to-Value Entry Geometry (avoids chasing vertical peaks far from EMA9)
-  4. Four Explicit Institutional Playbooks:
-       - PULLBACK_TREND_CONTINUATION
-       - ORB_MOMENTUM_BREAKOUT
+  1. Continuous Intraday Auction Regime (`TREND_UP`, `TREND_DOWN`, `BALANCE_ROTATION`, `EXPIRY_PIN`)
+  2. Real-Time Microstructure & Orderflow Score (5m/15m horizon + normalized CVD z-score)
+  3. Strict Failed-Auction Top/Bottom Reversal Detector (anti-countertrend locked during strong trends)
+  4. High-PF Playbooks:
+       - NARROW_ORB_TREND_DAY (validated NIFTY breakout)
+       - TREND_PULLBACK_TO_VALUE
+       - CONSOLIDATION_EXPANSION_BREAKOUT
+       - VWAP_ACCEPTANCE_TREND_DRIVE
        - SQUEEZE_WRITER_UNWIND
-       - REVERSAL_EXHAUSTION_FADE
-       - VWAP_RECLAIM_BREAKDOWN
+       - FAILED_AUCTION_REVERSAL
        - NO_EDGE_WAIT
-  5. NARROW_ORB_TREND_DAY (NIFTY only, see orb_trend_day.py) — the only playbook flagged
-     `validated_playbook`. It trades by itself only with ORB_AUTO_EXECUTE; otherwise every playbook
-     trades only as an AI entry (AI_TRADING_ENABLED, 90%+ entry confidence).
 """
 
 from __future__ import annotations
@@ -71,12 +69,18 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     bounce_day_lo = float(st.get("bounce_from_day_low_pts") or 0.0)
     late_call_chase = bool(st.get("late_call_chase", False))
     late_put_chase = bool(st.get("late_put_chase", False))
+    or_width_pts = float(st.get("or_width_pts") or 0.0)
+    consol_breakout = str(st.get("consolidation_breakout") or "").upper()
+    pullback_curl = str(st.get("pullback_curl_signal") or "").upper()
+    has_live_5m_curl = int(st.get("bars_5m_count") or 0) >= 12 and ("pullback_curl_signal" in st)
     dist_ema9_atr = round(ema9_dist_f / max(1.0, atr_5m), 2) if ema9 is not None else 0.0
 
-    # Orderflow (prefer 3m smoothed CVD when present to avoid coarse REST single-tick inversion)
+    # Orderflow (prefer 3m/5m smoothed CVD & normalized z-score when present to resist single-tick noise)
     dcvd_1m = int(of.get("delta_banknifty_cvd_1m" if is_bn else "delta_nifty_cvd_1m") or 0)
     dcvd_3m = of.get("delta_banknifty_cvd_3m" if is_bn else "delta_nifty_cvd_3m")
     dcvd_5m = of.get("delta_banknifty_cvd_5m" if is_bn else "delta_nifty_cvd_5m")
+    cvd_z_key = "banknifty_cvd_zscore" if is_bn else "nifty_cvd_zscore"
+    cvd_z = float(of.get(cvd_z_key) or 0.0) if (cvd_z_key in of and of.get(cvd_z_key) is not None) else None
     has_cvd = ("delta_banknifty_cvd_1m" if is_bn else "delta_nifty_cvd_1m") in of
     eff_cvd = dcvd_1m
     if dcvd_3m is not None:
@@ -313,8 +317,35 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             bull_rev_score += 12
             bull_rev_reasons.append("VAL_80PCT_REJECT")
 
+    bear_rev_confirm_sigs = sum(
+        [
+            smt_div == "BEARISH_SMT_DIVERGENCE",
+            rsi_div == "BEARISH_DIV",
+            l2_abs_sig == "BEARISH_ABSORPTION" and l2_abs_str >= 60,
+            va_state == "VAH_REJECTION",
+            dist_vwap <= -5.0 * sc,
+            ce_shift_15m >= 1_500_000 or oi_unwind == "PUT_WRITERS_UNWINDING",
+            mom5 <= -20.0 * sc and hw_mom_15m <= -0.10,
+        ]
+    )
+    bull_rev_confirm_sigs = sum(
+        [
+            smt_div == "BULLISH_SMT_DIVERGENCE",
+            rsi_div == "BULLISH_DIV",
+            l2_abs_sig == "BULLISH_ABSORPTION" and l2_abs_str >= 60,
+            va_state == "VAL_REJECTION",
+            dist_vwap >= 5.0 * sc,
+            pe_shift_15m >= 1_500_000 or oi_unwind == "CALL_WRITERS_UNWINDING",
+            mom5 >= 20.0 * sc and hw_mom_15m >= 0.10,
+        ]
+    )
+
+    # Require genuine structural failure (>=28pt swing drop + >=78 score + >=2 failure confirmations),
+    # eliminating shallow -22pt pullback bottom shorts inside trending sessions!
     bear_rev_valid = (
-        bear_rev_score >= 72
+        bear_rev_score >= 78
+        and bear_rev_confirm_sigs >= 2
+        and drop_30m >= 28.0 * sc
         and (ema9 is None or ema9_dist_f <= -3.0 * sc)
         and mom5 <= -11.0 * sc
         and mom15 <= -16.0 * sc
@@ -322,7 +353,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         and drop_day_hi <= 135.0 * sc
     )
     bull_rev_valid = (
-        bull_rev_score >= 72
+        bull_rev_score >= 78
+        and bull_rev_confirm_sigs >= 2
+        and bounce_30m >= 28.0 * sc
         and (ema9 is None or ema9_dist_f >= 3.0 * sc)
         and mom5 >= 11.0 * sc
         and mom15 >= 16.0 * sc
@@ -361,7 +394,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         except Exception:
             mins_since_open = None
     in_initial_balance = mins_since_open is not None and 0 <= int(mins_since_open) < 30
+    in_lunch_chop = mins_since_open is not None and 115 <= int(mins_since_open) < 160
     in_afternoon_window = mins_since_open is not None and int(mins_since_open) >= 255
+    in_late_chop = mins_since_open is not None and int(mins_since_open) >= 280
     in_pre_embargo_tail = mins_since_open is not None and int(mins_since_open) >= 340
     bn_m5_val = float(bn_st.get("momentum_5m_pts") or 0.0) if bn_st else 0.0
     bn_m15_val = float(bn_st.get("momentum_15m_pts") or 0.0) if bn_st else 0.0
@@ -403,6 +438,46 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         and abs(mom5) < 25.0 * sc
     )
 
+    # Continuous Intraday Auction Regime Classifier
+    if true_pin_trap:
+        intraday_regime = "EXPIRY_PIN"
+    elif (
+        dist_vwap >= 8.0 * sc
+        and (ema_cross == "BULLISH" or ema9_dist_f >= 2.0 * sc)
+        and mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH", "COMPRESSION")
+        and (mom15 >= 10.0 * sc or va_state == "ABOVE_VALUE_AREA")
+    ):
+        intraday_regime = "TREND_UP"
+    elif (
+        dist_vwap <= -8.0 * sc
+        and (ema_cross == "BEARISH" or ema9_dist_f <= -2.0 * sc)
+        and mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH", "COMPRESSION")
+        and (mom15 <= -10.0 * sc or va_state == "BELOW_VALUE_AREA")
+    ):
+        intraday_regime = "TREND_DOWN"
+    else:
+        intraday_regime = "BALANCE_ROTATION"
+
+    # Normalized multi-signal flow acceptance so isolated 1m quote noise doesn't blind trend playbooks
+    bull_flow_ok = (not has_cvd) or eff_cvd >= 1200 or (
+        eff_cvd >= 0
+        and (cvd_z is None or cvd_z >= 0.20)
+        and hw_mom_15m >= 0.10
+        and (bn_aligned_bull or oi_dir > 0)
+    )
+    bear_flow_ok = (not has_cvd) or eff_cvd <= -1200 or (
+        eff_cvd <= 0
+        and (cvd_z is None or cvd_z <= -0.20)
+        and hw_mom_15m <= -0.10
+        and (bn_aligned_bear or oi_dir < 0)
+    )
+    post_ib_wide_or = (not in_initial_balance) and or_width_pts >= (85.0 * sc)
+
+    # Anti-countertrend lock: during active trend above/below VWAP + EMA21, only trigger Failed Auction reversals
+    # with overwhelming structural failure (score >= 86) or when VWAP/VAH failure is explicit
+    bear_trend_lock_ok = (intraday_regime != "TREND_UP") or (bear_rev_score >= 86 and bear_rev_confirm_sigs >= 3) or dist_vwap <= -2.0 * sc
+    bull_trend_lock_ok = (intraday_regime != "TREND_DOWN") or (bull_rev_score >= 86 and bull_rev_confirm_sigs >= 3) or dist_vwap >= 2.0 * sc
+
     playbook = "NO_EDGE_WAIT"
     rec_action = "OBSERVE"
     rec_dir = "NEUTRAL"
@@ -427,14 +502,14 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             f"ORB15_NARROW(w={orb_doc.get('or_width')}<=p40 {orb_doc.get('width_threshold')}, "
             f"break {orb_doc.get('breakout_time')}, stop {orb_doc.get('index_stop')})"
         )
-    elif reversal_detected == "BEARISH_TOP_REVERSAL" and not_chasing_put and not in_initial_balance:
-        playbook = "REVERSAL_EXHAUSTION_FADE"
+    elif reversal_detected == "BEARISH_TOP_REVERSAL" and bear_trend_lock_ok and not_chasing_put and not in_initial_balance:
+        playbook = "FAILED_AUCTION_REVERSAL"
         rec_action = "ENTER_PUT"
         rec_dir = "BEARISH"
         sig_conf = min(96, max(90, int(74 + reversal_score * 0.22)))
         is_reversal_play = True
-    elif reversal_detected == "BULLISH_BOTTOM_REVERSAL" and not_chasing_call and not in_initial_balance:
-        playbook = "REVERSAL_EXHAUSTION_FADE"
+    elif reversal_detected == "BULLISH_BOTTOM_REVERSAL" and bull_trend_lock_ok and not_chasing_call and not in_initial_balance:
+        playbook = "FAILED_AUCTION_REVERSAL"
         rec_action = "ENTER_CALL"
         rec_dir = "BULLISH"
         sig_conf = min(96, max(90, int(74 + reversal_score * 0.22)))
@@ -443,10 +518,10 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         # Playbook 1: Verified Writer-Unwind Squeeze
         if (
             oi_unwind == "CALL_WRITERS_UNWINDING"
-            and orb_state == "ABOVE_ORB_HIGH"
-            and 10.0 * sc <= mom5 < 52.0 * sc
+            and (orb_state == "ABOVE_ORB_HIGH" or dist_vwap >= 18.0 * sc)
+            and 9.0 * sc <= mom5 < 52.0 * sc
             and mom15 >= 15.0 * sc
-            and (not has_cvd or eff_cvd >= 3500)
+            and bull_flow_ok
             and not late_call_chase
             and seller_trap in ("LOW", "NONE", "")
         ):
@@ -456,10 +531,10 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             sig_conf = 95
         elif (
             oi_unwind == "PUT_WRITERS_UNWINDING"
-            and orb_state == "BELOW_ORB_LOW"
-            and -52.0 * sc < mom5 <= -10.0 * sc
+            and (orb_state == "BELOW_ORB_LOW" or dist_vwap <= -18.0 * sc)
+            and -52.0 * sc < mom5 <= -9.0 * sc
             and mom15 <= -15.0 * sc
-            and (not has_cvd or eff_cvd <= -3500)
+            and bear_flow_ok
             and not late_put_chase
             and seller_trap in ("LOW", "NONE", "")
         ):
@@ -468,102 +543,145 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             rec_dir = "BEARISH"
             sig_conf = 95
 
-        # Playbook 2: Pullback Trend Continuation (Highest R:R — enters near EMA9/VWAP, NOT at vertical peaks!)
-        # Note: Once price decisively crosses VWAP with aligned EMA9/21 + swing structure, stale morning ORB extremes are superseded!
+        # Playbook 2: Trend Pullback to Value (High R:R 5m EMA9 pullback curl -> reclaim prior 5m swing bar)
+        # When full 5m bar history is active (has_live_5m_curl), require confirmed pullback curl trigger
+        # so entries fire strictly on the upward/downward curl rather than catching mid-pullback falling knives!
         elif (
             micro_bias == "BULLISH"
-            and micro_alignment_pct >= (82.0 if in_initial_balance else 76.0)
-            and micro_score >= (62.0 if in_initial_balance else 48.0)
+            and micro_alignment_pct >= (78.0 if in_initial_balance else 72.0)
+            and micro_score >= (55.0 if in_initial_balance else 42.0)
             and ema_cross == "BULLISH"
-            and dist_vwap >= 6.0 * sc
-            and (
-                orb_state == "ABOVE_ORB_HIGH"
-                or (dist_vwap >= 12.0 * sc and mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH") and not in_initial_balance)
-            )
-            and (-0.25 <= dist_ema9_atr <= 1.45)
-            and (12.0 if in_initial_balance else 7.0) * sc <= mom5 < 42.0 * sc
-            and mom15 >= (26.0 if (in_initial_balance or in_afternoon_window) else 16.0) * sc
+            and dist_vwap >= max(5.0 * sc, atr_5m * 0.25)
+            and (not has_live_5m_curl or pullback_curl == "BULLISH_PULLBACK_CURL")
+            and orb_state == "ABOVE_ORB_HIGH"
+            and (-0.50 <= dist_ema9_atr <= 1.45)
+            and (10.0 if in_initial_balance else 5.0) * sc <= mom5 < 42.0 * sc
+            and mom15 >= (20.0 if in_initial_balance else 12.0) * sc
             and (not in_initial_balance or bn_aligned_bull)
-            and (not in_afternoon_window or bn_aligned_bull or mom15 >= 28.0 * sc)
-            and (adx_f >= 18.0 or mkt_struct == "HH_HL_UPTREND")
-            and (not has_cvd or eff_cvd >= 1800)
-            and rsi_f < 76.0
+            and (not in_lunch_chop or (adx_f >= 23.0 and mom15 >= 18.0 * sc))
+            and (not in_afternoon_window or bn_aligned_bull or mom15 >= 24.0 * sc)
+            and (not in_late_chop or (bn_aligned_bull and adx_f >= 25.0 and mom15 >= 28.0 * sc))
+            and (adx_f >= 16.5 or mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH"))
+            and bull_flow_ok
+            and (rsi_f < 84.0 or dist_ema9_atr <= 1.10)
             and not_chasing_call
             and not top_trap_active
             and seller_trap != "HIGH_CALL_WRITER_CAP"
         ):
-            playbook = "PULLBACK_TREND_CONTINUATION"
+            playbook = "TREND_PULLBACK_TO_VALUE"
             rec_action = "ENTER_CALL"
             rec_dir = "BULLISH"
-            sig_conf = min(96, max(91, int(78 + (micro_score * 0.20))))
+            sig_conf = min(96, max(92 if pullback_curl == "BULLISH_PULLBACK_CURL" else 91, int(80 + (micro_score * 0.19))))
         elif (
             micro_bias == "BEARISH"
-            and micro_alignment_pct >= (82.0 if in_initial_balance else 76.0)
-            and micro_score <= (-62.0 if in_initial_balance else -48.0)
+            and micro_alignment_pct >= (78.0 if in_initial_balance else 72.0)
+            and micro_score <= (-55.0 if in_initial_balance else -42.0)
             and ema_cross == "BEARISH"
-            and dist_vwap <= -6.0 * sc
-            and (
-                orb_state == "BELOW_ORB_LOW"
-                or (dist_vwap <= -12.0 * sc and mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH") and not in_initial_balance)
-            )
-            and (-1.45 <= dist_ema9_atr <= 0.25)
-            and -42.0 * sc < mom5 <= -(12.0 if in_initial_balance else 7.0) * sc
-            and mom15 <= -(26.0 if (in_initial_balance or in_afternoon_window) else 16.0) * sc
+            and dist_vwap <= -max(5.0 * sc, atr_5m * 0.25)
+            and (not has_live_5m_curl or pullback_curl == "BEARISH_PULLBACK_CURL")
+            and orb_state == "BELOW_ORB_LOW"
+            and (-1.45 <= dist_ema9_atr <= 0.50)
+            and -42.0 * sc < mom5 <= -(10.0 if in_initial_balance else 5.0) * sc
+            and mom15 <= -(20.0 if in_initial_balance else 12.0) * sc
             and (not in_initial_balance or bn_aligned_bear)
-            and (not in_afternoon_window or bn_aligned_bear or mom15 <= -28.0 * sc)
-            and (adx_f >= 18.0 or mkt_struct == "LH_LL_DOWNTREND")
-            and (not has_cvd or eff_cvd <= -1800)
-            and rsi_f > 24.0
+            and (not in_lunch_chop or (adx_f >= 23.0 and mom15 <= -18.0 * sc))
+            and (not in_afternoon_window or bn_aligned_bear or mom15 <= -24.0 * sc)
+            and (not in_late_chop or (bn_aligned_bear and adx_f >= 25.0 and mom15 <= -28.0 * sc))
+            and (adx_f >= 16.5 or mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH"))
+            and bear_flow_ok
+            and (rsi_f > 16.0 or dist_ema9_atr >= -1.10)
             and not_chasing_put
             and not bottom_trap_active
             and seller_trap != "HIGH_PUT_WRITER_FLOOR"
         ):
-            playbook = "PULLBACK_TREND_CONTINUATION"
+            playbook = "TREND_PULLBACK_TO_VALUE"
             rec_action = "ENTER_PUT"
             rec_dir = "BEARISH"
-            sig_conf = min(96, max(91, int(78 + (abs(micro_score) * 0.20))))
+            sig_conf = min(96, max(92 if pullback_curl == "BEARISH_PULLBACK_CURL" else 91, int(80 + (abs(micro_score) * 0.19))))
 
-        # Playbook 3: VWAP Reclaim / Breakdown (Structural acceptance across fair value — requires EMA or structure alignment!)
+        # Playbook 3: Post-10:15 Consolidation Expansion Breakout (strict ADX>=20 + momentum acceptance)
         elif (
             not in_initial_balance
+            and adx_f >= 20.0
             and micro_bias == "BULLISH"
             and micro_alignment_pct >= 78.0
             and micro_score >= 52.0
-            and (ema_cross == "BULLISH" or mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH"))
-            and 6.0 * sc <= dist_vwap <= 45.0 * sc
-            and ema9 is not None and ema9_dist_f >= 2.5 * sc
-            and 10.0 * sc <= mom5 < 44.0 * sc
-            and mom15 >= (26.0 if in_afternoon_window else 22.0) * sc
-            and (not in_afternoon_window or bn_aligned_bull)
-            and (not has_cvd or eff_cvd >= 2200)
-            and orb_state != "INSIDE_ORB"
+            and (consol_breakout == "BULLISH_CONSOL_BREAKOUT" and orb_state == "ABOVE_ORB_HIGH")
+            and dist_vwap >= 10.0 * sc
+            and mom5 >= 10.0 * sc
+            and mom15 >= 20.0 * sc
+            and ema9 is not None and ema9_dist_f >= 3.0 * sc and ema_cross == "BULLISH"
+            and bull_flow_ok
             and not_chasing_call
             and not top_trap_active
         ):
-            playbook = "VWAP_RECLAIM_BREAKDOWN"
+            playbook = "CONSOLIDATION_EXPANSION_BREAKOUT"
             rec_action = "ENTER_CALL"
             rec_dir = "BULLISH"
-            sig_conf = min(95, max(91, int(77 + micro_score * 0.20)))
+            sig_conf = min(96, max(91, int(78 + micro_score * 0.20)))
         elif (
             not in_initial_balance
+            and adx_f >= 20.0
             and micro_bias == "BEARISH"
             and micro_alignment_pct >= 78.0
             and micro_score <= -52.0
-            and (ema_cross == "BEARISH" or mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH"))
-            and -45.0 * sc <= dist_vwap <= -6.0 * sc
-            and ema9 is not None and ema9_dist_f <= -2.5 * sc
-            and -44.0 * sc < mom5 <= -10.0 * sc
-            and mom15 <= -(26.0 if in_afternoon_window else 22.0) * sc
-            and (not in_afternoon_window or bn_aligned_bear)
-            and (not has_cvd or eff_cvd <= -2200)
-            and orb_state != "INSIDE_ORB"
+            and (consol_breakout == "BEARISH_CONSOL_BREAKOUT" and orb_state == "BELOW_ORB_LOW")
+            and dist_vwap <= -10.0 * sc
+            and mom5 <= -10.0 * sc
+            and mom15 <= -20.0 * sc
+            and ema9 is not None and ema9_dist_f <= -3.0 * sc and ema_cross == "BEARISH"
+            and bear_flow_ok
             and not_chasing_put
             and not bottom_trap_active
         ):
-            playbook = "VWAP_RECLAIM_BREAKDOWN"
+            playbook = "CONSOLIDATION_EXPANSION_BREAKOUT"
             rec_action = "ENTER_PUT"
             rec_dir = "BEARISH"
-            sig_conf = min(95, max(91, int(77 + abs(micro_score) * 0.20)))
+            sig_conf = min(96, max(91, int(78 + abs(micro_score) * 0.20)))
+
+        # Playbook 4: VWAP Acceptance Trend Drive (requires strong ADX>=21 + EMA cross + clean ORB/broad confirmation)
+        elif (
+            not in_initial_balance
+            and adx_f >= 21.0
+            and micro_bias == "BULLISH"
+            and micro_alignment_pct >= 78.0
+            and micro_score >= 54.0
+            and ema_cross == "BULLISH" and mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH")
+            and 10.0 * sc <= dist_vwap <= 70.0 * sc
+            and ema9 is not None and ema9_dist_f >= 3.0 * sc
+            and 10.0 * sc <= mom5 < 42.0 * sc
+            and mom15 >= 22.0 * sc
+            and (bn_aligned_bull or hw_mom_15m >= 0.14)
+            and bull_flow_ok
+            and orb_state == "ABOVE_ORB_HIGH"
+            and not_chasing_call
+            and not top_trap_active
+        ):
+            playbook = "VWAP_ACCEPTANCE_TREND_DRIVE"
+            rec_action = "ENTER_CALL"
+            rec_dir = "BULLISH"
+            sig_conf = min(95, max(91, int(78 + micro_score * 0.20)))
+        elif (
+            not in_initial_balance
+            and adx_f >= 21.0
+            and micro_bias == "BEARISH"
+            and micro_alignment_pct >= 78.0
+            and micro_score <= -54.0
+            and ema_cross == "BEARISH" and mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH")
+            and -70.0 * sc <= dist_vwap <= -10.0 * sc
+            and ema9 is not None and ema9_dist_f <= -3.0 * sc
+            and -42.0 * sc < mom5 <= -10.0 * sc
+            and mom15 <= -22.0 * sc
+            and (bn_aligned_bear or hw_mom_15m <= -0.14)
+            and bear_flow_ok
+            and orb_state == "BELOW_ORB_LOW"
+            and not_chasing_put
+            and not bottom_trap_active
+        ):
+            playbook = "VWAP_ACCEPTANCE_TREND_DRIVE"
+            rec_action = "ENTER_PUT"
+            rec_dir = "BEARISH"
+            sig_conf = min(95, max(91, int(78 + abs(micro_score) * 0.20)))
 
     # Validated playbooks keep their tested rule unchanged; bonuses and VIX vetoes apply to the rest
     if not validated_playbook:
@@ -594,8 +712,18 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             sig_conf = 0
             evidence.append("VIX_PANIC_SPIKE_BLOCK")
 
+    suggested_idx_stop = None
+    if not validated_playbook:
+        if rec_action == "ENTER_CALL" and st.get("suggested_idx_stop_call"):
+            suggested_idx_stop = float(st["suggested_idx_stop_call"])
+        elif rec_action == "ENTER_PUT" and st.get("suggested_idx_stop_put"):
+            suggested_idx_stop = float(st["suggested_idx_stop_put"])
+
     return {
         "index": index_key,
+        "intraday_regime": intraday_regime,
+        "or_width_pts": or_width_pts,
+        "suggested_index_stop": suggested_idx_stop,
         "micro_bias": micro_bias,
         "micro_score": micro_score,
         "micro_alignment_pct": micro_alignment_pct,

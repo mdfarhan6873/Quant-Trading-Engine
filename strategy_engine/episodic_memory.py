@@ -693,6 +693,19 @@ class QuantEpisodicMemoryRAG:
         and tags explicit CALL vs PUT direction so opposite reversals stay isolated.
         """
         try:
+            # Do not contaminate future Quant RAG similarity with short (<45s) churn/confidence-panic artifacts
+            les_low = str(lesson or "").lower()
+            if (
+                hold_seconds > 0
+                and hold_seconds < 45.0
+                and pnl < 0
+                and ("confidence" in les_low or "cost-lock" in les_low or "churn" in les_low)
+            ):
+                logger.info(
+                    f"Skipping poisoned <45s churn loss from Quant RAG memory (hold={hold_seconds:.1f}s, PnL=₹{pnl:+.2f})."
+                )
+                return
+
             is_entry_vec = 0
             if isinstance(entry_vector, (list, tuple)) and len(entry_vector) == 12:
                 vector = np.array(entry_vector, dtype=float)
