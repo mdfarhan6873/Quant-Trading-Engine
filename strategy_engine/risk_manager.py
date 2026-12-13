@@ -687,7 +687,7 @@ class RiskManager:
             broker_pos = await self.groww_router.get_positions(segment="FNO")
             if broker_pos is None:
                 logger.error("Groww positions unavailable: engine LIVE positions were not squared off.")
-            for sym_k, bpos in (broker_pos or {}).items():
+            for sym_k, bpos in sorted((broker_pos or {}).items(), key=lambda kv: 0 if int((kv[1] or {}).get("net_qty") or 0) < 0 else 1):
                 broker_sym = str(bpos.get("broker_symbol") or "")
                 if int(bpos.get("net_qty") or 0) != 0 and self._is_owned_live(owned, sym_k, broker_sym):
                     await self.groww_router.close_position(broker_sym or sym_k)
@@ -1264,9 +1264,45 @@ class RiskManager:
             await self.sync_execution_state()
             return True
 
-        is_entry = raw_action in ["BUY", "ENTER_CALL", "ENTER_PUT"]
-        is_exit = raw_action in ["SELL", "EXIT", "REDUCE"]
-        action = "BUY" if is_entry else "SELL" if is_exit else "HOLD"
+        if raw_action == "CLOSE_SPREAD":
+            short_sym = str(decision.get("symbol") or "").upper()
+            wing_sym = str(decision.get("hedge_symbol") or decision.get("long_hedge_symbol") or "").upper()
+            sp_qty = int(decision.get("qty") or 65)
+            pos_key_sp = self._positions_redis_key()
+            pos_now = await redis_db.get_json(pos_key_sp) or {}
+            if not wing_sym and short_sym in pos_now:
+                wing_sym = str((pos_now.get(short_sym) or {}).get("paired_symbol") or "").upper()
+            if self.mode == "PAPER":
+                cl_res = await self.paper_trader.close_hedged_credit_spread(short_sym, wing_sym, sp_qty)
+            elif self.groww_router:
+                cl_res = await self.groww_router.close_hedged_credit_spread(short_sym, wing_sym, sp_qty, product="MIS")
+            else:
+                cl_res = {"ok": False, "error": "NO_BROKER_ROUTER"}
+            if cl_res.get("ok"):
+                if self.mode == "LIVE":
+                    live_doc = await redis_db.get_json("LIVE_POSITIONS") or {}
+                    live_doc.pop(short_sym, None)
+                    live_doc.pop(wing_sym, None)
+                    self._recent_local_exits[short_sym] = time.time()
+                    self._recent_local_exits[wing_sym] = time.time()
+                    await redis_db.set_json("LIVE_POSITIONS", live_doc)
+                sp_pnl = float(cl_res.get("total_pnl") or 0.0)
+                self.daily_pnl = round(self.daily_pnl + sp_pnl, 2)
+                self.last_trade_closed_time = time.time()
+                if sp_pnl < 0:
+                    self.consecutive_losses += 1
+                elif sp_pnl > 0:
+                    self.consecutive_losses = 0
+                risk_controls["execution_authorized"] = True
+                await self.sync_execution_state()
+                return True
+            risk_controls["execution_authorized"] = False
+            return False
+
+        is_short_spread_entry = raw_action in ["SELL_CALL", "SELL_PUT", "SELL_TO_OPEN", "CREDIT_SPREAD", "IRON_CONDOR"] or bool(decision.get("is_short_entry"))
+        is_entry = raw_action in ["BUY", "ENTER_CALL", "ENTER_PUT"] or is_short_spread_entry
+        is_exit = (raw_action in ["SELL", "EXIT", "REDUCE"]) and not is_short_spread_entry
+        action = "BUY" if raw_action in ["BUY", "ENTER_CALL", "ENTER_PUT"] else "SELL_SPREAD" if is_short_spread_entry else "SELL" if is_exit else "HOLD"
 
         def _deny(code: str, msg: str, result: bool = True) -> bool:
             if code not in block_reasons:
@@ -1406,6 +1442,106 @@ class RiskManager:
         elif symbol:
             lot_raw = await redis_db.redis.get("SYSTEM:LOT:NIFTY")
             base_lot = int(lot_raw) if lot_raw else 65
+
+        if is_short_spread_entry:
+            # 'One Trade At A Time' applies cleanly to both 1 single option AND 1 paired spread strategy
+            if any(abs(int(p.get("net_qty", 0) or 0)) > 0 for p in current_positions.values()):
+                await self.sync_execution_state()
+                return _deny(
+                    "OPEN_POSITION_ACTIVE",
+                    "Trade Blocked: Open position active ('One Trade At A Time' rule).",
+                )
+            # Defined-Risk Option Selling Shield:
+            # 1) Never allows unhedged/naked option selling anywhere in PAPER or LIVE.
+            # 2) Disabled by default (OPTION_SELLING_ENABLED=false) until live VRP/OI edge & capital >= SPREAD_MIN_CAPITAL.
+            if not bool(getattr(settings, "OPTION_SELLING_ENABLED", False)):
+                await self.sync_execution_state()
+                return _deny(
+                    "OPTION_SELLING_DISABLED",
+                    "Hedge Shield: Option selling is disabled (OPTION_SELLING_ENABLED=false) to protect capital.",
+                )
+            hedge_sym = str(decision.get("hedge_symbol") or decision.get("long_hedge_symbol") or "").strip().upper()
+            l_idx, l_k, l_side = self.paper_trader._parse_opt_contract(hedge_sym)
+            s_idx, s_k, s_side = self.paper_trader._parse_opt_contract(symbol)
+            max_wing = int(getattr(settings, "SPREAD_MAX_WING_WIDTH", 200) or 200)
+            wing_cap = max_wing * 2 if s_idx == "BANKNIFTY" else max_wing
+            wing_w = abs(s_k - l_k)
+            valid_spread_hedge = (
+                bool(hedge_sym)
+                and l_idx == s_idx
+                and l_side == s_side
+                and l_side in ("CE", "PE")
+                and 0 < wing_w <= wing_cap
+                and ((s_side == "PE" and l_k < s_k) or (s_side == "CE" and l_k > s_k))
+            )
+            if not valid_spread_hedge:
+                await self.sync_execution_state()
+                return _deny(
+                    "NAKED_OPTION_SELL_FORBIDDEN",
+                    f"Hedge Shield: Refusing short leg {symbol} without valid OTM protective wing ({hedge_sym or 'MISSING'} <= {wing_cap}pts).",
+                )
+            avail_cap_sp = await self._get_available_capital()
+            min_sp_cap = float(getattr(settings, "SPREAD_MIN_CAPITAL", 75000.0) or 75000.0)
+            if avail_cap_sp < min_sp_cap:
+                await self.sync_execution_state()
+                return _deny(
+                    "SPREAD_CAPITAL_INSUFFICIENT",
+                    f"Hedge Shield: Available capital ₹{avail_cap_sp:.0f} < required ₹{min_sp_cap:.0f} for defined-risk spreads.",
+                )
+            est_credit = max(0.0, float(decision.get("net_credit_pts") or 0.0))
+            worst_wing_loss = round(max(0.0, (wing_w - est_credit)) * base_lot, 2)
+            max_sp_loss_inr = float(getattr(settings, "SPREAD_MAX_LOSS_INR", 1800.0) or 1800.0)
+            if worst_wing_loss > (max_sp_loss_inr * 6.0) and est_credit <= 0:
+                await self.sync_execution_state()
+                return _deny(
+                    "SPREAD_UNVALIDATED_RISK",
+                    f"Hedge Shield: Spread {symbol}/{hedge_sym} missing validated credit & risk budget.",
+                )
+            await self._update_pnl_state()
+            if self.is_halted or not await self._check_circuit_breakers():
+                return _deny("RISK_HALTED", "Kill switch or circuit breaker active; blocking spread entry.")
+            # All spread gates passed -> route strictly via HEDGE-FIRST atomic execution (wing bought FIRST!)
+            spread_qty = base_lot
+            if self.mode == "LIVE" and self.groww_router and hasattr(self.groww_router, "get_basket_margin"):
+                bm = await self.groww_router.get_basket_margin(
+                    [{"symbol": hedge_sym, "qty": spread_qty, "side": "BUY"}, {"symbol": symbol, "qty": spread_qty, "side": "SELL"}],
+                    product="MIS",
+                )
+                req_m = float(bm.get("total_requirement") or bm.get("net_margin_required") or bm.get("margin_required") or 0.0)
+                if req_m > 0 and req_m > (avail_cap_sp * 0.85):
+                    return _deny("SPREAD_MARGIN_EXCEEDED", f"Hedge Shield: Basket margin ₹{req_m:.0f} > 85% of ₹{avail_cap_sp:.0f}.")
+            if self.mode == "PAPER":
+                sp_res = await self.paper_trader.place_hedged_credit_spread(
+                    hedge_sym, symbol, spread_qty, max_wing_width=max_wing, max_loss_inr=max_sp_loss_inr
+                )
+            elif self.groww_router:
+                sp_res = await self.groww_router.place_hedged_credit_spread(hedge_sym, symbol, spread_qty, product="MIS", max_wing_width=max_wing)
+            else:
+                sp_res = {"ok": False, "error": "NO_BROKER_ROUTER"}
+            if not sp_res.get("ok"):
+                return _deny(f"SPREAD_EXEC_ABORTED:{sp_res.get('error', 'FAILED')}", f"Hedge-first spread execution aborted safely: {sp_res}")
+            if self.mode == "LIVE":
+                await self._claim_live_symbol(hedge_sym)
+                await self._claim_live_symbol(symbol)
+                live_doc = await redis_db.get_json("LIVE_POSITIONS") or {}
+                pair_id_live = f"SPREAD_{int(time.time())}"
+                live_doc[hedge_sym] = {
+                    "symbol": hedge_sym, "net_qty": spread_qty, "avg_price": float(sp_res.get("long_fill") or 0.0),
+                    "entry_time": time.time(), "product": "MIS", "spread_pair_id": pair_id_live,
+                    "spread_role": "HEDGE_WING", "paired_symbol": symbol, "spread_max_loss_inr": max_sp_loss_inr,
+                }
+                live_doc[symbol] = {
+                    "symbol": symbol, "net_qty": -spread_qty, "avg_price": float(sp_res.get("short_fill") or 0.0),
+                    "entry_time": time.time(), "product": "MIS", "spread_pair_id": pair_id_live,
+                    "spread_role": "SHORT_LEG", "paired_symbol": hedge_sym, "spread_max_loss_inr": max_sp_loss_inr,
+                }
+                await redis_db.set_json("LIVE_POSITIONS", live_doc)
+            risk_controls["execution_authorized"] = True
+            risk_controls["max_lots_permitted"] = 1
+            risk_controls["block_reasons"] = []
+            self.daily_trades_count += 1
+            await self.sync_execution_state()
+            return True
 
         if action == "BUY":
             if any(abs(int(p.get("net_qty", 0) or 0)) > 0 for p in current_positions.values()):
@@ -2525,6 +2661,50 @@ class RiskManager:
                 positions.pop(symbol, None)
                 continue
 
+            spread_role = str(pos.get("spread_role") or "")
+            if spread_role == "HEDGE_WING":
+                # Never liquidate a spread's protective wing independently while its paired short leg is open
+                paired_s = str(pos.get("paired_symbol") or "")
+                if paired_s and int((positions.get(paired_s) or {}).get("net_qty") or 0) < 0:
+                    w_tick = await self.paper_trader.get_live_quote(symbol)
+                    w_ltp = float((w_tick or {}).get("ltp") or pos.get("current_ltp") or pos.get("avg_price") or 0.0)
+                    if w_ltp > 0:
+                        pos["current_ltp"] = w_ltp
+                        pos["unrealized_pnl"] = round((w_ltp - float(pos.get("avg_price") or 0.0)) * qty, 2)
+                    continue
+
+            if spread_role == "SHORT_LEG" and qty < 0:
+                wing_sym = str(pos.get("paired_symbol") or "")
+                wing_pos = positions.get(wing_sym) or {}
+                s_tick = await self.paper_trader.get_live_quote(symbol)
+                w_tick = await self.paper_trader.get_live_quote(wing_sym) if wing_sym else None
+                s_ltp = float((s_tick or {}).get("ltp") or pos.get("current_ltp") or pos.get("avg_price") or 0.0)
+                w_ltp = float((w_tick or {}).get("ltp") or wing_pos.get("current_ltp") or wing_pos.get("avg_price") or 0.0)
+                s_avg = float(pos.get("avg_price") or 0.0)
+                w_avg = float(wing_pos.get("avg_price") or 0.0)
+                s_pnl = (s_avg - s_ltp) * abs(qty) if (s_avg > 0 and s_ltp > 0) else 0.0
+                w_pnl = (w_ltp - w_avg) * abs(int(wing_pos.get("net_qty") or abs(qty))) if (w_avg > 0 and w_ltp > 0) else 0.0
+                combined_sp_pnl = round(s_pnl + w_pnl, 2)
+                if s_ltp > 0:
+                    pos["current_ltp"] = s_ltp
+                    pos["unrealized_pnl"] = round(s_pnl, 2)
+                max_sp_loss = float(pos.get("spread_max_loss_inr") or getattr(settings, "SPREAD_MAX_LOSS_INR", 1800.0) or 1800.0)
+                if (self.enforce_market_hours and s_ctx.get("square_off_window")) or combined_sp_pnl <= -max_sp_loss:
+                    logger.warning(f"HEDGED SPREAD EXIT [{self.mode}] {symbol}/{wing_sym}: net_pnl=₹{combined_sp_pnl:.2f} (limit -₹{max_sp_loss:.0f})")
+                    return {
+                        "action": "CLOSE_SPREAD",
+                        "symbol": symbol,
+                        "hedge_symbol": wing_sym,
+                        "qty": abs(qty),
+                        "confidence": 100,
+                        "reason": (
+                            f"Spread EOD Auto Square-Off ({s_ctx.get('market_time')} IST)"
+                            if s_ctx.get("square_off_window")
+                            else f"Hedged Spread Max Loss Stop Hit (₹{combined_sp_pnl:.0f} <= -₹{max_sp_loss:.0f})"
+                        ),
+                    }
+                continue
+
             side = "SELL" if qty > 0 else "BUY"
             if self.enforce_market_hours and s_ctx.get("square_off_window"):
                 logger.warning(
@@ -2733,6 +2913,13 @@ class RiskManager:
                         lo_s = min(float(pos.get("lowest_spot") or sp_chk), sp_chk)
                         pos["highest_spot"] = hi_s
                         pos["lowest_spot"] = lo_s
+                        be_atr_m = float(getattr(settings, "INDEX_BE_ATR_MULT", 2.8) or 0.0)
+                        if be_atr_m > 0 and sym_u_s.endswith("CE") and (hi_s - e_sp) >= (e_atr * be_atr_m):
+                            struct_idx_stop = max(struct_idx_stop, round(e_sp + 2.0, 2))
+                            pos["structural_index_stop"] = struct_idx_stop
+                        elif be_atr_m > 0 and sym_u_s.endswith("PE") and (e_sp - lo_s) >= (e_atr * be_atr_m):
+                            struct_idx_stop = min(struct_idx_stop, round(e_sp - 2.0, 2))
+                            pos["structural_index_stop"] = struct_idx_stop
                         if sym_u_s.endswith("CE") and (hi_s - e_sp) >= (e_atr * 4.0):
                             struct_idx_stop = max(struct_idx_stop, round(hi_s - (e_atr * 1.6), 2))
                             pos["structural_index_stop"] = struct_idx_stop
@@ -2888,7 +3075,7 @@ class RiskManager:
             if pos_raw:
                 positions = json.loads(pos_raw)
                 self.is_halted = False
-                for symbol, pos in list(positions.items()):
+                for symbol, pos in sorted(positions.items(), key=lambda kv: 0 if int((kv[1] or {}).get("net_qty") or 0) < 0 else 1):
                     qty = int(pos.get("net_qty", 0) or 0)
                     if qty != 0:
                         side = "SELL" if qty > 0 else "BUY"

@@ -78,10 +78,47 @@ class PaperTrader:
                 return legacy_bid
         return ltp
 
-    async def place_order(self, symbol: str, qty: int, side: str, order_type: str = "MKT", price: float = 0.0) -> tuple[Optional[str], float]:
+    @staticmethod
+    def _parse_opt_contract(symbol: str) -> tuple[str, int, str]:
+        """Extracts (underlying, strike, side) from canonical OPT:<IDX>:<STRIKE><CE|PE> symbol."""
+        parts = str(symbol or "").upper().split(":")
+        core = parts[-1]
+        opt_side = "CE" if core.endswith("CE") else "PE" if core.endswith("PE") else ""
+        strike_str = core[:-2] if opt_side else ""
+        idx = parts[1] if len(parts) >= 3 else ("BANKNIFTY" if "BANK" in core else "NIFTY")
+        return idx, (int(strike_str) if strike_str.isdigit() else 0), opt_side
+
+    def _has_matching_long_hedge(self, short_symbol: str, qty: int) -> bool:
+        """Verifies a protective long wing of the same underlying & option type (>= qty) is held in PAPER."""
+        s_idx, s_strike, s_side = self._parse_opt_contract(short_symbol)
+        if not s_side or s_strike <= 0:
+            return False
+        for sym, pos in self.open_positions.items():
+            if sym.upper() == short_symbol.upper():
+                continue
+            nq = int((pos or {}).get("net_qty") or 0)
+            if nq < qty:
+                continue
+            h_idx, h_strike, h_side = self._parse_opt_contract(sym)
+            if h_idx != s_idx or h_side != s_side or h_strike <= 0:
+                continue
+            if (s_side == "PE" and h_strike < s_strike) or (s_side == "CE" and h_strike > s_strike):
+                return True
+        return False
+
+    async def place_order(
+        self,
+        symbol: str,
+        qty: int,
+        side: str,
+        order_type: str = "MKT",
+        price: float = 0.0,
+        allow_hedged_short: bool = False,
+    ) -> tuple[Optional[str], float]:
         """
         Simulates an order execution based on REAL live order book depth.
-        Enforces strict Long-Only Option Buying protection so SELL orders never flip a long position into naked short.
+        Enforces strict Long-Only Option Buying protection unless an equal/greater protective OTM wing
+        is already verified in open positions via `allow_hedged_short=True`.
         Returns (order_id, realized_pnl_for_this_trade).
         """
         tick = await self.get_live_quote(symbol)
@@ -92,7 +129,7 @@ class PaperTrader:
         if not tick:
             existing_pos = self.open_positions.get(symbol) or {}
             fallback_px = float(price or existing_pos.get("current_ltp") or existing_pos.get("avg_price") or 0.0)
-            if side_u == "SELL" and fallback_px > 0:
+            if side_u == "SELL" and fallback_px > 0 and not allow_hedged_short:
                 tick = {"ltp": fallback_px}
             else:
                 logger.error(f"PaperTrade: Cannot execute {symbol}, no live tick available.")
@@ -100,9 +137,10 @@ class PaperTrader:
         if side_u == "SELL":
             existing_qty = int((self.open_positions.get(symbol) or {}).get("net_qty", 0) or 0)
             if existing_qty <= 0:
-                logger.warning(f"PaperTrade Blocked: Cannot SELL {symbol} when position is flat/non-long (net_qty={existing_qty}).")
-                return None, 0.0
-            if qty > existing_qty:
+                if not allow_hedged_short or not self._has_matching_long_hedge(symbol, qty):
+                    logger.warning(f"PaperTrade Blocked: Cannot SELL {symbol} without verified long wing hedge (net_qty={existing_qty}).")
+                    return None, 0.0
+            elif qty > existing_qty:
                 logger.warning(f"PaperTrade Clamped: Reducing SELL {symbol} qty {qty} -> {existing_qty} to avoid accidental short flip.")
                 qty = existing_qty
 
@@ -197,17 +235,94 @@ class PaperTrader:
         await redis_db.set_json("PAPER_POSITIONS", self.open_positions)
         return trade_pnl
         
+    async def place_hedged_credit_spread(
+        self,
+        long_hedge_symbol: str,
+        short_symbol: str,
+        qty: int,
+        max_wing_width: int = 200,
+        max_loss_inr: float = 1800.0,
+    ) -> Dict[str, Any]:
+        """
+        Executes a defined-risk credit spread in Paper mode strictly HEDGE-FIRST:
+        1. Buys protective OTM wing first and verifies fill.
+        2. Only then sells short leg inside `max_wing_width`; rolls back wing on failure.
+        3. Tags both legs as ONE paired spread so RiskManager never stops out the wing alone.
+        """
+        l_idx, l_k, l_side = self._parse_opt_contract(long_hedge_symbol)
+        s_idx, s_k, s_side = self._parse_opt_contract(short_symbol)
+        wing_cap = max_wing_width * 2 if s_idx == "BANKNIFTY" else max_wing_width
+        wing_w = abs(s_k - l_k)
+        valid_wing = (
+            l_idx == s_idx and l_side == s_side and l_side in ("CE", "PE")
+            and 0 < wing_w <= wing_cap
+            and ((s_side == "PE" and l_k < s_k) or (s_side == "CE" and l_k > s_k))
+        )
+        if not valid_wing or qty <= 0:
+            return {"ok": False, "error": "INVALID_SPREAD_GEOMETRY"}
+
+        long_oid, _ = await self.place_order(long_hedge_symbol, qty, "BUY", "MKT")
+        if not long_oid:
+            return {"ok": False, "error": "HEDGE_WING_BUY_FAILED"}
+        long_fill = float((self.open_positions.get(long_hedge_symbol) or {}).get("avg_price") or 0.0)
+
+        short_oid, _ = await self.place_order(short_symbol, qty, "SELL", "MKT", allow_hedged_short=True)
+        if not short_oid:
+            # Atomic rollback: never leave an orphaned leg if short leg fails
+            await self.place_order(long_hedge_symbol, qty, "SELL", "MKT")
+            return {"ok": False, "error": "SHORT_LEG_FAILED_WING_ROLLEDBACK"}
+        short_fill = float((self.open_positions.get(short_symbol) or {}).get("avg_price") or 0.0)
+
+        pair_id = f"SPREAD_{uuid.uuid4().hex[:8].upper()}"
+        if long_hedge_symbol in self.open_positions:
+            self.open_positions[long_hedge_symbol].update({
+                "spread_pair_id": pair_id,
+                "spread_role": "HEDGE_WING",
+                "paired_symbol": short_symbol,
+                "spread_max_loss_inr": float(max_loss_inr),
+            })
+        if short_symbol in self.open_positions:
+            self.open_positions[short_symbol].update({
+                "spread_pair_id": pair_id,
+                "spread_role": "SHORT_LEG",
+                "paired_symbol": long_hedge_symbol,
+                "spread_max_loss_inr": float(max_loss_inr),
+            })
+        await redis_db.set_json("PAPER_POSITIONS", self.open_positions)
+
+        return {
+            "ok": True,
+            "pair_id": pair_id,
+            "long_order_id": long_oid,
+            "short_order_id": short_oid,
+            "long_fill": long_fill,
+            "short_fill": short_fill,
+            "net_credit": round(short_fill - long_fill, 2),
+            "wing_width": wing_w,
+        }
+
+    async def close_hedged_credit_spread(self, short_symbol: str, long_hedge_symbol: str, qty: int) -> Dict[str, Any]:
+        """Closes SHORT leg FIRST, verifies exit, and only then closes protective OTM BUY wing."""
+        buy_oid, pnl_short = await self.place_order(short_symbol, qty, "BUY", "MKT")
+        if not buy_oid:
+            return {"ok": False, "error": "SHORT_COVER_FAILED_KEPT_HEDGE"}
+        sell_oid, pnl_long = await self.place_order(long_hedge_symbol, qty, "SELL", "MKT")
+        return {
+            "ok": bool(sell_oid),
+            "short_close_id": buy_oid,
+            "long_close_id": sell_oid,
+            "total_pnl": round(pnl_short + pnl_long, 2),
+        }
+
     async def close_all_positions(self) -> bool:
-        """Paper Trade Kill Switch"""
-        logger.critical("PAPER KILL SWITCH: Liquidating all open positions at market!")
-        tasks = []
-        for symbol, pos in list(self.open_positions.items()):
-            qty = pos["net_qty"]
-            if qty != 0:
-                side = "SELL" if qty > 0 else "BUY"
-                tasks.append(self.place_order(symbol, abs(qty), side, "MKT"))
-                
-        if tasks:
-            await asyncio.gather(*tasks)
-            logger.critical("Paper Portfolio Liquidated.")
+        """Paper Trade Kill Switch: Closes SHORT legs BEFORE LONG protective wings to stay hedged."""
+        logger.critical("PAPER KILL SWITCH: Liquidating all open positions cleanly (shorts first, then long wings)!")
+        await self.hydrate_from_redis()
+        short_items = [(s, abs(int(p["net_qty"]))) for s, p in list(self.open_positions.items()) if int(p.get("net_qty") or 0) < 0]
+        long_items = [(s, abs(int(p["net_qty"]))) for s, p in list(self.open_positions.items()) if int(p.get("net_qty") or 0) > 0]
+        for sym, q in short_items:
+            await self.place_order(sym, q, "BUY", "MKT")
+        if long_items:
+            await asyncio.gather(*[self.place_order(sym, q, "SELL", "MKT") for sym, q in long_items])
+        logger.critical("Paper Portfolio Liquidated.")
         return True

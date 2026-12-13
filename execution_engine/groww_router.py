@@ -1172,6 +1172,127 @@ class GrowwRouter:
             logger.debug(f"Groww get_order_margin failed: {e}")
             return {}
 
+    async def get_basket_margin(
+        self,
+        legs: List[Dict[str, Any]],
+        product: str = "MIS",
+    ) -> Dict[str, Any]:
+        """Queries POST /v1/margins/detail/orders?segment=FNO across multi-leg hedged baskets."""
+        if not self.session_token or not legs:
+            return {}
+        order_items: List[Dict[str, Any]] = []
+        seg = "FNO"
+        for leg in legs:
+            sym = str(leg.get("symbol") or "")
+            q = int(leg.get("qty") or 0)
+            sd = str(leg.get("side") or "BUY").upper()
+            if not sym or q <= 0:
+                continue
+            meta = await self.resolve_instrument(sym)
+            seg = meta.get("segment", "FNO")
+            order_items.append({
+                "trading_symbol": meta["trading_symbol"],
+                "transaction_type": sd,
+                "quantity": q,
+                "order_type": "MARKET",
+                "product": product if seg == "FNO" else "MIS",
+                "exchange": meta.get("exchange", "NSE"),
+            })
+        if not order_items:
+            return {}
+        resp = await self._request("POST", "/v1/margins/detail/orders", params={"segment": seg}, json_body=order_items)
+        if resp is None or resp.status_code != 200:
+            return {}
+        try:
+            body = resp.json() or {}
+            if str(body.get("status", "")).upper() in self.FAILED_API_STATUSES:
+                return {}
+            pl = body.get("payload") if isinstance(body.get("payload"), dict) else body
+            return pl or {}
+        except Exception as e:
+            logger.debug(f"Groww get_basket_margin failed: {e}")
+            return {}
+
+    @staticmethod
+    def _parse_spread_contract(symbol: str) -> tuple[str, int, str]:
+        parts = str(symbol or "").upper().split(":")
+        core = parts[-1]
+        opt_side = "CE" if core.endswith("CE") else "PE" if core.endswith("PE") else ""
+        strike_str = core[:-2] if opt_side else ""
+        idx = parts[1] if len(parts) >= 3 else ("BANKNIFTY" if "BANK" in core else "NIFTY")
+        return idx, (int(strike_str) if strike_str.isdigit() else 0), opt_side
+
+    async def place_hedged_credit_spread(
+        self,
+        long_hedge_symbol: str,
+        short_symbol: str,
+        qty: int,
+        product: str = "MIS",
+        max_wing_width: int = 200,
+    ) -> Dict[str, Any]:
+        """
+        HEDGE-FIRST ATOMIC CREDIT SPREAD ON GROWW:
+        1. Validates OTM protective wing geometry (`PE: long < short`; `CE: long > short`; `width <= cap`).
+        2. Places BUY order for protective OTM wing FIRST and confirms fill (`filled_qty >= qty`).
+        3. Only AFTER wing is filled, submits SELL order for short strike; rolls back wing immediately if short fails.
+        """
+        l_idx, l_k, l_side = self._parse_spread_contract(long_hedge_symbol)
+        s_idx, s_k, s_side = self._parse_spread_contract(short_symbol)
+        wing_cap = max_wing_width * 2 if s_idx == "BANKNIFTY" else max_wing_width
+        wing_w = abs(s_k - l_k)
+        if not (
+            l_idx == s_idx and l_side == s_side and l_side in ("CE", "PE")
+            and 0 < wing_w <= wing_cap
+            and ((s_side == "PE" and l_k < s_k) or (s_side == "CE" and l_k > s_k))
+            and qty > 0
+        ):
+            logger.error(f"GROWW SPREAD REJECTED: Invalid wing geometry {long_hedge_symbol} / {short_symbol}")
+            return {"ok": False, "error": "INVALID_SPREAD_GEOMETRY"}
+
+        long_oid = await self.place_order(long_hedge_symbol, qty, "BUY", "MKT", product=product)
+        if not long_oid:
+            logger.error(f"GROWW SPREAD ABORTED: Protective BUY wing {long_hedge_symbol} did not fill; zero short sent.")
+            return {"ok": False, "error": "HEDGE_WING_BUY_FAILED"}
+        l_meta = self.last_order_meta.get(long_oid) or {}
+        if int(l_meta.get("filled_qty") or 0) < qty:
+            await self.place_order(long_hedge_symbol, int(l_meta.get("filled_qty") or qty), "SELL", "MKT", product=product)
+            return {"ok": False, "error": "HEDGE_WING_PARTIAL_ROLLED_BACK"}
+        long_px = float(l_meta.get("fill_price") or 0.0)
+
+        short_oid = await self.place_order(short_symbol, qty, "SELL", "MKT", product=product)
+        if not short_oid:
+            logger.critical(f"GROWW SPREAD ROLLBACK: Short leg {short_symbol} failed; immediately closing protective BUY wing {long_hedge_symbol}.")
+            await self.place_order(long_hedge_symbol, qty, "SELL", "MKT", product=product)
+            return {"ok": False, "error": "SHORT_LEG_FAILED_WING_ROLLED_BACK"}
+        s_meta = self.last_order_meta.get(short_oid) or {}
+        short_px = float(s_meta.get("fill_price") or 0.0)
+        return {
+            "ok": True,
+            "long_order_id": long_oid,
+            "short_order_id": short_oid,
+            "long_fill": long_px,
+            "short_fill": short_px,
+            "net_credit": round(short_px - long_px, 2),
+            "wing_width": wing_w,
+        }
+
+    async def close_hedged_credit_spread(
+        self,
+        short_symbol: str,
+        long_hedge_symbol: str,
+        qty: int,
+        product: str = "MIS",
+    ) -> Dict[str, Any]:
+        """Exits defined-risk spread safely: BUY-TO-CLOSE SHORT LEG FIRST, verify fill, then SELL-TO-CLOSE LONG WING."""
+        await self.cancel_symbol_exit_orders(short_symbol, segment="FNO")
+        short_close_id = await self.place_order(short_symbol, qty, "BUY", "MKT", product=product)
+        if not short_close_id:
+            logger.error(f"GROWW SPREAD EXIT HALTED: Failed to cover short {short_symbol}; retaining protective wing {long_hedge_symbol}!")
+            return {"ok": False, "error": "SHORT_COVER_FAILED_KEPT_HEDGE"}
+        await self.cancel_symbol_exit_orders(long_hedge_symbol, segment="FNO")
+        long_close_id = await self.place_order(long_hedge_symbol, qty, "SELL", "MKT", product=product)
+        return {"ok": bool(long_close_id), "short_close_id": short_close_id, "long_close_id": long_close_id}
+
     async def cancel_order(self, order_id: str, segment: str = "FNO") -> bool:
         """Cancels a pending order via POST /v1/order/cancel."""
         logger.info(f"CANCELLING ORDER VIA GROWW: {order_id} ({segment})")
@@ -1256,17 +1377,23 @@ class GrowwRouter:
             if positions is None:
                 logger.error("Groww kill switch could not read positions cleanly.")
                 return False
-            tasks = []
-            for pos in positions.values():
-                nq = int(pos.get("net_qty") or 0)
-                if nq != 0:
-                    side = "SELL" if nq > 0 else "BUY"
-                    tasks.append(
-                        self.place_order(pos["symbol"], abs(nq), side, "MKT", product=pos.get("product", "MIS"))
-                    )
+            short_positions = [p for p in positions.values() if int(p.get("net_qty") or 0) < 0]
+            long_positions = [p for p in positions.values() if int(p.get("net_qty") or 0) > 0]
+            killed = 0
+            # Always buy-to-close short legs BEFORE selling protective long wings
+            for pos in short_positions:
+                nq = abs(int(pos.get("net_qty") or 0))
+                if nq > 0 and await self.place_order(pos["symbol"], nq, "BUY", "MKT", product=pos.get("product", "MIS")):
+                    killed += 1
+            tasks = [
+                self.place_order(pos["symbol"], abs(int(pos["net_qty"])), "SELL", "MKT", product=pos.get("product", "MIS"))
+                for pos in long_positions
+            ]
             if tasks:
                 results = await asyncio.gather(*tasks)
-                logger.critical(f"KILLED {len([r for r in results if r])} POSITIONS VIA GROWW.")
+                killed += len([r for r in results if r])
+            if killed > 0:
+                logger.critical(f"KILLED {killed} POSITIONS VIA GROWW (SHORTS FIRST).")
             else:
                 logger.info("No open positions to kill on Groww.")
             return True

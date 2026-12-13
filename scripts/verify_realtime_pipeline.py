@@ -2896,7 +2896,147 @@ def run_offline_unit_checks():
                 f"Spot Chandelier (+4.0 ATR=60 -> hi 25920 - 24 = 25896) must stop out spot=25894: {ch_exit}"
             )
 
-            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
+            # F) VIX/0-DTE/BankNifty Alignment Filters, +2.8 ATR Index BE Rail, & Hedge-First Option Selling Shield
+            low_vix_st = copy.deepcopy(trend_pb_state)
+            low_vix_st["indices"]["INDIAVIX"]["ltp"] = 11.8
+            low_vix_st["quant_intel"] = compute_institutional_quant_intel(low_vix_st)
+            assert evaluate_quant_alpha(low_vix_st, "NIFTY50")["recommended_action"] == "OBSERVE", "Low VIX < 13.0 must block TREND_PULLBACK_TO_VALUE"
+
+            hi_vix_mild = copy.deepcopy(trend_pb_state)
+            hi_vix_mild["indices"]["INDIAVIX"]["ltp"] = 21.5
+            hi_vix_mild["quant_intel"] = compute_institutional_quant_intel(hi_vix_mild)
+            assert evaluate_quant_alpha(hi_vix_mild, "NIFTY50")["recommended_action"] == "OBSERVE", "High VIX > 18.5 non-crash must block TREND_PULLBACK_TO_VALUE"
+
+            dte0_st = copy.deepcopy(trend_pb_state)
+            dte0_st["expiry_context"]["dte_nifty"] = 0.35
+            dte0_st["quant_intel"] = compute_institutional_quant_intel(dte0_st)
+            assert evaluate_quant_alpha(dte0_st, "NIFTY50")["recommended_action"] == "OBSERVE", "0-DTE DTE < 0.7 must block TREND_PULLBACK_TO_VALUE"
+
+            bn_div_st = copy.deepcopy(trend_pb_state)
+            bn_div_st["indices"]["BANKNIFTY"] = {
+                "ltp": 64100.0, "vwap": 64350.0, "spot_eq_vwap": 64350.0,
+                "short_term": {"momentum_5m_pts": -18.0, "momentum_15m_pts": -35.0, "ema_cross_5m": "BEARISH"},
+            }
+            bn_div_st["quant_intel"] = compute_institutional_quant_intel(bn_div_st)
+            assert evaluate_quant_alpha(bn_div_st, "NIFTY50")["recommended_action"] == "OBSERVE", "BankNifty below VWAP / bearish EMA must block CALL"
+
+            crash_vix_st = {
+                "market_time": "12:15:00",
+                "session_context": {"market_time": "12:15:00", "is_market_open": True, "new_entries_allowed": True, "market_session": "MIDDAY_CONSOLIDATION", "minutes_since_open": 180},
+                "indices": {
+                    "NIFTY50": {
+                        "ltp": 25580.0, "vwap": 25740.0, "spot_eq_vwap": 25740.0, "dist_to_vwap": -160.0,
+                        "short_term": {
+                            "momentum_5m_pts": -26.0, "momentum_15m_pts": -44.0, "ema9_5m": 25605.0, "ema21_5m": 25665.0,
+                            "ema9_dist_pts": -25.0, "ema9_slope_pts": -9.0, "ema_cross_5m": "BEARISH", "atr_5m_pts": 28.0,
+                            "adx14_5m": 34.0, "rsi14_5m": 24.0, "rsi_divergence": "NONE", "market_structure": "LH_LL_DOWNTREND",
+                            "orb_state": "BELOW_ORB_LOW", "or_width_pts": 80.0, "bounce_from_day_low_pts": 5.0,
+                            "drop_from_day_high_pts": 260.0, "late_call_chase": False, "late_put_chase": False,
+                        },
+                    },
+                    "BANKNIFTY": {"ltp": 63500.0, "vwap": 64100.0, "spot_eq_vwap": 64100.0, "short_term": {"momentum_5m_pts": -55.0, "momentum_15m_pts": -110.0, "ema_cross_5m": "BEARISH"}},
+                    "INDIAVIX": {"ltp": 24.5, "pct_change": 18.0},
+                },
+                "orderflow": {"NIFTY_CVD": -85000, "delta_nifty_cvd_1m": -6200, "nifty_cvd_zscore": -1.8, "NIFTY_PCR": 0.72},
+                "options_data": {"NIFTY_GEX": -90e9, "NIFTY_MAXPAIN": 25700.0},
+                "heavyweights_meta": {"hw_momentum_5m_pct": -0.35, "hw_momentum_15m_pct": -0.70},
+                "expiry_context": {"dte_nifty": 1.4},
+            }
+            crash_vix_st["quant_intel"] = compute_institutional_quant_intel(crash_vix_st)
+            assert evaluate_quant_alpha(crash_vix_st, "NIFTY50")["recommended_action"] == "ENTER_PUT", "High-VIX crash waterfall override must stay enabled"
+
+            # +2.8 ATR Index BE Rail (moves structural stop -> entry+2 before +4.0 ATR Chandelier)
+            be28_positions = {
+                "OPT:NIFTY:25750CE": {
+                    "net_qty": 65, "avg_price": 160.0, "entry_time": time.time() - 300,
+                    "initial_sl_dist": 35.2, "entry_spot": 25850.0, "entry_atr_5m": 15.0,
+                    "highest_spot": 25895.0, "lowest_spot": 25848.0, "structural_index_stop": 25825.0,
+                }
+            }
+            await redis_db.set_json("PAPER_POSITIONS", be28_positions)
+            await quant_rm.paper_trader.hydrate_from_redis()
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "data_sources": {"last_poll_ts": time.time()},
+                "indices": {"NIFTY50": {"ltp": 25850.5, "vwap": 25780.0, "short_term": {"atr_5m_pts": 15.0}}},
+            })
+            be28_exit = await quant_rm._evaluate_position_risk_rules(
+                be28_positions, {"is_market_open": True, "square_off_window": False}
+            )
+            assert be28_exit and "Structural Index Stop" in str(be28_exit.get("reason")), (
+                f"+2.8 ATR Index BE rail (hi 25895 -> stop 25852) must stop out spot=25850.5: {be28_exit}"
+            )
+
+            # Hedge-First Option Selling Shield verification
+            orig_opt_sell = settings.OPTION_SELLING_ENABLED
+            orig_spread_cap = settings.SPREAD_MIN_CAPITAL
+            orig_enf_hours = quant_rm.enforce_market_hours
+            try:
+                quant_rm.enforce_market_hours = False
+                quant_rm.is_halted = False
+                quant_rm.daily_trades_count = 0
+                quant_rm.last_trade_closed_time = 0.0
+                await redis_db.set_json("PAPER_POSITIONS", {})
+                await quant_rm.paper_trader.hydrate_from_redis()
+
+                settings.OPTION_SELLING_ENABLED = False
+                dis_sp = {"action": "SELL_PUT", "symbol": "OPT:NIFTY:25700PE", "hedge_symbol": "OPT:NIFTY:25500PE", "confidence": 94, "entry_confidence": 94}
+                await quant_rm.process_decision(dis_sp)
+                assert "OPTION_SELLING_DISABLED" in dis_sp["risk_controls"]["block_reasons"], f"Expected OPTION_SELLING_DISABLED: {dis_sp}"
+
+                settings.OPTION_SELLING_ENABLED = True
+                naked_sp = {"action": "SELL_PUT", "symbol": "OPT:NIFTY:25700PE", "confidence": 94, "entry_confidence": 94}
+                await quant_rm.process_decision(naked_sp)
+                assert "NAKED_OPTION_SELL_FORBIDDEN" in naked_sp["risk_controls"]["block_reasons"], f"Expected NAKED_OPTION_SELL_FORBIDDEN: {naked_sp}"
+
+                # Without protective wing in book, direct place_order SELL must remain blocked even with allow_hedged_short=True
+                await redis_db.set_json("LTP:OPT:NIFTY:25700PE", {"ltp": 65.0, "bid": 64.5, "ask": 65.5, "timestamp": time.time()})
+                await redis_db.set_json("LTP:OPT:NIFTY:25500PE", {"ltp": 25.0, "bid": 24.5, "ask": 25.5, "timestamp": time.time()})
+                blk_oid, _ = await quant_rm.paper_trader.place_order("OPT:NIFTY:25700PE", 65, "SELL", allow_hedged_short=True)
+                assert blk_oid is None, "Naked short in PaperTrader must NEVER bypass hedge check"
+
+                low_cap_sp = {"action": "SELL_PUT", "symbol": "OPT:NIFTY:25700PE", "hedge_symbol": "OPT:NIFTY:25500PE", "net_credit_pts": 40.0, "confidence": 94, "entry_confidence": 94}
+                await quant_rm.process_decision(low_cap_sp)
+                assert "SPREAD_CAPITAL_INSUFFICIENT" in low_cap_sp["risk_controls"]["block_reasons"], f"Expected SPREAD_CAPITAL_INSUFFICIENT on 50k cap: {low_cap_sp}"
+
+                settings.SPREAD_MIN_CAPITAL = 40000.0
+                good_sp = {"action": "SELL_PUT", "symbol": "OPT:NIFTY:25700PE", "hedge_symbol": "OPT:NIFTY:25500PE", "net_credit_pts": 40.0, "confidence": 94, "entry_confidence": 94}
+                await quant_rm.process_decision(good_sp)
+                assert good_sp["risk_controls"]["execution_authorized"] is True, f"Valid hedged credit spread should pass: {good_sp}"
+                assert int((quant_rm.paper_trader.open_positions.get("OPT:NIFTY:25500PE") or {}).get("net_qty") or 0) == 65
+                assert int((quant_rm.paper_trader.open_positions.get("OPT:NIFTY:25700PE") or {}).get("net_qty") or 0) == -65
+
+                # While spread is open, 'One Trade At A Time' blocks any additional entry
+                quant_rm.daily_trades_count = 0
+                second_sp = {"action": "ENTER_CALL", "symbol": "OPT:NIFTY:25900CE", "confidence": 95, "entry_confidence": 95}
+                await quant_rm.process_decision(second_sp)
+                assert "OPEN_POSITION_ACTIVE" in second_sp["risk_controls"]["block_reasons"], f"Expected OPEN_POSITION_ACTIVE during open spread: {second_sp}"
+
+                # Wing losing -40% alone must NEVER trigger Hard SL when paired short is profitable (net spread positive!)
+                await redis_db.set_json("LTP:OPT:NIFTY:25500PE", {"ltp": 15.0, "bid": 14.5, "ask": 15.5, "timestamp": time.time()})
+                await redis_db.set_json("LTP:OPT:NIFTY:25700PE", {"ltp": 32.5, "bid": 32.0, "ask": 33.0, "timestamp": time.time()})
+                hold_sp = await quant_rm._evaluate_position_risk_rules(
+                    dict(quant_rm.paper_trader.open_positions), {"is_market_open": True, "square_off_window": False}
+                )
+                assert hold_sp is None, f"Profitable spread must keep protective wing intact instead of triggering standalone wing SL: {hold_sp}"
+
+                # Combined spread loss breaching -SPREAD_MAX_LOSS_INR (-1800) must return CLOSE_SPREAD (short-first close)
+                await redis_db.set_json("LTP:OPT:NIFTY:25700PE", {"ltp": 120.0, "bid": 119.0, "ask": 121.0, "timestamp": time.time()})
+                close_sp = await quant_rm._evaluate_position_risk_rules(
+                    dict(quant_rm.paper_trader.open_positions), {"is_market_open": True, "square_off_window": False}
+                )
+                assert close_sp and close_sp.get("action") == "CLOSE_SPREAD", f"Expected CLOSE_SPREAD stop: {close_sp}"
+                await quant_rm.process_decision(close_sp)
+                assert not quant_rm.paper_trader.open_positions, "CLOSE_SPREAD must liquidate both short & wing cleanly"
+            finally:
+                quant_rm.enforce_market_hours = orig_enf_hours
+                settings.OPTION_SELLING_ENABLED = orig_opt_sell
+                settings.SPREAD_MIN_CAPITAL = orig_spread_cap
+                quant_rm.daily_trades_count = 0
+                quant_rm.last_trade_closed_time = 0.0
+                await redis_db.set_json("PAPER_POSITIONS", {})
+                await quant_rm.paper_trader.hydrate_from_redis()
+
+            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

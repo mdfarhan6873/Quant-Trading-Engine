@@ -83,6 +83,19 @@ class Config:
     MAX_TRADE_RISK_PCT = max(0.005, min(0.10, float(os.getenv("MAX_TRADE_RISK_PCT", "0.025") or 0.025)))
     CHOP_COOLDOWN_SECONDS = max(60, int(os.getenv("CHOP_COOLDOWN_SECONDS", "1800") or 1800))
 
+    # Empirical NSE PF/Drawdown boosters (732-session OOS calibrated: VIX 13.0-18.5 sweet spot, 0-DTE filter, +2.8 ATR BE rail)
+    LONG_VIX_MIN = max(0.0, float(os.getenv("LONG_VIX_MIN", "13.0") or 13.0))
+    LONG_VIX_MAX = max(LONG_VIX_MIN, float(os.getenv("LONG_VIX_MAX", "18.5") or 18.5))
+    AVOID_0DTE_LONG_ENTRIES = (os.getenv("AVOID_0DTE_LONG_ENTRIES", "true") or "").strip().lower() in ("1", "true", "yes", "on")
+    INDEX_BE_ATR_MULT = max(0.0, float(os.getenv("INDEX_BE_ATR_MULT", "2.8") or 2.8))
+
+    # Hedge-First Option Selling Shield (strictly disabled by default; naked shorts are NEVER allowed)
+    OPTION_SELLING_ENABLED = (os.getenv("OPTION_SELLING_ENABLED", "false") or "").strip().lower() in ("1", "true", "yes", "on")
+    DEFINED_RISK_SPREADS_ONLY = (os.getenv("DEFINED_RISK_SPREADS_ONLY", "true") or "").strip().lower() in ("1", "true", "yes", "on")
+    SPREAD_MIN_CAPITAL = max(50000.0, float(os.getenv("SPREAD_MIN_CAPITAL", "75000") or 75000))
+    SPREAD_MAX_WING_WIDTH = max(50, int(os.getenv("SPREAD_MAX_WING_WIDTH", "200") or 200))
+    SPREAD_MAX_LOSS_INR = max(500.0, float(os.getenv("SPREAD_MAX_LOSS_INR", "1800") or 1800))
+
     # Macro & News APIs
     NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")
     ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY", "")

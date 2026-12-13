@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from core.config import settings
 from strategy_engine.orb_trend_day import PLAYBOOK as ORB_TREND_DAY_PLAYBOOK, build_exit_plan
 
 
@@ -104,6 +105,13 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     hw_mom_15m = float(qi.get("hw_momentum_15m_pct") or 0.0)
     vix_ltp = float(vix_doc.get("ltp") or 15.0)
     vix_chg = float(vix_doc.get("pct_change") or 0.0)
+    bn_ltp = float(bn_doc.get("ltp") or 0.0)
+    bn_vwap = float(bn_doc.get("spot_eq_vwap") or bn_doc.get("vwap") or 0.0)
+    bn_ema_cross = str(bn_st.get("ema_cross_5m") or "UNAVAILABLE").upper()
+    exp_ctx = state_dict.get("expiry_context") or {}
+    has_explicit_dte = ("dte_nifty" in exp_ctx) and (exp_ctx.get("dte_nifty") is not None)
+    dte_nifty = float(exp_ctx.get("dte_nifty") or 2.0)
+    has_live_vix = bool(vix_doc.get("ltp"))
 
     # Institutional L2 Absorption, Volume Profile (POC/VAH/VAL), ATM IV Velocity & Macro Shock Embargo
     abs_doc = of.get("BANKNIFTY_ABSORPTION" if is_bn else "NIFTY_ABSORPTION") or {}
@@ -472,6 +480,20 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         and (bn_aligned_bear or oi_dir < 0)
     )
     post_ib_wide_or = (not in_initial_balance) and or_width_pts >= (85.0 * sc)
+    bn_vwap_bull_ok = is_bn or (not bn_st) or (
+        (bn_ltp <= 0 or bn_vwap <= 0 or bn_ltp >= bn_vwap - 30.0)
+        and (bn_ema_cross != "BEARISH")
+    )
+    bn_vwap_bear_ok = is_bn or (not bn_st) or (
+        (bn_ltp <= 0 or bn_vwap <= 0 or bn_ltp <= bn_vwap + 30.0)
+        and (bn_ema_cross != "BULLISH")
+    )
+    vix_min_long = float(getattr(settings, "LONG_VIX_MIN", 13.0) or 13.0)
+    vix_max_long = float(getattr(settings, "LONG_VIX_MAX", 18.5) or 18.5)
+    avoid_0dte_long = bool(getattr(settings, "AVOID_0DTE_LONG_ENTRIES", True))
+    dte_trend_ok = (not avoid_0dte_long) or (not has_explicit_dte) or (dte_nifty >= 0.7)
+    extreme_momentum_override = abs(mom15) >= 38.0 * sc and abs(micro_score) >= 75.0
+    vix_trend_ok = (not has_live_vix) or (vix_min_long <= vix_ltp <= vix_max_long) or extreme_momentum_override
 
     # Anti-countertrend lock: during active trend above/below VWAP + EMA21, only trigger Failed Auction reversals
     # with overwhelming structural failure (score >= 86) or when VWAP/VAH failure is explicit
@@ -561,6 +583,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (not in_lunch_chop or (adx_f >= 23.0 and mom15 >= 18.0 * sc))
             and (not in_afternoon_window or bn_aligned_bull or mom15 >= 24.0 * sc)
             and (not in_late_chop or (bn_aligned_bull and adx_f >= 25.0 and mom15 >= 28.0 * sc))
+            and dte_trend_ok
+            and vix_trend_ok
+            and bn_vwap_bull_ok
             and (adx_f >= 16.5 or mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH"))
             and bull_flow_ok
             and (rsi_f < 84.0 or dist_ema9_atr <= 1.10)
@@ -587,6 +612,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (not in_lunch_chop or (adx_f >= 23.0 and mom15 <= -18.0 * sc))
             and (not in_afternoon_window or bn_aligned_bear or mom15 <= -24.0 * sc)
             and (not in_late_chop or (bn_aligned_bear and adx_f >= 25.0 and mom15 <= -28.0 * sc))
+            and dte_trend_ok
+            and vix_trend_ok
+            and bn_vwap_bear_ok
             and (adx_f >= 16.5 or mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH"))
             and bear_flow_ok
             and (rsi_f > 16.0 or dist_ema9_atr >= -1.10)
@@ -612,6 +640,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and mom15 >= 20.0 * sc
             and ema9 is not None and ema9_dist_f >= 3.0 * sc and ema_cross == "BULLISH"
             and bull_flow_ok
+            and dte_trend_ok
+            and vix_trend_ok
+            and bn_vwap_bull_ok
             and not_chasing_call
             and not top_trap_active
         ):
@@ -631,6 +662,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and mom15 <= -20.0 * sc
             and ema9 is not None and ema9_dist_f <= -3.0 * sc and ema_cross == "BEARISH"
             and bear_flow_ok
+            and dte_trend_ok
+            and vix_trend_ok
+            and bn_vwap_bear_ok
             and not_chasing_put
             and not bottom_trap_active
         ):
@@ -654,6 +688,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (bn_aligned_bull or hw_mom_15m >= 0.14)
             and bull_flow_ok
             and orb_state == "ABOVE_ORB_HIGH"
+            and dte_trend_ok
+            and vix_trend_ok
+            and bn_vwap_bull_ok
             and not_chasing_call
             and not top_trap_active
         ):
@@ -675,6 +712,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (bn_aligned_bear or hw_mom_15m <= -0.14)
             and bear_flow_ok
             and orb_state == "BELOW_ORB_LOW"
+            and dte_trend_ok
+            and vix_trend_ok
+            and bn_vwap_bear_ok
             and not_chasing_put
             and not bottom_trap_active
         ):

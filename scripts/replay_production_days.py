@@ -238,14 +238,18 @@ def _replay_one_session(task) -> Dict[str, Any]:
                 exr = "TIME_EXIT_1510"
                 exp = max(1.0, round(cur_bid - 0.4, 2))
             elif is_5m_close and open_pos["struct_stop"] > 0:
-                # Completed 5-minute Structural Index Stop + Spot Chandelier (+4.0 ATR / 1.6 ATR width)
+                # Completed 5-minute Structural Index Stop + +2.8 ATR Index BE Rail + Spot Chandelier (+4.0 ATR / 1.6 ATR width)
                 if open_pos["side"] == "CALL":
+                    if (open_pos["hi_spot"] - open_pos["entry_spot"]) >= (e_atr * 2.8):
+                        open_pos["struct_stop"] = max(open_pos["struct_stop"], round(open_pos["entry_spot"] + 2.0, 2))
                     if (open_pos["hi_spot"] - open_pos["entry_spot"]) >= (e_atr * 4.0):
                         open_pos["struct_stop"] = max(open_pos["struct_stop"], round(open_pos["hi_spot"] - (e_atr * 1.6), 2))
                     if spot < open_pos["struct_stop"]:
                         exr = "CHANDELIER" if open_pos["struct_stop"] > open_pos["orig_stop"] else "STRUCT_IDX_STOP"
                         exp = max(1.0, round(cur_bid - slip, 2))
                 else:
+                    if (open_pos["entry_spot"] - open_pos["lo_spot"]) >= (e_atr * 2.8):
+                        open_pos["struct_stop"] = min(open_pos["struct_stop"], round(open_pos["entry_spot"] - 2.0, 2))
                     if (open_pos["entry_spot"] - open_pos["lo_spot"]) >= (e_atr * 4.0):
                         open_pos["struct_stop"] = min(open_pos["struct_stop"], round(open_pos["lo_spot"] + (e_atr * 1.6), 2))
                     if spot > open_pos["struct_stop"]:
