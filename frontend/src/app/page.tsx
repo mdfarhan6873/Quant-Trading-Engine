@@ -456,6 +456,7 @@ export default function QuantTerminalDashboard() {
                   lastDecision={lastDecision}
                   lastSignal={lastSignal}
                   marketState={ms}
+                  executionState={data?.execution_state}
                   tradingMode={tradingMode}
                   onSquareOffPosition={handleSquareOffPosition}
                 />

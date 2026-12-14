@@ -18,6 +18,7 @@ export function RightTelemetryAndJSON({ marketState, lastDecision, lastSignal }:
   const [copied, setCopied] = useState(false);
   const [jsonSearch, setJsonSearch] = useState("");
   const [healthFilter, setHealthFilter] = useState<"ALL" | "OK" | "WARNING" | "FAIL">("ALL");
+  const [expandedDimId, setExpandedDimId] = useState<number | null>(null);
 
   const dimensionsHealth = useMemo(() => {
     return evaluate32DimensionsHealth(marketState);
@@ -195,22 +196,36 @@ export function RightTelemetryAndJSON({ marketState, lastDecision, lastSignal }:
           <div className="flex-1 divide-y divide-line overflow-y-auto">
             {filteredDimensions.map((dim) => {
               const tone: Tone = dim.status === "OK" ? "up" : dim.status === "WARNING" ? "warn" : "down";
+              const isOpen = expandedDimId === dim.id;
               return (
-                <div key={dim.id} className="px-3 py-2 transition-colors hover:bg-surface-2" title={dim.message}>
-                  <div className="flex items-center justify-between gap-2">
+                <div
+                  key={dim.id}
+                  onClick={() => setExpandedDimId(isOpen ? null : dim.id)}
+                  className="cursor-pointer px-3 py-2 transition-colors hover:bg-surface-2"
+                  title="Click to expand full diagnostic value & message"
+                >
+                  <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
                       <StatusDot tone={tone} />
                       <span className="num shrink-0 text-[10.5px] text-faint">{dim.id < 10 ? `0${dim.id}` : dim.id}</span>
-                      <span className="truncate text-[12px] font-medium text-fg" title={dim.name}>
+                      <span className={cx("text-[12px] font-medium text-fg", !isOpen && "truncate")} title={dim.name}>
                         {dim.name}
                       </span>
                     </div>
-                    <span className="num max-w-[55%] shrink-0 truncate text-right text-[11.5px] text-fg-2" title={dim.valueFormatted}>
+                    <span
+                      className={cx(
+                        "num text-right text-[11.5px] text-fg-2",
+                        isOpen ? "max-w-[60%] break-words whitespace-normal" : "max-w-[55%] shrink-0 truncate",
+                      )}
+                      title={dim.valueFormatted}
+                    >
                       {dim.valueFormatted}
                     </span>
                   </div>
-                  <div className="mt-0.5 flex items-center justify-between gap-2 pl-[30px] text-[10.5px] text-muted">
-                    <span className="truncate">{dim.message}</span>
+                  <div className="mt-0.5 flex items-start justify-between gap-2 pl-[30px] text-[10.5px] text-muted">
+                    <span className={cx("select-text", isOpen ? "whitespace-pre-wrap break-words leading-relaxed" : "truncate")}>
+                      {dim.message}
+                    </span>
                     <span className="num shrink-0 text-faint">
                       {dim.latencyMs}ms · {dim.source}
                     </span>

@@ -24,6 +24,15 @@ export interface Position {
   index_key?: string | null;
   orb_side?: "CALL" | "PUT" | string | null;
   index_stop?: number | null;
+  structural_index_stop?: number | null;
+  initial_sl_dist?: number | null;
+  entry_atr_5m?: number | null;
+  entry_spot?: number | null;
+  is_expiry_dte?: boolean;
+  is_scalp?: boolean;
+  spread_role?: string;
+  paired_symbol?: string;
+  spread_max_loss_inr?: number;
   time_exit?: string | null;
 }
 
@@ -187,7 +196,26 @@ export interface ShortTermTechnicalsData {
   momentum_15m_pts?: number;
   ema9_5m?: number | null;
   ema21_5m?: number | null;
+  ema9_slope_pts?: number;
+  ema9_dist_pts?: number | null;
   ema_cross_5m?: string;
+  adx14_5m?: number | null;
+  rsi14_5m?: number | null;
+  atr_5m_pts?: number | null;
+  rsi_divergence?: string;
+  orb_state?: string;
+  or_width_pts?: number;
+  gap_type?: string;
+  market_structure?: string;
+  vwap_zscore?: number;
+  pullback_curl_signal?: string;
+  candle_pattern?: string;
+  candle_bias?: string;
+  momentum_deceleration?: string;
+  exhaustion_ratio?: number;
+  neutral_box_active?: boolean;
+  neutral_box_breakout?: string;
+  consolidation_breakout?: string;
   swing_30m_high?: number;
   swing_30m_low?: number;
   bounce_from_30m_low_pts?: number;
@@ -209,14 +237,64 @@ export interface QuantIntelData {
   pin_risk?: string;
   atm_straddle_px?: number;
   implied_move_pts?: number;
+  ce_iv_atm?: number;
+  pe_iv_atm?: number;
+  iv_skew_pct?: number;
   expected_upper?: number;
   expected_lower?: number;
   ce_oi_delta_core?: number;
   pe_oi_delta_core?: number;
+  ce_oi_shift_5m?: number;
+  pe_oi_shift_5m?: number;
+  ce_oi_shift_15m?: number;
+  pe_oi_shift_15m?: number;
+  oi_unwind_signal?: string;
   oi_flow_bias?: string;
+  call_wall_strike?: number;
+  put_wall_strike?: number;
+  atm_ce_trend?: string;
+  atm_pe_trend?: string;
+  strike_vol_surge_ratio?: number;
+  premium_exhaustion_signal?: string;
+  seller_trap_risk?: string;
+  zero_gamma_strike?: number;
+  smt_divergence?: string;
+  l2_absorption?: string;
+  l2_absorption_strength?: number;
+  delta_iv_5m?: number | null;
+  va_state?: string;
+  breakout_momentum_override?: string;
   hw_weighted_chg_pct?: number;
   banknifty_rel_strength_pct?: number;
   quant_playbook?: string;
+}
+
+export interface QuantAlphaSignal {
+  market_phase?: string;
+  intraday_regime?: string;
+  recommended_action?: string;
+  signal_confidence?: number;
+  micro_score?: number;
+  micro_bias?: string;
+  micro_alignment_pct?: number;
+  playbook?: string;
+  validated_playbook?: boolean;
+  is_reversal_play?: boolean;
+  reversal_detected?: string | null;
+  reversal_score?: number;
+  suggested_index_stop?: number | null;
+  candle_pattern?: string;
+  momentum_deceleration?: string;
+  exhaustion_ratio?: number;
+  neutral_box_breakout?: string;
+  evidence?: string[];
+  exit_plan?: {
+    profile?: string;
+    index_key?: string;
+    side?: string;
+    index_stop?: number;
+    time_exit?: string;
+  };
 }
 
 export interface NewsItemData {
@@ -332,6 +410,10 @@ export interface AiTradingPolicy {
   orb_auto_execute?: boolean;
   factor_veto?: boolean;
   hold_min_confidence?: number;
+  quant_fasttrack_enabled?: boolean;
+  min_pretrade_rr?: number;
+  max_trade_risk_pct?: number;
+  option_selling_enabled?: boolean;
 }
 
 export interface MarketStateData {
@@ -372,6 +454,9 @@ export interface MarketStateData {
     is_banknifty_expiry_day?: boolean;
   };
   quant_intel?: QuantIntelData;
+  quant_signal?: QuantAlphaSignal;
+  quant_signal_banknifty?: QuantAlphaSignal;
+  macro_embargo?: { embargo_active?: boolean; reason?: string | null };
   quant_rag_context?: QuantRAGContext;
   indices?: {
     NIFTY50?: {
@@ -479,12 +564,20 @@ export interface MarketStateData {
 export interface ExecutionStateSummary {
   mode?: string;
   is_halted?: boolean;
+  live_auth_ready?: boolean;
   realized_pnl_today?: number;
   unrealized_pnl?: number;
   capital_available?: number;
+  max_daily_loss?: number;
+  remaining_daily_loss_headroom?: number;
+  min_pretrade_rr?: number;
   trades_executed_today?: number;
   max_daily_trades?: number;
+  consecutive_losses?: number;
+  max_consecutive_losses?: number;
   cooldown_remaining_seconds?: number;
+  cooldown_target_seconds?: number;
+  cooldown_source?: string;
   updated_at?: number;
 }
 

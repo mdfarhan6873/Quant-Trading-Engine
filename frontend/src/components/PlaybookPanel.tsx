@@ -3,9 +3,9 @@
 import React from "react";
 import { Check, X, Minus, ShieldCheck, Crosshair, FlaskConical } from "lucide-react";
 import { MarketStateData, Position } from "@/types/market";
-import { Badge, Card, KV, StatusDot, cx } from "@/components/ui/primitives";
-import { fmt, fmtSigned, isNum } from "@/utils/format";
-import { PLAYBOOK_NAME, StepState, isValidatedPosition, orbStatusMeta, orbStepStates } from "@/utils/playbook";
+import { Badge, Card, ExpandableText, KV, StatusDot, cx } from "@/components/ui/primitives";
+import { fmt, fmtSigned, humanize, isNum } from "@/utils/format";
+import { PLAYBOOK_NAME, StepState, isValidatedPosition, marketPhaseTone, orbStatusMeta, orbStepStates } from "@/utils/playbook";
 
 const STEPS = [
   { title: "Opening range", hint: "High and low of 09:15–09:30" },
@@ -59,7 +59,12 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
   const ai = marketState?.ai_trading;
   const aiTrades = Boolean(ai?.enabled);
   const orbAuto = Boolean(ai?.orb_auto_execute);
+  const fastTrack = Boolean(ai?.quant_fasttrack_enabled);
+  const minRR = ai?.min_pretrade_rr ?? 1.4;
   const aiMinConf = ai?.min_entry_confidence ?? 90;
+  const qNifty = marketState?.quant_signal;
+  const qBank = marketState?.quant_signal_banknifty;
+  const qi = marketState?.quant_intel;
   const meta = orbStatusMeta(orb, orbAuto);
   const steps = [...STEPS, orbAuto ? AUTO_EXIT_STEP : { title: "AI decision", hint: `Trades only if the AI confirms at ${aiMinConf}%+` }];
   const orbPosition = Object.values(positions || {}).find(
@@ -89,24 +94,25 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
   const side = orb?.side;
   const stopDist = spotLive && isNum(orb?.index_stop) ? spot - orb.index_stop : null;
 
-  const aiRule = `${ai?.max_lots ?? 1} lot, stop-loss, breakeven lock and trailing stop`;
+  const aiRule = `${ai?.max_lots ?? 1} lot, min ${minRR.toFixed(1)}:1 R:R, +2.8 ATR Index BE, Spot Chandelier & %-scaled Theta Protection`;
   const policyLines = orbAuto
     ? [
         aiTrades ? "This playbook places orders at most once per session." : "Only this playbook places orders, at most once per session.",
         aiTrades
-          ? `The AI also trades, only at ${aiMinConf}%+ entry confidence: ${aiRule}.`
+          ? `The AI & Quant Fast-Track (${fastTrack ? "ON" : "OFF"}) trade at ${aiMinConf}%+ confidence: ${aiRule}.`
           : "AI and every other setup are logged as advisory. They never trade on their own.",
         ...(aiTrades ? ["One position at a time, so an open AI trade can make this playbook skip its breakout."] : []),
-        "Paper and live follow the same rules.",
+        "Paper and live follow the same rules (Long Deep ITM only while OPTION_SELLING_ENABLED=false).",
       ]
     : [
-        aiTrades ? `Every trade needs the AI: it enters only at ${aiMinConf}%+ entry confidence.` : "AI trading is off, so no trades are placed.",
-        "This breakout is one of the signals the AI reads. It never trades by itself.",
-        ...(aiTrades ? [`AI trades use ${aiRule}. The AI can close any trade at once.`] : []),
+        aiTrades
+          ? `Entries execute at ${aiMinConf}%+ confidence via AI or Quant Fast-Track (${fastTrack ? "ON" : "OFF"}): ${aiRule}.`
+          : "AI trading is off, so no trades are placed.",
+        "Active 4-State Playbooks: Trend Pullback to Value, Consolidation Box Breakout, Squeeze Writer Unwind & Failed Auction Reversal.",
         ...(aiTrades && (ai?.hold_min_confidence ?? 0) > 0
-          ? [`A trade closes when the AI's confidence in it falls below ${ai?.hold_min_confidence}%.`]
+          ? [`Non-structural trades exit on Theta Protection (>15m flat / >20m bleed) or when AI HOLD drops below ${ai?.hold_min_confidence}%.`]
           : []),
-        "Paper and live follow the same rules.",
+        "Paper and live follow the same rules (Long Deep ITM only while OPTION_SELLING_ENABLED=false).",
       ];
 
   return (
@@ -250,6 +256,53 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
             </span>
           </div>
         </Card>
+
+        {(qNifty || qBank) && (
+          <Card className="p-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="caps text-muted">Super-Quant 4-State Live Signals</span>
+              {qi?.oi_unwind_signal && qi.oi_unwind_signal !== "NONE" && (
+                <Badge tone="accent">{humanize(qi.oi_unwind_signal)}</Badge>
+              )}
+            </div>
+            <div className="space-y-2">
+              {[
+                { label: "NIFTY 50", sig: qNifty },
+                { label: "BANK NIFTY", sig: qBank },
+              ].map(({ label, sig }) =>
+                sig ? (
+                  <div key={label} className="rounded-md border border-line bg-surface-2 p-2.5 text-[11.5px]">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-semibold text-fg">{label}</span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {sig.market_phase && <Badge tone={marketPhaseTone(sig.market_phase)}>{humanize(sig.market_phase)}</Badge>}
+                        {sig.recommended_action && sig.recommended_action !== "OBSERVE" && (
+                          <Badge tone={sig.recommended_action.includes("CALL") ? "up" : "down"}>
+                            {humanize(sig.recommended_action)} · {sig.signal_confidence ?? 0}%
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-2">
+                      <span>{humanize(sig.playbook || "NO_EDGE_WAIT")}</span>
+                      {isNum(sig.suggested_index_stop) && sig.suggested_index_stop > 0 && (
+                        <span className="num text-muted">idx stop {fmt(sig.suggested_index_stop, 1)}</span>
+                      )}
+                    </div>
+                    {sig.evidence && sig.evidence.length > 0 && (
+                      <ExpandableText
+                        text={sig.evidence.join(" · ")}
+                        lines={1}
+                        minChars={48}
+                        className="mt-1 text-[10.5px] text-muted"
+                      />
+                    )}
+                  </div>
+                ) : null,
+              )}
+            </div>
+          </Card>
+        )}
       </div>
     </div>
   );

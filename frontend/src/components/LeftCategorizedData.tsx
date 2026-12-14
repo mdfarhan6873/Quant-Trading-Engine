@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useState } from "react";
-import { ChevronRight, Search, Newspaper, Sparkles, History } from "lucide-react";
+import { ChevronRight, Search, Newspaper, Sparkles, History, ExternalLink } from "lucide-react";
 import { MarketStateData, LLMDecisionContract } from "@/types/market";
 import { findNearestATMOptions, resolveSpotEqVwap } from "@/utils/healthEvaluator";
-import { Badge, KV, TONE_DOT, Tone, cx, toneOf } from "@/components/ui/primitives";
+import { Badge, ExpandableText, KV, TONE_DOT, Tone, cx, toneOf } from "@/components/ui/primitives";
 import { humanize } from "@/utils/format";
+import { marketPhaseTone } from "@/utils/playbook";
 
 interface LeftCategorizedDataProps {
   marketState?: MarketStateData | null;
@@ -67,6 +68,7 @@ function Summary({ children }: { children: React.ReactNode }) {
 
 export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
   const [search, setSearch] = useState("");
+  const [showAllNews, setShowAllNews] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({
     A: false,
     B: false,
@@ -263,16 +265,28 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                       {rag.similarity_score}% match{rag.sample_count ? ` · n=${rag.sample_count}` : ""}
                     </Badge>
                   </div>
-                  <div className="truncate text-[11.5px] font-medium text-fg">{rag.matched_archetype}</div>
-                  <div className="line-clamp-3 text-[11px] leading-snug text-muted">{rag.quant_directive}</div>
+                  <div className="break-words text-[11.5px] font-medium text-fg">{rag.matched_archetype}</div>
+                  <ExpandableText
+                    text={rag.quant_directive}
+                    lines={2}
+                    minChars={72}
+                    className="text-[11px] leading-snug text-muted"
+                  >
+                    {rag.key_risk_warning && (
+                      <div className="rounded border border-warn/25 bg-warn/10 px-2 py-1 text-[10.5px] text-fg-2">
+                        <span className="font-semibold text-warn">Risk: </span>
+                        {rag.key_risk_warning}
+                      </div>
+                    )}
+                  </ExpandableText>
                 </div>
               );
             })()}
 
           {engineExp && (
             <div className="rounded-md border border-up/20 bg-up/5 px-2.5 py-2 text-[11px] leading-snug text-fg-2">
-              <span className="font-medium text-up">Lesson · </span>
-              {engineExp.key_lesson || "Maintaining patience protocol."}
+              <div className="mb-0.5 font-medium text-up">Lesson audit</div>
+              <ExpandableText text={engineExp.key_lesson || "Maintaining patience protocol."} lines={2} minChars={75} />
             </div>
           )}
         </div>
@@ -302,6 +316,44 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                 value={nifty?.delta_volume !== undefined ? signed(nifty.delta_volume, 0) : "—"}
                 hint={nifty?.delta_price_1m !== undefined ? `1m Δ ${signed(nifty.delta_price_1m, 1)}` : undefined}
               />
+              {ms?.quant_signal?.market_phase && (
+                <KV
+                  label="4-State phase"
+                  value={humanize(ms.quant_signal.market_phase)}
+                  tone={marketPhaseTone(ms.quant_signal.market_phase)}
+                  hint={ms.quant_signal.playbook ? humanize(ms.quant_signal.playbook) : undefined}
+                />
+              )}
+              {(nifty?.short_term?.candle_pattern && nifty.short_term.candle_pattern !== "NONE") ||
+              (nifty?.short_term?.momentum_deceleration && nifty.short_term.momentum_deceleration !== "NONE") ? (
+                <KV
+                  label="5m microstructure"
+                  value={
+                    nifty?.short_term?.candle_pattern && nifty.short_term.candle_pattern !== "NONE"
+                      ? humanize(nifty.short_term.candle_pattern)
+                      : humanize(nifty?.short_term?.momentum_deceleration)
+                  }
+                  tone={
+                    nifty?.short_term?.candle_bias === "BULLISH"
+                      ? "up"
+                      : nifty?.short_term?.candle_bias === "BEARISH"
+                        ? "down"
+                        : "warn"
+                  }
+                  hint={
+                    nifty?.short_term?.exhaustion_ratio !== undefined
+                      ? `exh ${nifty.short_term.exhaustion_ratio.toFixed(2)}`
+                      : undefined
+                  }
+                />
+              ) : null}
+              {nifty?.short_term?.atr_5m_pts !== undefined && (
+                <KV
+                  label="ATR(5m) · ADX"
+                  value={`${fmt(nifty.short_term.atr_5m_pts, 1)} pts`}
+                  hint={nifty.short_term.adx14_5m !== undefined && nifty.short_term.adx14_5m !== null ? `ADX ${fmt(nifty.short_term.adx14_5m, 1)}` : undefined}
+                />
+              )}
             </Group>
             <Summary>{catASynthesis}</Summary>
           </Section>
@@ -352,6 +404,23 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                 tone={(opt?.NIFTY_GEX || 0) >= 0 ? "accent" : "down"}
               />
               <KV label="Max pain" value={opt?.NIFTY_MAXPAIN ? fmt(opt.NIFTY_MAXPAIN, 0) : "—"} hint={`${Object.keys(niftyChain).length} contracts`} />
+              {(ms?.quant_intel?.call_wall_strike || ms?.quant_intel?.put_wall_strike) && (
+                <KV
+                  label="OI walls (PE / CE)"
+                  value={`${ms.quant_intel.put_wall_strike ? fmt(ms.quant_intel.put_wall_strike, 0) : "—"} / ${ms.quant_intel.call_wall_strike ? fmt(ms.quant_intel.call_wall_strike, 0) : "—"}`}
+                />
+              )}
+              {(ms?.quant_intel?.atm_ce_trend || ms?.quant_intel?.atm_pe_trend) && (
+                <KV
+                  label="ATM buildup (CE / PE)"
+                  value={`${ms.quant_intel.atm_ce_trend || "—"} / ${ms.quant_intel.atm_pe_trend || "—"}`}
+                  hint={
+                    ms.quant_intel.strike_vol_surge_ratio && ms.quant_intel.strike_vol_surge_ratio > 1
+                      ? `vol ${ms.quant_intel.strike_vol_surge_ratio.toFixed(2)}×`
+                      : undefined
+                  }
+                />
+              )}
             </Group>
             <Summary>{catBSynthesis}</Summary>
           </Section>
@@ -463,15 +532,47 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
                   <Newspaper size={11} />
                   Headlines
                 </span>
-                <span className="num">{combinedNews.length}</span>
+                <div className="flex items-center gap-2">
+                  <span className="num">{combinedNews.length}</span>
+                  {combinedNews.length > 3 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllNews((v) => !v)}
+                      className="text-[10.5px] font-medium text-accent hover:underline"
+                    >
+                      {showAllNews ? "Top 3" : `Show all ${combinedNews.length}`}
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="divide-y divide-line">
                 {combinedNews.length > 0 ? (
-                  combinedNews.slice(0, 3).map((item, idx) => {
-                    const title = typeof item === "object" ? item?.title || item?.headline : item;
+                  (showAllNews ? combinedNews : combinedNews.slice(0, 3)).map((item, idx) => {
+                    const obj = typeof item === "object" && item !== null ? item : null;
+                    const title = obj ? obj.title || obj.headline || "" : String(item || "");
+                    const summary = obj?.summary && obj.summary !== title ? obj.summary : "";
+                    const metaBits = [obj?.source, obj?.date, obj?.sentiment].filter(Boolean).join(" · ");
                     return (
-                      <div key={idx} className="line-clamp-2 px-2.5 py-1.5 text-[11.5px] leading-snug text-fg-2" title={title}>
-                        {title}
+                      <div key={idx} className="px-2.5 py-1.5 text-[11.5px] leading-snug text-fg-2">
+                        <ExpandableText text={title} lines={2} minChars={56}>
+                          {summary && <div className="text-[11px] leading-relaxed text-muted">{summary}</div>}
+                          {(metaBits || obj?.link) && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[10.5px] text-faint">
+                              {metaBits && <span>{metaBits}</span>}
+                              {obj?.link && (
+                                <a
+                                  href={obj.link}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex items-center gap-1 text-accent hover:underline"
+                                >
+                                  Source <ExternalLink size={10} />
+                                </a>
+                              )}
+                            </div>
+                          )}
+                        </ExpandableText>
                       </div>
                     );
                   })

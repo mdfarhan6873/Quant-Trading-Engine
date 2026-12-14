@@ -2052,6 +2052,10 @@ def build_ai_trading_policy(mode: str) -> Dict[str, Any]:
         "orb_auto_execute": bool(getattr(settings, "ORB_AUTO_EXECUTE", False)),
         "factor_veto": bool(getattr(settings, "AI_FACTOR_VETO", False)),
         "hold_min_confidence": int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 55) or 0),
+        "quant_fasttrack_enabled": bool(getattr(settings, "QUANT_FASTTRACK_ENABLED", True)),
+        "min_pretrade_rr": round(float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4), 2),
+        "max_trade_risk_pct": round(float(getattr(settings, "MAX_TRADE_RISK_PCT", 0.025) or 0.025), 4),
+        "option_selling_enabled": bool(getattr(settings, "OPTION_SELLING_ENABLED", False)),
     }
 
 

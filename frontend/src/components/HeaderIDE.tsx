@@ -6,8 +6,8 @@ import { ShieldAlert, Pencil, Check, X, Sun, Moon, ChartColumn, Bot, Crosshair }
 import { MarketStateData, LLMDecisionContract, ExecutionStateSummary } from "@/types/market";
 import type { ThemeName } from "@/hooks/useTheme";
 import { Badge, IconButton, Segmented, StatusDot, Tone, cx } from "@/components/ui/primitives";
-import { fmt, fmtInrSigned, fmtPct, fmtSigned, humanize, isNum } from "@/utils/format";
-import { orbStatusMeta } from "@/utils/playbook";
+import { fmt, fmtInr, fmtInrSigned, fmtPct, fmtSigned, humanize, isNum } from "@/utils/format";
+import { marketPhaseTone, orbStatusMeta } from "@/utils/playbook";
 
 interface HeaderIDEProps {
   connected: boolean;
@@ -151,6 +151,12 @@ export function HeaderIDE({
       : "";
 
   const pnlToday = executionState?.realized_pnl_today;
+  const remHeadroom = executionState?.remaining_daily_loss_headroom;
+  const maxDailyLoss = executionState?.max_daily_loss;
+  const consecLosses = executionState?.consecutive_losses ?? 0;
+  const maxConsecLosses = executionState?.max_consecutive_losses ?? 3;
+  const qPhase = marketState?.quant_signal?.market_phase;
+  const qPlaybook = marketState?.quant_signal?.playbook;
   const showPnl =
     execMatchesMode &&
     isNum(pnlToday) &&
@@ -224,6 +230,21 @@ export function HeaderIDE({
             </span>
           </div>
         </div>
+
+        {qPhase && (
+          <div
+            className="hidden items-center gap-2 rounded-lg border border-line bg-surface-2 py-1 pl-2 pr-2.5 min-[1820px]:flex"
+            title={`4-State Quant Brain: ${humanize(qPhase)} · Playbook ${humanize(qPlaybook || "NO_EDGE_WAIT")}`}
+          >
+            <div className="flex flex-col leading-none">
+              <span className="text-[9.5px] font-medium uppercase tracking-wider text-faint">4-State · NIFTY</span>
+              <span className="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[11.5px] font-semibold text-fg">
+                <StatusDot tone={marketPhaseTone(qPhase)} />
+                {humanize(qPhase)}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Account + controls */}
@@ -276,7 +297,7 @@ export function HeaderIDE({
           {showPnl && (
             <div
               className="flex flex-col border-l border-line pl-3 leading-none"
-              title={`Today's realized ${tradingMode} P&L (${executionState?.trades_executed_today ?? 0}/${executionState?.max_daily_trades ?? 5} trades)`}
+              title={`Today's realized ${tradingMode} P&L (${executionState?.trades_executed_today ?? 0}/${executionState?.max_daily_trades ?? 5} trades · Losses ${consecLosses}/${maxConsecLosses}${isNum(remHeadroom) && isNum(maxDailyLoss) ? ` · Daily headroom ${fmtInr(remHeadroom, 0)}/${fmtInr(maxDailyLoss, 0)}` : ""})`}
             >
               <span className="text-[9.5px] font-medium uppercase tracking-wider text-faint">Today</span>
               <span className={cx("num mt-1 text-[13px] font-semibold", (pnlToday ?? 0) >= 0 ? "text-up" : "text-down")}>

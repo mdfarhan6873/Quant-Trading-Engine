@@ -1,4 +1,7 @@
-import React from "react";
+"use client";
+
+import React, { useState } from "react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 
 export type Tone = "neutral" | "accent" | "up" | "down" | "warn" | "info" | "violet";
 
@@ -309,6 +312,58 @@ export function Meter({ value, tone = "accent", className }: { value: number; to
   return (
     <div className={cx("h-1.5 w-full overflow-hidden rounded-full bg-surface-3", className)}>
       <div className={cx("h-full rounded-full transition-[width] duration-500", TONE_DOT[tone])} style={{ width: `${pct}%` }} />
+    </div>
+  );
+}
+
+export function ExpandableText({
+  text,
+  lines = 2,
+  minChars = 64,
+  className,
+  fallback = "—",
+  children,
+}: {
+  text?: string | null;
+  lines?: 1 | 2 | 3 | 4;
+  minChars?: number;
+  className?: string;
+  fallback?: React.ReactNode;
+  children?: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const clean = String(text || "").trim();
+  if (!clean && !children) return <span className={className}>{fallback}</span>;
+  const canToggle = clean.length > minChars || clean.includes("\n") || Boolean(children);
+  const clampCls = lines === 1 ? "line-clamp-1" : lines === 3 ? "line-clamp-3" : lines === 4 ? "line-clamp-4" : "line-clamp-2";
+
+  if (!canToggle) {
+    return <span className={cx("select-text break-words", className)}>{clean}</span>;
+  }
+
+  return (
+    <div className={cx("group min-w-0", className)}>
+      <div className={cx("select-text break-words", open ? "whitespace-pre-wrap leading-relaxed" : clampCls)}>{clean}</div>
+      {open && children && <div className="mt-1.5 space-y-1">{children}</div>}
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+        className="mt-0.5 inline-flex items-center gap-0.5 text-[10.5px] font-medium text-accent transition-opacity hover:underline"
+      >
+        {open ? (
+          <>
+            Show less <ChevronUp size={11} />
+          </>
+        ) : (
+          <>
+            Read full <ChevronDown size={11} />
+          </>
+        )}
+      </button>
     </div>
   );
 }

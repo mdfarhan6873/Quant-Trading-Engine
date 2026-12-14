@@ -6,7 +6,7 @@ import { format } from "date-fns";
 import { ArrowLeft, Loader2, Activity, Moon, Sun, ScrollText, ShieldCheck, Filter, TrendingUp } from "lucide-react";
 import { API_CONFIG } from "@/config/api";
 import { useTheme } from "@/hooks/useTheme";
-import { Badge, Card, IconButton, PanelHeader, Segmented, Stat, StatusDot, Tone, cx } from "@/components/ui/primitives";
+import { Badge, Card, ExpandableText, IconButton, PanelHeader, Segmented, Stat, StatusDot, Tone, cx } from "@/components/ui/primitives";
 import { fmt, fmtInr, fmtInrSigned, humanize, isNum } from "@/utils/format";
 
 interface Trade {
@@ -324,8 +324,8 @@ export default function AnalysisPage() {
                       >
                         {t.action === "SELL" ? fmtInrSigned(t.pnl) : "—"}
                       </td>
-                      <td className="max-w-[260px] truncate px-3 py-2 text-muted" title={t.reason}>
-                        {t.reason}
+                      <td className="min-w-[240px] max-w-[380px] px-3 py-2 text-muted">
+                        <ExpandableText text={t.reason} lines={2} minChars={60} />
                       </td>
                     </tr>
                   ))}

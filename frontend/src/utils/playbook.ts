@@ -116,3 +116,12 @@ export function orbStepStates(orb?: OrbTrendDayState | null, hasOpenPosition = f
 export function isValidatedPosition(p?: Position | null): boolean {
   return Boolean(p?.exit_profile);
 }
+
+export function marketPhaseTone(phase?: string | null): Tone {
+  const p = String(phase || "").toUpperCase();
+  if (p.includes("BULLISH") || p === "TREND_UP") return "up";
+  if (p.includes("BEARISH") || p === "TREND_DOWN") return "down";
+  if (p.includes("REVERSAL") || p.includes("PIN")) return "warn";
+  if (p.includes("NEUTRAL") || p.includes("RANGE") || p.includes("BALANCE")) return "info";
+  return "neutral";
+}

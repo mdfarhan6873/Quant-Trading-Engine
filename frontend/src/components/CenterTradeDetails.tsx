@@ -4,17 +4,18 @@ import React, { useState, useEffect } from "react";
 import { Briefcase, Crosshair, Bot, ScrollText, XCircle, PauseCircle, ShieldCheck, AlertTriangle, Clock } from "lucide-react";
 import { API_CONFIG } from "@/config/api";
 import { resolveSpotEqVwap } from "@/utils/healthEvaluator";
-import { Position, LLMDecisionContract, MarketStateData, TradeLogRow, RoundTripTrade } from "@/types/market";
-import { Badge, Card, EmptyState, Meter, Segmented, Stat, StatusDot, TabButton, Tone, cx } from "@/components/ui/primitives";
+import { Position, LLMDecisionContract, MarketStateData, ExecutionStateSummary, TradeLogRow, RoundTripTrade } from "@/types/market";
+import { Badge, Card, EmptyState, ExpandableText, Meter, Segmented, Stat, StatusDot, TabButton, Tone, cx } from "@/components/ui/primitives";
 import { fmt, fmtInr, fmtInrSigned, fmtPct, fmtSigned, humanize, isNum } from "@/utils/format";
 import { PlaybookPanel } from "@/components/PlaybookPanel";
-import { isValidatedPosition } from "@/utils/playbook";
+import { isValidatedPosition, marketPhaseTone } from "@/utils/playbook";
 
 interface CenterTradeDetailsProps {
   positions?: Record<string, Position> | null;
   lastDecision?: LLMDecisionContract | null;
   lastSignal?: { action?: string; symbol?: string; confidence?: number; reason?: string };
   marketState?: MarketStateData | null;
+  executionState?: ExecutionStateSummary | null;
   tradingMode?: string;
   onSquareOffPosition?: (symbol: string) => Promise<void>;
 }
@@ -57,6 +58,7 @@ export function CenterTradeDetails({
   lastDecision,
   lastSignal,
   marketState,
+  executionState,
   tradingMode = "PAPER",
   onSquareOffPosition,
 }: CenterTradeDetailsProps) {
@@ -139,9 +141,17 @@ export function CenterTradeDetails({
 
   const ind = marketState?.indices;
   const nifty = ind?.NIFTY50;
+  const bank = ind?.BANKNIFTY;
   const vix = ind?.INDIAVIX;
   const fl = marketState?.orderflow;
+  const qi = marketState?.quant_intel;
+  const qNifty = marketState?.quant_signal;
+  const qBank = marketState?.quant_signal_banknifty;
+  const macroEmbargo = marketState?.macro_embargo;
   const llmStatus = marketState?.data_sources?.llm_status;
+  const minRR = executionState?.min_pretrade_rr ?? aiPolicy?.min_pretrade_rr ?? 1.4;
+  const remHeadroom = executionState?.remaining_daily_loss_headroom;
+  const maxDailyLoss = executionState?.max_daily_loss;
 
   const aiTone: Tone =
     action.includes("CALL") || action.includes("BUY")
@@ -212,17 +222,21 @@ export function CenterTradeDetails({
                 const unrealizedPnL = pnlPoints * qty;
                 const pnlPercent = entry > 0 ? ((qty >= 0 ? pnlPoints : -pnlPoints) / entry) * 100 : 0;
                 const isProfit = unrealizedPnL >= 0;
+                const symbol = pos.symbol || symKey;
                 const validated = isValidatedPosition(pos);
-                const spot = nifty?.ltp ?? 0;
+                const isBankPos = symbol.toUpperCase().includes("BANK");
+                const spot = (isBankPos ? bank?.ltp : nifty?.ltp) ?? 0;
+                const activeIdxStop = validated ? pos.index_stop : pos.structural_index_stop;
+                const isPutPos = symbol.toUpperCase().endsWith("PE") || pos.orb_side === "PUT";
                 const cushion =
-                  validated && isNum(pos.index_stop) && spot > 0
-                    ? pos.orb_side === "PUT"
-                      ? pos.index_stop - spot
-                      : spot - pos.index_stop
+                  isNum(activeIdxStop) && activeIdxStop > 0 && spot > 0
+                    ? isPutPos
+                      ? activeIdxStop - spot
+                      : spot - activeIdxStop
                     : null;
                 const exitAt = pos.time_exit || "15:10";
                 const minsLeft = validated ? minutesUntil(exitAt, marketState?.market_time) : null;
-                const symbol = pos.symbol || symKey;
+                const hasStructChandelier = !validated && isNum(pos.structural_index_stop) && pos.structural_index_stop > 0;
 
                 return (
                   <Card key={symKey} className="p-4">
@@ -269,13 +283,19 @@ export function CenterTradeDetails({
                           <Stat
                             label="Stop loss"
                             value={pos.stop_loss ? fmtInr(pos.stop_loss) : "ATR dynamic"}
-                            sub={tradingMode === "LIVE" && pos.broker_sl_trigger ? `Groww SL ${fmtInr(pos.broker_sl_trigger)}` : undefined}
+                            sub={
+                              hasStructChandelier
+                                ? `Spot stop ${fmt(pos.structural_index_stop, 1)}${isNum(cushion) ? ` (${fmtSigned(cushion, 1)} pts)` : ""}`
+                                : tradingMode === "LIVE" && pos.broker_sl_trigger
+                                  ? `Groww SL ${fmtInr(pos.broker_sl_trigger)}`
+                                  : undefined
+                            }
                             tone="down"
                           />
-                          <Stat label="Target" value={pos.take_profit ? fmtInr(pos.take_profit) : "Dynamic"} />
+                          <Stat label="Target" value={pos.take_profit ? fmtInr(pos.take_profit) : hasStructChandelier ? "Spot Chandelier" : "Dynamic"} />
                           <Stat
                             label="Trailing stop"
-                            value={pos.trailing_sl ? fmtInr(pos.trailing_sl) : "Auto armed"}
+                            value={pos.trailing_sl ? fmtInr(pos.trailing_sl) : hasStructChandelier ? "+2.8 / +4.0 ATR" : "Auto armed"}
                             sub={
                               pos.breakeven_locked || (isNum(pos.trailing_sl) && entry > 0 && pos.trailing_sl >= entry)
                                 ? pos.trailing_sl && pos.trailing_sl > entry + 1
@@ -298,7 +318,9 @@ export function CenterTradeDetails({
                         <ShieldCheck size={13} className="text-up" />
                         {validated
                           ? "Exit plan: index stop, 15:10 time exit, broker disaster stop"
-                          : "Risk guard: ATR stop and dynamic trailing stop"}
+                          : hasStructChandelier
+                            ? "Risk guard: Structural Spot Chandelier (+2.8 ATR BE / +4.0 ATR Trail) + disaster cap"
+                            : "Risk guard: ATR stop, dynamic TSL & %-scaled Theta Protection"}
                       </span>
                       <button
                         onClick={() => onSquareOffPosition && onSquareOffPosition(symbol)}
@@ -322,6 +344,15 @@ export function CenterTradeDetails({
                 <Clock size={14} className="mt-0.5 shrink-0 text-warn" />
                 <span>
                   <span className="font-semibold text-fg">{humanize(sessionCtx.market_session || "CLOSED")}:</span> {sessionCtx.session_note}
+                </span>
+              </div>
+            )}
+            {macroEmbargo?.embargo_active && (
+              <div className="flex items-start gap-2 rounded-lg border border-down/30 bg-down/10 px-3 py-2 text-[12px] text-fg-2">
+                <AlertTriangle size={14} className="mt-0.5 shrink-0 text-down" />
+                <span>
+                  <span className="font-semibold text-down">Macro embargo active:</span>{" "}
+                  {macroEmbargo.reason || "New entries paused during high-impact volatility event."}
                 </span>
               </div>
             )}
@@ -374,10 +405,77 @@ export function CenterTradeDetails({
               </div>
             )}
             {!llmStatus?.action_required && llmStatus?.transient_warning && (
-              <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] text-fg-2">
-                <AlertTriangle size={13} className="shrink-0 text-warn" />
-                <span className="truncate">{llmStatus.transient_warning}</span>
+              <div className="flex items-start gap-2 rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] text-fg-2">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0 text-warn" />
+                <ExpandableText text={llmStatus.transient_warning} lines={1} minChars={75} className="flex-1" />
               </div>
+            )}
+
+            {(qNifty || qBank) && (
+              <Card className="p-3.5">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-fg">4-State Quant Brain &amp; Microstructure</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isNum(remHeadroom) && isNum(maxDailyLoss) && (
+                      <Badge tone={remHeadroom <= maxDailyLoss * 0.35 ? "down" : "neutral"} title="Remaining daily loss budget before RiskManager halt">
+                        Daily headroom {fmtInr(remHeadroom, 0)} / {fmtInr(maxDailyLoss, 0)}
+                      </Badge>
+                    )}
+                    {isNum(executionState?.consecutive_losses) && isNum(executionState?.max_consecutive_losses) && (
+                      <Badge tone={(executionState?.consecutive_losses || 0) >= 2 ? "warn" : "neutral"}>
+                        Losses {executionState?.consecutive_losses}/{executionState?.max_consecutive_losses}
+                      </Badge>
+                    )}
+                    <Badge tone="accent">Min R:R {minRR.toFixed(1)}:1</Badge>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-2 @xl:grid-cols-2">
+                  {[
+                    { label: "NIFTY 50", sig: qNifty, st: nifty?.short_term },
+                    { label: "BANK NIFTY", sig: qBank, st: bank?.short_term },
+                  ].map(({ label, sig, st }) =>
+                    sig ? (
+                      <div key={label} className="rounded-md border border-line bg-surface-2 px-3 py-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="text-[11px] font-semibold text-fg">{label}</span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {sig.market_phase && <Badge tone={marketPhaseTone(sig.market_phase)}>{humanize(sig.market_phase)}</Badge>}
+                            {isNum(sig.micro_score) && (
+                              <Badge tone={sig.micro_score >= 22 ? "up" : sig.micro_score <= -22 ? "down" : "neutral"}>
+                                score {fmtSigned(sig.micro_score, 0)}
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-2">
+                          <span className="font-medium text-fg">{humanize(sig.playbook || "NO_EDGE_WAIT")}</span>
+                          {sig.reversal_detected && sig.reversal_detected !== "NONE" && (
+                            <Badge tone={sig.reversal_detected.includes("BULL") ? "up" : "down"}>
+                              {humanize(sig.reversal_detected)} ({sig.reversal_score ?? 0}%)
+                            </Badge>
+                          )}
+                          {st?.candle_pattern && st.candle_pattern !== "NONE" && (
+                            <Badge tone={st.candle_bias === "BULLISH" ? "up" : st.candle_bias === "BEARISH" ? "down" : "warn"}>
+                              {humanize(st.candle_pattern)}
+                            </Badge>
+                          )}
+                          {st?.momentum_deceleration && st.momentum_deceleration !== "NONE" && (
+                            <Badge tone="warn">
+                              {humanize(st.momentum_deceleration)}
+                              {isNum(st.exhaustion_ratio) ? ` · ${st.exhaustion_ratio.toFixed(2)}` : ""}
+                            </Badge>
+                          )}
+                          {(st?.neutral_box_breakout || st?.neutral_box_active) && (
+                            <Badge tone={st.neutral_box_breakout ? "accent" : "info"}>
+                              {st.neutral_box_breakout ? humanize(st.neutral_box_breakout) : "Neutral box"}
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                    ) : null,
+                  )}
+                </div>
+              </Card>
             )}
 
             <Card className="p-4">
@@ -387,7 +485,18 @@ export function CenterTradeDetails({
                   Plan {lastDecision?.timestamp ? formatTs(lastDecision.timestamp) : "—"} · clock {marketState?.market_time || "--:--:--"} IST
                 </span>
               </div>
-              <p className="mt-2 select-text text-[12.5px] leading-relaxed text-fg-2">{reason}</p>
+              <ExpandableText text={reason} lines={4} minChars={220} className="mt-2 text-[12.5px] leading-relaxed text-fg-2" />
+
+              {blockReasons.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5 rounded-md border border-warn/25 bg-warn/10 px-2.5 py-1.5 text-[11px] text-fg-2">
+                  <span className="font-semibold text-warn">Risk blocks:</span>
+                  {blockReasons.map((br) => (
+                    <Badge key={br} tone="warn">
+                      {br}
+                    </Badge>
+                  ))}
+                </div>
+              )}
 
               <div className="mt-3 flex flex-wrap gap-1.5">
                 {isNum(lastDecision?.stop_loss) && lastDecision.stop_loss > 0 && (
@@ -407,13 +516,29 @@ export function CenterTradeDetails({
                 {vix && vix.ltp > 0 && <Badge tone="warn">India VIX {vix.ltp.toFixed(2)}</Badge>}
                 {fl?.NIFTY_PCR ? <Badge tone="info">PCR {fl.NIFTY_PCR.toFixed(2)}</Badge> : null}
                 {fl?.AD_RATIO ? <Badge tone="violet">A/D {fl.AD_RATIO.toFixed(2)}</Badge> : null}
-                {marketState?.quant_intel?.atm_straddle_px ? (
+                {qi?.atm_straddle_px ? (
                   <Badge>
-                    Straddle ₹{marketState.quant_intel.atm_straddle_px.toFixed(1)} (±{marketState.quant_intel.implied_move_pts?.toFixed(0)} pts)
+                    Straddle ₹{qi.atm_straddle_px.toFixed(1)} (±{qi.implied_move_pts?.toFixed(0)} pts)
                   </Badge>
                 ) : null}
-                {marketState?.quant_intel?.gamma_regime && <Badge>{humanize(marketState.quant_intel.gamma_regime)}</Badge>}
-                {marketState?.quant_intel?.oi_flow_bias && <Badge>OI flow · {humanize(marketState.quant_intel.oi_flow_bias)}</Badge>}
+                {qi?.gamma_regime && <Badge>{humanize(qi.gamma_regime)}</Badge>}
+                {qi?.oi_flow_bias && <Badge>OI flow · {humanize(qi.oi_flow_bias)}</Badge>}
+                {(qi?.atm_ce_trend || qi?.atm_pe_trend) && (
+                  <Badge tone="info">
+                    OC {qi.atm_ce_trend || "—"} CE / {qi.atm_pe_trend || "—"} PE
+                  </Badge>
+                )}
+                {qi?.premium_exhaustion_signal && qi.premium_exhaustion_signal !== "NONE" && (
+                  <Badge tone="warn">{humanize(qi.premium_exhaustion_signal)}</Badge>
+                )}
+                {(qi?.put_wall_strike || qi?.call_wall_strike) && (
+                  <Badge>
+                    Walls {qi.put_wall_strike || "—"} PE · {qi.call_wall_strike || "—"} CE
+                  </Badge>
+                )}
+                {isNum(qi?.strike_vol_surge_ratio) && qi.strike_vol_surge_ratio >= 1.65 && (
+                  <Badge tone="accent">Strike vol {qi.strike_vol_surge_ratio.toFixed(2)}×</Badge>
+                )}
               </div>
             </Card>
 
@@ -517,12 +642,22 @@ export function CenterTradeDetails({
                                 gross {fmtInrSigned(rt.gross_pnl, 0)} · fee ₹{rt.brokerage.toFixed(0)}
                               </div>
                             </td>
-                            <td className="max-w-[260px] px-3 py-2">
-                              <div className="truncate text-fg-2" title={rt.exit_reason || rt.entry_reason || ""}>
-                                {rt.exit_reason || (rt.status === "OPEN" ? "Position active" : "—")}
-                              </div>
+                            <td className="min-w-[240px] max-w-[360px] px-3 py-2 align-top">
+                              <ExpandableText
+                                text={rt.exit_reason || (rt.status === "OPEN" ? "Position active" : "—")}
+                                lines={2}
+                                minChars={52}
+                                className="text-fg-2"
+                              >
+                                {rt.entry_reason && rt.entry_reason !== rt.exit_reason && (
+                                  <div className="rounded border border-line bg-surface-2 px-2 py-1 text-[10.5px] leading-snug text-muted">
+                                    <span className="font-semibold text-fg-2">Entry: </span>
+                                    {rt.entry_reason}
+                                  </div>
+                                )}
+                              </ExpandableText>
                               {typeof rt.fund_after === "number" && rt.fund_after > 0 && (
-                                <div className="num text-[10.5px] text-muted">balance {fmtInr(rt.fund_after, 0)}</div>
+                                <div className="num mt-0.5 text-[10.5px] text-muted">balance {fmtInr(rt.fund_after, 0)}</div>
                               )}
                             </td>
                           </tr>
@@ -545,28 +680,29 @@ export function CenterTradeDetails({
                       <th className="px-2 py-2 text-right font-semibold">Fill</th>
                       <th className="px-2 py-2 text-right font-semibold">Live LTP</th>
                       <th className="px-2 py-2 text-right font-semibold">Realized</th>
-                      <th className="px-3 py-2 text-right font-semibold">Balance</th>
+                      <th className="px-2 py-2 text-right font-semibold">Balance</th>
+                      <th className="px-3 py-2 font-semibold">Rationale</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
                     {tradeLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="py-8 text-center text-[12px] text-muted">
+                        <td colSpan={10} className="py-8 text-center text-[12px] text-muted">
                           No recorded {tradingMode === "LIVE" ? "live" : "paper"} orders in the audit ledger yet.
                         </td>
                       </tr>
                     ) : (
                       tradeLogs.slice(0, 50).map((t, idx) => (
                         <tr key={t.id || idx} className="transition-colors hover:bg-surface-2">
-                          <td className="num px-3 py-1.5 text-muted">{formatTs(t.timestamp)}</td>
+                          <td className="num whitespace-nowrap px-3 py-1.5 text-muted">{formatTs(t.timestamp)}</td>
                           <td className="px-2 py-1.5">
                             <Badge tone={t.mode === "LIVE" ? "down" : "accent"}>{humanize(t.mode)}</Badge>
                           </td>
-                          <td className="num px-2 py-1.5 font-medium text-fg" title={t.symbol}>
-                            {prettySymbol(t.symbol)}
-                          </td>
                           <td className={cx("px-2 py-1.5 font-semibold", t.action === "BUY" ? "text-up" : "text-down")}>
                             {humanize(t.action)}
+                          </td>
+                          <td className="num whitespace-nowrap px-2 py-1.5 font-medium text-fg" title={t.symbol}>
+                            {prettySymbol(t.symbol)}
                           </td>
                           <td className="num px-2 py-1.5 text-right text-fg-2">{t.qty}</td>
                           <td className="num px-2 py-1.5 text-right text-fg">{fmtInr(t.price)}</td>
@@ -582,8 +718,11 @@ export function CenterTradeDetails({
                           <td className={cx("num px-2 py-1.5 text-right font-semibold", (t.pnl || 0) >= 0 ? "text-up" : "text-down")}>
                             {t.action === "SELL" ? fmtInrSigned(t.pnl) : <span className="font-normal text-faint">—</span>}
                           </td>
-                          <td className="num px-3 py-1.5 text-right text-fg-2">
+                          <td className="num px-2 py-1.5 text-right text-fg-2">
                             {typeof t.fund_balance === "number" && t.fund_balance > 0 ? fmtInr(t.fund_balance, 0) : "—"}
+                          </td>
+                          <td className="min-w-[200px] max-w-[320px] px-3 py-1.5 text-muted">
+                            <ExpandableText text={t.reason} lines={1} minChars={44} />
                           </td>
                         </tr>
                       ))
