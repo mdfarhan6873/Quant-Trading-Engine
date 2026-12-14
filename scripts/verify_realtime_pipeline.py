@@ -3104,6 +3104,9 @@ def run_offline_unit_checks():
             }
             quant_rm.enforce_market_hours = False
             quant_rm.daily_trades_count = 0
+            quant_rm.daily_pnl = 0.0
+            quant_rm.consecutive_losses = 0
+            quant_rm.is_halted = False
             quant_rm.last_trade_closed_time = 0.0
             try:
                 ok_struct = await quant_rm.process_decision(struct_dec)
@@ -3122,10 +3125,284 @@ def run_offline_unit_checks():
                 await quant_rm.paper_trader.hydrate_from_redis()
 
             aligned_prompt = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
-            for req_phrase in ("NEVER enter trends `INSIDE_ORB`", "VIX 13.0-18.5", "dte_nifty >= 0.7", "OPTION_SELLING_ENABLED=false"):
+            for req_phrase in ("NEVER enter trends `INSIDE_ORB`", "VIX 13.0-18.5", "dte_nifty >= 0.7", "OPTION_SELLING_ENABLED=false", "remaining_daily_loss_headroom", "call_wall_strike"):
                 assert req_phrase in aligned_prompt, f"System prompt missing aligned rule '{req_phrase}'"
 
-            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience verified cleanly")
+            # H) 4-State Market Brain (Candlestick Reversal, Momentum Deceleration, Neutral Box Breakout,
+            # FAST Option Chain LB/SB/SC/LU + Wall Exhaustion + 2x Volume Surge) & Dec 14 Anti-Panic / Capital Fixes
+            import datetime as _h_dt
+            import pytz as _h_pytz
+            _h_ist = _h_pytz.timezone("Asia/Kolkata")
+            t_h0 = int(_h_ist.localize(_h_dt.datetime(2026, 12, 14, 9, 15, 0)).timestamp())
+            # Build 40 x 1m bars (8 x 5m): ORB [25900..25960], strong drop -160 pts across bars 3-4,
+            # decelerating small bars 5-6 (exhaustion_ratio <= 0.48), then 5m bar 7 forms a bullish HAMMER!
+            rev_hm_bars = []
+            for bi in range(40):
+                b5 = bi // 5
+                if b5 < 3:
+                    op, hi, lo, cl = 25950.0, 25958.0, 25905.0, 25920.0
+                elif b5 == 3:
+                    op, hi, lo, cl = 25920.0, 25922.0, 25835.0, 25840.0
+                elif b5 == 4:
+                    op, hi, lo, cl = 25840.0, 25842.0, 25770.0, 25775.0
+                elif b5 in (5, 6):
+                    # Shrinking selling bodies (momentum deceleration!)
+                    op, hi, lo, cl = 25775.0, 25782.0, 25762.0, 25772.0 if b5 == 5 else 25770.0
+                else:
+                    # 5m HAMMER: long lower wick dipping to 25740, small body closing near high 25792
+                    min_i = bi % 5
+                    if min_i == 0:
+                        op, hi, lo, cl = 25786.0, 25790.0, 25765.0, 25770.0
+                    elif min_i in (1, 2):
+                        op, hi, lo, cl = 25770.0, 25772.0, 25740.0, 25748.0
+                    else:
+                        op, hi, lo, cl = 25750.0, 25795.0, 25748.0, 25792.0
+                rev_hm_bars.append({"timestamp": t_h0 + bi * 60, "open": op, "high": hi, "low": lo, "close": cl, "volume": 10000})
+            st_hm = compute_short_term_technicals(
+                rev_hm_bars, spot=25792.0, vwap=25865.0, pdh=25980.0, pdl=25730.0,
+                prev_close=25940.0, vix_ltp=15.0, is_open=True, session_date="2026-12-14"
+            )
+            assert st_hm["candle_pattern"] in ("HAMMER", "DRAGONFLY_DOJI", "BULLISH_ENGULFING") and st_hm["candle_bias"] == "BULLISH", (
+                f"Expected bullish reversal candle anatomy: {st_hm}"
+            )
+            assert st_hm["momentum_deceleration"] == "BULL_DECEL_BOTTOM" and st_hm["exhaustion_ratio"] <= 0.48, (
+                f"Expected BULL_DECEL_BOTTOM deceleration: {st_hm}"
+            )
+
+            # Neutral Box Breakout inside wide morning ORB (e.g. OR [25750..25960] -> tight box [25810..25835] -> breakout 25848)
+            box_bars = []
+            for bi in range(60):
+                b5 = bi // 5
+                if b5 < 3:
+                    op, hi, lo, cl = 25940.0, 25955.0, 25755.0, 25820.0
+                elif b5 < 6:
+                    op, hi, lo, cl = 25818.0, 25834.0, 25810.0, 25822.0
+                elif b5 < 11:
+                    op, hi, lo, cl = 25820.0, 25832.0, 25812.0, 25824.0
+                else:
+                    op, hi, lo, cl = 25825.0, 25852.0, 25824.0, 25848.0
+                box_bars.append({"timestamp": t_h0 + bi * 60, "open": op, "high": hi, "low": lo, "close": cl, "volume": 10000})
+            st_box = compute_short_term_technicals(
+                box_bars, spot=25848.0, vwap=25820.0, pdh=25960.0, pdl=25740.0,
+                prev_close=25880.0, vix_ltp=14.8, is_open=True, session_date="2026-12-14"
+            )
+            assert st_box["orb_state"] == "INSIDE_ORB" and st_box["neutral_box_active"] is True and st_box["neutral_box_breakout"] == "BULL_BREAKOUT", (
+                f"Expected Neutral Box BULL_BREAKOUT inside wide ORB: {st_box}"
+            )
+
+            # FAST Option Chain LB/SB/SC/LU + Put Wall Exhaustion + >= 1.8x Strike Volume Surge + FAILED_AUCTION_REVERSAL unlock
+            fast_oc_state = {
+                "market_time": "12:25:00",
+                "session_context": {"market_time": "12:25:00", "is_market_open": True, "new_entries_allowed": True, "market_session": "MIDDAY_CONSOLIDATION", "minutes_since_open": 190},
+                "indices": {
+                    "NIFTY50": {
+                        "ltp": 25810.0, "vwap": 25855.0, "spot_eq_vwap": 25855.0, "dist_to_vwap": -45.0,
+                        "short_term": {
+                            "momentum_5m_pts": 18.0, "momentum_15m_pts": 16.0, "ema9_5m": 25798.0, "ema21_5m": 25825.0,
+                            "ema9_dist_pts": 12.0, "ema_cross_5m": "BEARISH", "atr_5m_pts": 18.0, "adx14_5m": 22.0,
+                            "rsi14_5m": 46.0, "rsi_divergence": "NONE", "market_structure": "BULLISH_CHOCH",
+                            "orb_state": "BELOW_ORB_LOW", "bounce_from_30m_low_pts": 48.0, "bounce_from_day_low_pts": 148.0,
+                            "drop_from_day_high_pts": 165.0, "late_call_chase": False, "late_put_chase": False,
+                            "candle_pattern": "HAMMER", "candle_bias": "BULLISH",
+                            "momentum_deceleration": "BULL_DECEL_BOTTOM", "exhaustion_ratio": 0.30,
+                        },
+                    },
+                    "BANKNIFTY": {"ltp": 64250.0, "vwap": 64320.0, "spot_eq_vwap": 64320.0, "short_term": {"momentum_5m_pts": 35.0, "momentum_15m_pts": 30.0, "ema_cross_5m": "BEARISH"}},
+                    "INDIAVIX": {"ltp": 14.9, "pct_change": -0.8},
+                },
+                "orderflow": {"NIFTY_CVD": 20000, "delta_nifty_cvd_1m": 4200, "NIFTY_PCR": 1.15},
+                "options_data": {
+                    "NIFTY_GEX": -45e9, "NIFTY_MAXPAIN": 25850.0,
+                    "NIFTY_CE_OI_SHIFT_15M": -900_000, "NIFTY_PE_OI_SHIFT_15M": 1_800_000,
+                    "chain": {
+                        "NIFTY": {
+                            "25750CE": {"ltp": 145.0, "delta_ltp_1m": 6.5, "oi": 1_000_000, "delta_oi": 120_000, "delta_volume": 40_000, "volume": 400_000},
+                            "25750PE": {"ltp": 55.0, "delta_ltp_1m": -5.0, "oi": 9_500_000, "delta_oi": -200_000, "delta_volume": 50_000, "volume": 500_000},
+                            "25800CE": {"ltp": 112.0, "delta_ltp_1m": 8.0, "oi": 2_200_000, "delta_oi": 250_000, "delta_volume": 120_000, "volume": 900_000},
+                            "25800PE": {"ltp": 82.0, "delta_ltp_1m": -7.2, "oi": 5_000_000, "delta_oi": -350_000, "delta_volume": 55_000, "volume": 450_000},
+                            "25850CE": {"ltp": 84.0, "delta_ltp_1m": 5.0, "oi": 4_100_000, "delta_oi": -100_000, "delta_volume": 45_000, "volume": 380_000},
+                            "25850PE": {"ltp": 110.0, "delta_ltp_1m": -4.0, "oi": 1_900_000, "delta_oi": -50_000, "delta_volume": 35_000, "volume": 300_000},
+                            "25950CE": {"ltp": 40.0, "delta_ltp_1m": 2.0, "oi": 8_500_000, "delta_oi": 400_000, "delta_volume": 30_000, "volume": 250_000},
+                        }
+                    },
+                },
+                "heavyweights_meta": {"hw_momentum_5m_pct": 0.20, "hw_momentum_15m_pct": 0.18},
+                "expiry_context": {"dte_nifty": 1.5},
+            }
+            fast_oc_state["quant_intel"] = compute_institutional_quant_intel(fast_oc_state)
+            qi_oc = fast_oc_state["quant_intel"]
+            assert qi_oc["put_wall_strike"] == 25750 and qi_oc["call_wall_strike"] == 25950, f"Bad walls: {qi_oc}"
+            assert qi_oc["atm_ce_trend"] == "LB" and qi_oc["atm_pe_trend"] == "LU", f"Bad quadrants: {qi_oc}"
+            assert qi_oc["strike_vol_surge_ratio"] >= 1.8 and qi_oc["premium_exhaustion_signal"] == "PUT_EXHAUSTION_BOTTOM", f"Bad OC surge/exhaust: {qi_oc}"
+            q_rev_oc = evaluate_quant_alpha(fast_oc_state, "NIFTY50")
+            assert q_rev_oc["market_phase"] == "REVERSAL_WATCH_BOTTOM" and q_rev_oc["playbook"] == "FAILED_AUCTION_REVERSAL" and q_rev_oc["recommended_action"] == "ENTER_CALL", (
+                f"Expected Hammer+Decel+PutExhaustion to unlock FAILED_AUCTION_REVERSAL ENTER_CALL: {q_rev_oc}"
+            )
+
+            # Neutral Box Breakout unlocks CONSOLIDATION_EXPANSION_BREAKOUT inside INSIDE_ORB, while extended -1.2 ATR flush is blocked
+            nbox_state = copy.deepcopy(trend_pb_state)
+            nbox_state["market_time"] = "10:35:00"
+            nbox_state["session_context"] = {"market_time": "10:35:00", "is_market_open": True, "new_entries_allowed": True, "market_session": "MORNING_TREND", "minutes_since_open": 80}
+            nbox_state["indices"]["NIFTY50"]["short_term"].update({
+                "orb_state": "INSIDE_ORB", "neutral_box_active": True, "neutral_box_breakout": "BULL_BREAKOUT",
+                "consolidation_breakout": "BULLISH_CONSOL_BREAKOUT", "pullback_curl_signal": "", "bars_5m_count": 20,
+            })
+            nbox_state["quant_intel"] = dict(qi_oc, oi_unwind_signal="NONE", ce_oi_shift_15m=0, pe_oi_shift_15m=0, oi_flow_bias="BALANCED_FLOW", premium_exhaustion_signal="NONE")
+            q_nbox = evaluate_quant_alpha(nbox_state, "NIFTY50")
+            assert q_nbox["playbook"] == "CONSOLIDATION_EXPANSION_BREAKOUT" and q_nbox["recommended_action"] == "ENTER_CALL", (
+                f"Neutral Box Breakout should trigger CONSOLIDATION_EXPANSION_BREAKOUT inside wide ORB: {q_nbox}"
+            )
+            flush_put_st = copy.deepcopy(trend_pb_state)
+            flush_put_st["indices"]["NIFTY50"].update({"ltp": 25660.0, "vwap": 25790.0, "spot_eq_vwap": 25790.0, "dist_to_vwap": -130.0})
+            flush_put_st["indices"]["NIFTY50"]["short_term"].update({
+                "orb_state": "BELOW_ORB_LOW", "ema9_5m": 25690.0, "ema21_5m": 25735.0, "ema9_dist_pts": -30.0,
+                "ema_cross_5m": "BEARISH", "atr_5m_pts": 20.0, "momentum_5m_pts": -24.0, "momentum_15m_pts": -40.0,
+                "pullback_curl_signal": "BEARISH_PULLBACK_CURL", "bars_5m_count": 20, "market_structure": "LH_LL_DOWNTREND",
+            })
+            flush_put_st["indices"]["BANKNIFTY"] = {"ltp": 63900.0, "vwap": 64200.0, "spot_eq_vwap": 64200.0, "short_term": {"momentum_5m_pts": -30.0, "momentum_15m_pts": -60.0, "ema_cross_5m": "BEARISH"}}
+            flush_put_st["orderflow"] = {"NIFTY_CVD": -50000, "delta_nifty_cvd_1m": -4000, "NIFTY_PCR": 0.78}
+            flush_put_st["quant_intel"] = compute_institutional_quant_intel(flush_put_st)
+            q_flush = evaluate_quant_alpha(flush_put_st, "NIFTY50")
+            assert q_flush["playbook"] != "TREND_PULLBACK_TO_VALUE", f"Overextended -1.30 ATR flush must NOT fire TREND_PULLBACK_TO_VALUE: {q_flush}"
+
+            # Dec 14 Guardrails: 1) Monthly ₹930 BankNifty rejected on ₹50k balance, 2) STRUCTURAL_STOP_INTACT blocks -0.3R LLM panic EXIT, 3) CHOP_SHIELD 65%
+            await redis_db.set_json("SYSTEM_SETTINGS:PAPER_FUNDS", 50000.0)
+            from core.database import set_setting as _set_db_setting
+            _set_db_setting("PAPER_FUNDS", "50000")
+            bn_hi_dte_dec = {
+                "action": "ENTER_PUT", "symbol": "OPT:BANKNIFTY:64400PE", "lots": 1, "confidence": 95, "entry_confidence": 95,
+                "provider": "quant_alpha_fasttrack", "_session_ctx": orb_ctx, "_dte": 15.0, "_vix_ltp": 15.0, "_vix_chg_pct": -0.5,
+                "_quant_intel": {"vwap_zscore": -1.1}, "_orderflow": {"delta_banknifty_cvd_1m": -5000},
+                "_short_term": {"atr_5m_pts": 65.0, "orb_state": "BELOW_ORB_LOW", "adx14_5m": 25.0, "momentum_5m_pts": -35.0, "momentum_15m_pts": -65.0, "ema_cross_5m": "BEARISH", "ema9_dist_pts": -20.0, "market_structure": "LH_LL_DOWNTREND"},
+            }
+            await redis_db.set_json("LTP:OPT:BANKNIFTY:64400PE", {"ltp": 930.0, "bid": 929.0, "ask": 931.0, "timestamp": time.time()})
+            await redis_db.set_json("LTP:INDEX:NIFTYBANK", {"ltp": 64250.0, "timestamp": time.time()})
+            quant_rm.enforce_market_hours = False
+            quant_rm.is_halted = False
+            quant_rm.consecutive_losses = 0
+            quant_rm.daily_pnl = 0.0
+            quant_rm.last_trade_closed_time = 0.0
+            await quant_rm.process_decision(bn_hi_dte_dec)
+            assert bn_hi_dte_dec["risk_controls"]["execution_authorized"] is False and any("MONTHLY_CONTRACT_CAPITAL_RISK" in r for r in bn_hi_dte_dec["risk_controls"]["block_reasons"]), (
+                f"Oversized 15-DTE ₹930 BankNifty lot must be rejected on ₹50k account: {bn_hi_dte_dec['risk_controls']}"
+            )
+            # Structural Stop Intact blocks premature LLM EXIT at -0.30R while spot stays clear of stop and VWAP
+            st_pos_guard = {
+                "OPT:NIFTY:26000PE": {
+                    "net_qty": 65, "avg_price": 180.0, "entry_time": time.time() - 900,
+                    "initial_sl_dist": 25.0, "structural_index_stop": 25910.0,
+                }
+            }
+            await redis_db.set_json("PAPER_POSITIONS", st_pos_guard)
+            await quant_rm.paper_trader.hydrate_from_redis()
+            await redis_db.set_json("LTP:OPT:NIFTY:26000PE", {"ltp": 172.5, "bid": 172.0, "ask": 173.0, "timestamp": time.time()})
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "indices": {"NIFTY50": {"ltp": 25820.0, "vwap": 25880.0, "spot_eq_vwap": 25880.0}},
+                "quant_signal": {"reversal_detected": "NONE"},
+            })
+            panic_exit_dec = {"action": "EXIT", "symbol": "OPT:NIFTY:26000PE", "confidence": 42, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+            await quant_rm.process_decision(panic_exit_dec)
+            assert panic_exit_dec["risk_controls"]["execution_authorized"] is False and "STRUCTURAL_STOP_INTACT" in panic_exit_dec["risk_controls"]["block_reasons"], (
+                f"Panic -0.30R LLM EXIT must be blocked while spot 25820 < stop 25910 & VWAP 25880: {panic_exit_dec['risk_controls']}"
+            )
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await quant_rm.paper_trader.hydrate_from_redis()
+            quant_rm.consecutive_losses = 3
+            quant_rm.daily_pnl = -2800.0
+            quant_rm.is_halted = False
+            await quant_rm._update_pnl_state()
+            assert quant_rm.is_halted is False and quant_rm.cooldown_source == "CHOP_LOSS_COOLDOWN", (
+                f"CHOP_SHIELD 65% must NOT halt at -₹2800 (56% of ₹5000): halted={quant_rm.is_halted}, src={quant_rm.cooldown_source}"
+            )
+
+            # I) YES SECURITIES Option Risk Hardening Verification:
+            # 1. Percentage-normalized Theta Stagnation & Bleed Exit (fixes ₹900+ BankNifty dead-band)
+            bn_theta = RiskManager.should_exit_theta_stagnation(930.0, 920.0, 934.0, 916.0, 950.0, structural_index_stop=0.0)
+            assert bn_theta and "Theta Protection" in bn_theta, f"₹930 BankNifty 18pt chop over 15m must trigger Theta Protection: {bn_theta}"
+            bn_trend = RiskManager.should_exit_theta_stagnation(930.0, 975.0, 980.0, 925.0, 950.0, structural_index_stop=0.0)
+            assert bn_trend is None, f"Healthy trending BankNifty must NOT exit on Theta Protection: {bn_trend}"
+            st_bleed_skip = RiskManager.should_exit_theta_stagnation(180.0, 170.0, 182.0, 169.0, 1250.0, structural_index_stop=25900.0)
+            assert st_bleed_skip is None, f"Structural Spot Chandelier trades must wait for index stop instead of 20m bleed cut: {st_bleed_skip}"
+            ai_bleed_cut = RiskManager.should_exit_theta_stagnation(180.0, 170.0, 182.0, 169.0, 1250.0, structural_index_stop=0.0)
+            assert ai_bleed_cut and "Theta Decay Bleed Exit" in ai_bleed_cut, f"Non-structural >20m -5.5% bleed must trigger Theta Bleed Cut: {ai_bleed_cut}"
+
+            # 2. Structural disaster SL scaling & Groww anti-gap SL buffer
+            assert RiskManager.structural_disaster_sl_pts(190.0) == 41.80
+            assert RiskManager.structural_disaster_sl_pts(930.0) == 148.80
+            from execution_engine.groww_router import GrowwRouter as _GRCheck
+            assert _GRCheck._sl_limit_price(200.0, side="SELL", tick_size=0.05) == 184.0
+            assert _GRCheck._sl_limit_price(30.0, side="SELL", tick_size=0.05) == 27.0
+
+            # 3. Pre-trade R:R floor, OI-wall runway check, and daily loss headroom guard
+            rr_bad = RiskManager.validate_pretrade_rr_and_runway(
+                raw_action="ENTER_CALL", est_px=190.0, est_sl_pts=25.0, ai_sl_val=165.0, ai_tp_val=210.0,
+                ai_strike_matched=True, has_struct_stop=False, has_validated_sig=False, min_rr=1.4,
+                spot_now=25900.0, atr_entry=18.0, idx_scale=1.0, qi={"call_wall": 26100.0}, squeeze_unwind_ok=False,
+            )
+            assert rr_bad and "POOR_RISK_REWARD_RATIO" in rr_bad, f"0.8R target must be rejected: {rr_bad}"
+            oi_bad = RiskManager.validate_pretrade_rr_and_runway(
+                raw_action="ENTER_CALL", est_px=190.0, est_sl_pts=20.0, ai_sl_val=170.0, ai_tp_val=230.0,
+                ai_strike_matched=True, has_struct_stop=False, has_validated_sig=False, min_rr=1.4,
+                spot_now=25990.0, atr_entry=18.0, idx_scale=1.0, qi={"call_wall_strike": 26000.0, "oi_unwind_signal": ""}, squeeze_unwind_ok=False,
+            )
+            assert oi_bad and "OI_WALL_RUNWAY_CAPPED" in oi_bad, f"Buying 10pt below intact CE wall_strike must be blocked: {oi_bad}"
+
+            # BankNifty index isolation: NIFTY LONG_GAMMA_PIN / call_wall_strike must never leak onto BANKNIFTY
+            bn_isolated_st = {
+                "indices": {
+                    "NIFTY50": {"ltp": 25990.0, "short_term": {"atr_5m_pts": 18.0}},
+                    "BANKNIFTY": {
+                        "ltp": 64500.0, "spot_eq_vwap": 64300.0, "dist_to_vwap": 200.0,
+                        "short_term": {
+                            "atr_5m_pts": 55.0, "orb_state": "ABOVE_ORB_HIGH", "ema_cross_5m": "BULLISH",
+                            "market_structure": "HH_HL_UPTREND", "momentum_5m_pts": 45.0, "momentum_15m_pts": 95.0,
+                            "adx14_5m": 28.0, "ema9_5m": 64470.0, "ema9_dist_pts": 30.0, "pullback_curl_signal": "BULLISH_PULLBACK_CURL", "bars_5m_count": 20,
+                        },
+                    },
+                },
+                "orderflow": {"delta_banknifty_cvd_1m": 3200},
+                "quant_intel": {"gamma_regime": "LONG_GAMMA_PIN", "pin_risk": "HIGH", "seller_trap_risk": "HIGH_CALL_WRITER_CAP", "call_wall_strike": 26000.0},
+            }
+            q_bn_iso = evaluate_quant_alpha(bn_isolated_st, "BANKNIFTY")
+            assert q_bn_iso["intraday_regime"] != "EXPIRY_PIN" and q_bn_iso["recommended_action"] == "ENTER_CALL", (
+                f"NIFTY EXPIRY_PIN/seller_trap must not leak onto BANKNIFTY signal: {q_bn_iso}"
+            )
+            bn_veto_leak = await quant_rm._check_anti_late_chase("ENTER_CALL", "OPT:BANKNIFTY:64400CE", {
+                "confidence": 95, "_session_ctx": orb_ctx, "_vix_ltp": 14.5, "_vix_chg_pct": 0.0,
+                "_short_term": bn_isolated_st["indices"]["BANKNIFTY"]["short_term"],
+                "_quant_intel": bn_isolated_st["quant_intel"],
+                "_orderflow": bn_isolated_st["orderflow"],
+            }, False)
+            assert bn_veto_leak is None, f"NIFTY pin/seller_trap must not veto valid BANKNIFTY entry: {bn_veto_leak}"
+
+            exec_synced = await quant_rm.sync_execution_state()
+            assert "remaining_daily_loss_headroom" in exec_synced and float(exec_synced.get("min_pretrade_rr") or 0) >= 1.4, (
+                f"sync_execution_state missing headroom/min_pretrade_rr: {exec_synced}"
+            )
+
+            quant_rm.consecutive_losses = 0
+            quant_rm.daily_pnl = -4200.0
+            quant_rm.is_halted = False
+            quant_rm.last_trade_closed_time = 0.0
+            await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 190.0, "bid": 189.5, "ask": 190.5, "timestamp": time.time()})
+            await redis_db.set_json("FULL_MARKET_STATE", {"indices": {"NIFTY50": {"ltp": 25920.0, "short_term": {"atr_5m_pts": 18.0}}}})
+            hd_dec = {
+                "action": "ENTER_CALL", "symbol": "OPT:NIFTY:25850CE", "lots": 1, "confidence": 95, "entry_confidence": 95,
+                "stop_loss": 168.0, "take_profit": 230.0, "provider": "tokenrouter", "_session_ctx": orb_ctx,
+                "_vix_ltp": 14.5, "_vix_chg_pct": -0.5, "_dte": 2.0, "_quant_intel": {"vwap_zscore": 0.9},
+                "_orderflow": {"delta_nifty_cvd_1m": 3500},
+                "_short_term": {"atr_5m_pts": 18.0, "orb_state": "ABOVE_ORB_HIGH", "adx14_5m": 24.0, "momentum_5m_pts": 18.0, "momentum_15m_pts": 26.0, "ema_cross_5m": "BULLISH", "ema9_5m": 25910.0, "ema21_5m": 25890.0, "market_structure": "HH_HL_UPTREND"},
+            }
+            await quant_rm.process_decision(hd_dec)
+            assert hd_dec["risk_controls"]["execution_authorized"] is False and "DAILY_RISK_HEADROOM_EXCEEDED" in hd_dec["risk_controls"]["block_reasons"], (
+                f"Opening a ₹1600-risk trade with only ₹800 remaining daily headroom must be blocked: {hd_dec['risk_controls']}"
+            )
+            quant_rm.enforce_market_hours = orig_enf_hours
+            quant_rm.consecutive_losses = 0
+            quant_rm.daily_pnl = 0.0
+            quant_rm.is_halted = False
+
+            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience, and 4-State Candle/Decel/NeutralBox/OC-Matrix/Dec14 Fixes verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

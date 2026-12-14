@@ -203,6 +203,87 @@ class RiskManager:
         return mid >= 20.0 and ((spread / mid) * 100.0) > max_pct
 
     @staticmethod
+    def structural_disaster_sl_pts(avg_price: float) -> float:
+        """Worst-case option disaster SL ceiling (22% for standard options, 16% above ₹400) for structural trades."""
+        avg_p = max(1.0, float(avg_price or 0.0))
+        pct = 0.16 if avg_p >= 400.0 else 0.22
+        return round(avg_p * pct, 2)
+
+    @staticmethod
+    def should_exit_theta_stagnation(
+        avg_price: float,
+        ltp: float,
+        highest_price: float,
+        lowest_price: float,
+        hold_time_sec: float,
+        structural_index_stop: float = 0.0,
+    ) -> Optional[str]:
+        """
+        Percentage-normalized sideways theta stagnation detector.
+        Scales flat-range/net-move bands for high-premium BankNifty options alongside Nifty,
+        and cuts prolonged >20m non-structural underwater theta bleed.
+        """
+        if hold_time_sec <= 900.0 or avg_price <= 0:
+            return None
+        avg_p = max(1.0, float(avg_price))
+        range_pts = abs(float(highest_price) - float(lowest_price))
+        net_move = abs(float(ltp) - avg_p)
+        max_range_pts = max(6.0, round(avg_p * 0.025, 2))
+        max_net_pts = max(4.0, round(avg_p * 0.015, 2))
+        if range_pts <= max_range_pts and net_move <= max_net_pts:
+            return f"Theta Protection Auto-Exit (>15m stagnant option, range={range_pts:.1f}pt <= {max_range_pts:.1f}pt)"
+        if float(structural_index_stop or 0.0) <= 0.0 and hold_time_sec > 1200.0:
+            max_favorable = float(highest_price) - avg_p
+            loss_pts = avg_p - float(ltp)
+            if max_favorable < max(6.0, avg_p * 0.03) and loss_pts >= max(8.0, avg_p * 0.045):
+                return f"Theta Decay Bleed Exit (>20m underwater -{loss_pts:.1f}pt without >=3% follow-through)"
+        return None
+
+    @staticmethod
+    def validate_pretrade_rr_and_runway(
+        raw_action: str,
+        est_px: float,
+        est_sl_pts: float,
+        ai_sl_val: float,
+        ai_tp_val: float,
+        ai_strike_matched: bool,
+        has_struct_stop: bool,
+        has_validated_sig: bool,
+        min_rr: float,
+        spot_now: float,
+        atr_entry: float,
+        idx_scale: float,
+        qi: Optional[Dict[str, Any]],
+        squeeze_unwind_ok: bool,
+    ) -> Optional[str]:
+        """
+        Validates planned Reward:Risk ratio on explicit-target discretionary entries and blocks
+        entries trapped immediately below/above an intact Call/Put OI wall without breakout unwinding.
+        """
+        if not has_validated_sig and not has_struct_stop and est_px > 0 and ai_tp_val > est_px:
+            dyn_floor_sl = max(1.0, round(est_px - est_sl_pts, 2))
+            planned_sl = ai_sl_val if (ai_strike_matched and dyn_floor_sl < ai_sl_val < (est_px - 0.5)) else dyn_floor_sl
+            risk_pts = max(1.0, est_px - planned_sl)
+            reward_pts = ai_tp_val - est_px
+            rr = reward_pts / risk_pts
+            if rr < min_rr:
+                return f"POOR_RISK_REWARD_RATIO:{rr:.2f}<{min_rr:.2f}"
+
+        if not has_validated_sig and spot_now > 0 and not squeeze_unwind_ok and idx_scale <= 1.05:
+            qi_d = qi if isinstance(qi, dict) else {}
+            oi_unwind = str(qi_d.get("oi_unwind_signal") or "").upper()
+            min_runway = max(15.0 * idx_scale, round(atr_entry * 0.85, 1))
+            if raw_action == "ENTER_CALL" and oi_unwind != "CALL_WRITERS_UNWINDING":
+                c_wall = float(qi_d.get("call_wall_strike") or qi_d.get("call_wall") or 0.0)
+                if c_wall > 0 and 0.0 < (c_wall - spot_now) < min_runway:
+                    return f"OI_WALL_RUNWAY_CAPPED:CE_{int(c_wall)}({c_wall - spot_now:.1f}pt<{min_runway:.1f}pt)"
+            elif raw_action == "ENTER_PUT" and oi_unwind != "PUT_WRITERS_UNWINDING":
+                p_wall = float(qi_d.get("put_wall_strike") or qi_d.get("put_wall") or 0.0)
+                if p_wall > 0 and 0.0 < (spot_now - p_wall) < min_runway:
+                    return f"OI_WALL_RUNWAY_CAPPED:PE_{int(p_wall)}({spot_now - p_wall:.1f}pt<{min_runway:.1f}pt)"
+        return None
+
+    @staticmethod
     def compute_dynamic_sl_distance(
         avg_price: float,
         delta: float = 0.5,
@@ -343,7 +424,7 @@ class RiskManager:
             )
             return (
                 drop_30m >= (22.0 * idx_scale_v)
-                and drop_day <= (135.0 * idx_scale_v)
+                and drop_day <= (280.0 * idx_scale_v)
                 and below_ema9
                 and mom_5m_signed <= (-10.0 * idx_scale_v)
                 and mom_15m_signed <= (-15.0 * idx_scale_v)
@@ -366,7 +447,7 @@ class RiskManager:
             )
             return (
                 bounce_30m >= (22.0 * idx_scale_v)
-                and bounce_day <= (135.0 * idx_scale_v)
+                and bounce_day <= (280.0 * idx_scale_v)
                 and above_ema9
                 and mom_5m_signed >= (10.0 * idx_scale_v)
                 and mom_15m_signed >= (15.0 * idx_scale_v)
@@ -589,7 +670,7 @@ class RiskManager:
             elif self.consecutive_losses >= 5 or (
                 self.max_consecutive_losses > 0
                 and self.consecutive_losses >= self.max_consecutive_losses
-                and self.daily_pnl <= -(self.max_daily_loss * 0.40)
+                and self.daily_pnl <= -(self.max_daily_loss * 0.65)
             ):
                 self.is_halted = True
                 logger.critical(
@@ -1099,6 +1180,7 @@ class RiskManager:
                 else bool(getattr(self.groww_router, "session_token", None))
             )
         )
+        realized_today = round(self.daily_pnl if abs(self.daily_pnl) > 0 else total_realized, 2)
         exec_state = {
             "mode": self.mode,
             "is_halted": self.is_halted,
@@ -1107,9 +1189,12 @@ class RiskManager:
             "is_market_open": session_ctx.get("is_market_open"),
             "new_entries_allowed": session_ctx.get("new_entries_allowed"),
             "open_positions": open_positions,
-            "realized_pnl_today": round(self.daily_pnl if abs(self.daily_pnl) > 0 else total_realized, 2),
+            "realized_pnl_today": realized_today,
             "unrealized_pnl": round(total_unrealized, 2),
             "capital_available": round(capital_available, 2),
+            "max_daily_loss": round(float(self.max_daily_loss), 2),
+            "remaining_daily_loss_headroom": round(max(0.0, float(self.max_daily_loss) + min(0.0, realized_today)), 2),
+            "min_pretrade_rr": round(float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4), 2),
             "trades_executed_today": self.daily_trades_count,
             "max_daily_trades": self.max_daily_trades,
             "consecutive_losses": self.consecutive_losses,
@@ -1153,7 +1238,7 @@ class RiskManager:
         elif self.consecutive_losses >= 5 or (
             self.max_consecutive_losses > 0
             and self.consecutive_losses >= self.max_consecutive_losses
-            and self.daily_pnl <= -(self.max_daily_loss * 0.40)
+            and self.daily_pnl <= -(self.max_daily_loss * 0.65)
         ):
             logger.critical(
                 f"MAX CONSECUTIVE LOSSES + DRAWDOWN EXCEEDED! {self.consecutive_losses}/{self.max_consecutive_losses} (PnL=₹{self.daily_pnl:.2f}). Halting."
@@ -1621,11 +1706,93 @@ class RiskManager:
                         "INSUFFICIENT_CAPITAL",
                         f"Capital Guard: 1 lot of {symbol} (~₹{est_px * base_lot:.0f}) exceeds available balance ₹{avail_capital:.0f}.",
                     )
-                # Cap lot count by per-trade Rupee risk budget (2.5% of capital / max 40% of daily loss limit)
+                # Reject oversized 8+ DTE monthly contracts on < ₹1L accounts & single-lot risks violating daily budget
+                dte_explicit = decision.get("_dte")
+                if dte_explicit is not None and float(dte_explicit) >= 8.0 and avail_capital < 100000.0 and est_px >= 450.0 and (est_px * base_lot) > (avail_capital * 0.50):
+                    await self.sync_execution_state()
+                    return _deny(
+                        "MONTHLY_CONTRACT_CAPITAL_RISK",
+                        f"Risk Guard: Rejecting {symbol} ({float(dte_explicit):.1f}-DTE ~₹{est_px * base_lot:.0f} > 50% of ₹{avail_capital:.0f} balance).",
+                    )
+                # Cap lot count by instrument-aware per-trade risk budget (real delta/ATR & structural stop) & daily loss headroom
                 cap_pct = float(getattr(settings, "MAX_TRADE_RISK_PCT", 0.025) or 0.025)
                 trade_risk_budget = max(1250.0, min(self.max_daily_loss * 0.45, avail_capital * cap_pct if avail_capital > 0 else 1500.0))
-                est_sl_pts = self.compute_dynamic_sl_distance(est_px, 0.60, 20.0, tight_mode=bool(is_expiry_dte))
-                per_lot_risk = max(1.0, est_sl_pts * base_lot)
+                idx_entry_key = "BANKNIFTY" if "BANK" in symbol.upper() else "NIFTY50"
+                idx_scale_entry = 2.5 if idx_entry_key == "BANKNIFTY" else 1.0
+                greek_entry = await redis_db.get_json(f"GREEKS:{symbol}") or {}
+                opt_delta_entry = max(0.35, min(0.95, abs(float(greek_entry.get("delta") or 0.60))))
+                st_dec_entry = decision.get("_short_term") if isinstance(decision.get("_short_term"), dict) else {}
+                st_entry_full = await redis_db.get_json("FULL_MARKET_STATE") or {}
+                idx_entry_live = (st_entry_full.get("indices") or {}).get(idx_entry_key) or {}
+                st_live_sub = idx_entry_live.get("short_term") if isinstance(idx_entry_live.get("short_term"), dict) else {}
+                atr_entry = float(st_dec_entry.get("atr_5m_pts") or st_live_sub.get("atr_5m_pts") or (45.0 if idx_entry_key == "BANKNIFTY" else 20.0))
+                spot_entry_px = float(idx_entry_live.get("ltp") or 0.0)
+
+                est_sl_pts = self.compute_dynamic_sl_distance(
+                    est_px, opt_delta_entry, atr_entry, tight_mode=bool(is_expiry_dte or is_scalp_setup)
+                )
+                struct_idx_entry = float((decision.get("_quant_signal") or {}).get("suggested_index_stop") or 0.0)
+                if struct_idx_entry > 0:
+                    disaster_cap_pts = self.structural_disaster_sl_pts(est_px)
+                    if spot_entry_px > 0:
+                        idx_opt_sl = max(est_sl_pts, round(abs(spot_entry_px - struct_idx_entry) * max(0.45, opt_delta_entry) * 1.15, 2))
+                        worst_sl_pts = min(disaster_cap_pts, idx_opt_sl)
+                    else:
+                        worst_sl_pts = max(est_sl_pts, disaster_cap_pts)
+                else:
+                    worst_sl_pts = est_sl_pts
+
+                try:
+                    ai_sl_chk = float(decision.get("stop_loss") or 0.0)
+                    ai_tp_chk = float(decision.get("take_profit") or 0.0)
+                except (TypeError, ValueError):
+                    ai_sl_chk, ai_tp_chk = 0.0, 0.0
+                qi_entry = (decision.get("_quant_intel") if isinstance(decision.get("_quant_intel"), dict) else (st_entry_full.get("quant_intel") or {})) if idx_entry_key == "NIFTY50" else {}
+                oi_unw_entry = str((qi_entry or {}).get("oi_unwind_signal") or "").upper()
+                sqz_entry_ok = (
+                    (raw_action == "ENTER_CALL" and oi_unw_entry == "CALL_WRITERS_UNWINDING")
+                    or (raw_action == "ENTER_PUT" and oi_unw_entry == "PUT_WRITERS_UNWINDING")
+                )
+                min_rr_cfg = float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4)
+                rr_veto = self.validate_pretrade_rr_and_runway(
+                    raw_action=raw_action,
+                    est_px=est_px,
+                    est_sl_pts=est_sl_pts,
+                    ai_sl_val=ai_sl_chk,
+                    ai_tp_val=ai_tp_chk,
+                    ai_strike_matched=ai_strike_matched,
+                    has_struct_stop=(struct_idx_entry > 0),
+                    has_validated_sig=(validated_sig is not None),
+                    min_rr=min_rr_cfg,
+                    spot_now=spot_entry_px,
+                    atr_entry=atr_entry,
+                    idx_scale=idx_scale_entry,
+                    qi=qi_entry,
+                    squeeze_unwind_ok=sqz_entry_ok,
+                )
+                if rr_veto:
+                    await self.sync_execution_state()
+                    return _deny(
+                        rr_veto,
+                        f"Risk-Reward Guard ({rr_veto}): insufficient target runway or asymmetric R:R for {symbol}.",
+                    )
+
+                per_lot_risk = max(1.0, worst_sl_pts * base_lot)
+                max_single_lot_risk = max(trade_risk_budget * 1.5, self.max_daily_loss * 0.65, 2200.0)
+                if avail_capital > 0 and per_lot_risk > max_single_lot_risk:
+                    await self.sync_execution_state()
+                    return _deny(
+                        "SINGLE_LOT_RISK_EXCEEDED",
+                        f"Risk Guard: 1 lot risk of {symbol} (~₹{per_lot_risk:.0f}) exceeds single-trade limit ₹{max_single_lot_risk:.0f}.",
+                    )
+                if self.daily_pnl < 0:
+                    rem_daily_budget = max(0.0, self.max_daily_loss + self.daily_pnl)
+                    if per_lot_risk > (rem_daily_budget * 1.15):
+                        await self.sync_execution_state()
+                        return _deny(
+                            "DAILY_RISK_HEADROOM_EXCEEDED",
+                            f"Risk Guard: 1 lot risk ₹{per_lot_risk:.0f} exceeds remaining daily loss headroom ₹{rem_daily_budget:.0f}.",
+                        )
                 risk_cap_lots = max(1, int(max(trade_risk_budget, self.max_daily_loss * 0.40) / per_lot_risk))
                 lots = min(lots, max_affordable_lots, risk_cap_lots)
 
@@ -1670,14 +1837,36 @@ class RiskManager:
                 hold_age = max(0.0, time.time() - entry_ts) if entry_ts > 0 else 999.0
                 min_hold_s = max(0, int(getattr(settings, "MIN_HOLD_SECONDS", 180) or 0))
                 is_conf_exit = bool(decision.get("_ai_confidence_exit")) or "AI CONFIDENCE EXIT" in str(reason or "").upper()
+                avg_chk = float(pos_chk.get("avg_price") or 0.0)
+                q_live_x = await self.paper_trader.get_live_quote(symbol)
+                ltp_chk = float((q_live_x or {}).get("ltp") or pos_chk.get("current_ltp") or avg_chk)
+                sl_d_chk = float(pos_chk.get("initial_sl_dist") or 18.0)
                 if is_conf_exit and hold_age < float(min_hold_s):
-                    avg_chk = float(pos_chk.get("avg_price") or 0.0)
-                    ltp_chk = float(pos_chk.get("current_ltp") or avg_chk)
-                    sl_d_chk = float(pos_chk.get("initial_sl_dist") or 18.0)
                     if avg_chk <= 0 or ltp_chk > (avg_chk - sl_d_chk * 0.75):
                         return _deny(
                             f"MIN_HOLD_TIME_ACTIVE:{int(hold_age)}s<{min_hold_s}s",
                             f"Anti-Churn Guard: Blocking premature confidence exit for {symbol} ({int(hold_age)}s < {min_hold_s}s).",
+                        )
+                struct_stop = float(pos_chk.get("structural_index_stop") or 0.0)
+                net_q_chk = int(pos_chk.get("net_qty") or 0)
+                if struct_stop > 0 and net_q_chk > 0 and avg_chk > 0:
+                    pnl_r = (ltp_chk - avg_chk) / max(10.0, sl_d_chk)
+                    st_ref_x = await redis_db.get_json("FULL_MARKET_STATE") or {}
+                    idx_x_key = "BANKNIFTY" if "BANK" in symbol.upper() else "NIFTY50"
+                    idx_x_doc = (st_ref_x.get("indices") or {}).get(idx_x_key) or {}
+                    spot_x = float(idx_x_doc.get("ltp") or 0.0)
+                    vwap_x = float(idx_x_doc.get("spot_eq_vwap") or idx_x_doc.get("vwap") or 0.0)
+                    qsig_x = st_ref_x.get("quant_signal_banknifty" if idx_x_key == "BANKNIFTY" else "quant_signal") or {}
+                    rev_x = str(qsig_x.get("reversal_detected") or "").upper()
+                    is_put_p = symbol.upper().endswith("PE")
+                    is_call_p = symbol.upper().endswith("CE")
+                    spot_clear = (is_put_p and spot_x > 0 and spot_x <= (struct_stop - 2.0)) or (is_call_p and spot_x > 0 and spot_x >= (struct_stop + 2.0))
+                    vwap_intact = (vwap_x <= 0) or (is_put_p and spot_x < vwap_x) or (is_call_p and spot_x > vwap_x)
+                    opp_rev = (is_put_p and rev_x == "BULLISH_BOTTOM_REVERSAL") or (is_call_p and rev_x == "BEARISH_TOP_REVERSAL")
+                    if spot_clear and vwap_intact and pnl_r > -0.65 and not opp_rev and (is_conf_exit or confidence < 85):
+                        return _deny(
+                            "STRUCTURAL_STOP_INTACT",
+                            f"Chandelier Guard: Blocking panic {raw_action} ({confidence}%) for {symbol} at {pnl_r:+.2f}R while spot {spot_x:.1f} stays clear of stop {struct_stop:.1f} & VWAP {vwap_x:.1f}.",
                         )
         else:
             qty = 0
@@ -2171,6 +2360,7 @@ class RiskManager:
         orb_state = str(st.get("orb_state") or qi.get("orb_state") or "")
         is_bn = "BANK" in (symbol + str(decision.get("instrument") or "")).upper()
         idx_scale_v = 2.5 if is_bn else 1.0
+        qi_opt = {} if is_bn else qi
         cvd_key = "delta_banknifty_cvd_1m" if is_bn else "delta_nifty_cvd_1m"
         cvd_3m_key = "delta_banknifty_cvd_3m" if is_bn else "delta_nifty_cvd_3m"
         has_cvd = isinstance(of, dict) and (cvd_key in of)
@@ -2188,7 +2378,7 @@ class RiskManager:
             mom_15m_signed=mom_15m_signed,
             dcvd=dcvd,
             has_cvd=has_cvd,
-            qi=qi,
+            qi=qi_opt,
             entry_conf=entry_conf,
             net_align=net_align,
             total_eval=total_eval,
@@ -2199,7 +2389,7 @@ class RiskManager:
             is_put=is_put,
             orb_state=orb_state,
             st=st,
-            qi=qi,
+            qi=(qi_opt or {"smt_divergence": qi.get("smt_divergence")}) if is_bn else qi,
             mom_5m_signed=mom_5m_signed,
             mom_15m_signed=mom_15m_signed,
             dcvd=dcvd,
@@ -2284,6 +2474,7 @@ class RiskManager:
         consol_break_ok = (
             setup_u in ("CONSOLIDATION_EXPANSION_BREAKOUT", "VWAP_ACCEPTANCE_TREND_DRIVE")
             or bool(st.get("consolidation_breakout"))
+            or bool(st.get("neutral_box_breakout"))
             or (
                 post_ib
                 and or_width_v >= (85.0 * idx_scale_v)
@@ -2292,7 +2483,7 @@ class RiskManager:
                 and ((is_call and dcvd >= 1500) or (is_put and dcvd <= -1500) or not has_cvd)
             )
         )
-        if orb_state == "INSIDE_ORB" and not consol_break_ok:
+        if orb_state == "INSIDE_ORB" and not consol_break_ok and not mean_rev_fade_ok:
             strong_inside_impulse = (
                 entry_conf >= 92.0
                 and abs(mom_5m_signed) >= (25.0 * idx_scale_v)
@@ -2307,11 +2498,11 @@ class RiskManager:
             return "SNIPER_SPIKE_CHASE:WAIT_PULLBACK"
 
         # Block option buying into Seller Pin/Wall Defense traps unless ADX >= 24 + explosive impulse or verified reversal confirms
-        gamma_reg = str(qi.get("gamma_regime") or "")
-        pin_risk = str(qi.get("pin_risk") or "")
-        mp_dist = float(qi.get("max_pain_dist_pts") or 0.0)
-        oi_bias = str(qi.get("oi_flow_bias") or "")
-        seller_trap = str(qi.get("seller_trap_risk") or "")
+        gamma_reg = str(qi_opt.get("gamma_regime") or "")
+        pin_risk = str(qi_opt.get("pin_risk") or "")
+        mp_dist = float(qi_opt.get("max_pain_dist_pts") or 0.0)
+        oi_bias = str(qi_opt.get("oi_flow_bias") or "")
+        seller_trap = str(qi_opt.get("seller_trap_risk") or "")
         adx_ok_break = adx_val is None or float(adx_val) >= 24.0
         strong_seller_override = (
             entry_conf >= 92.0
@@ -2777,8 +2968,8 @@ class RiskManager:
                 struct_idx_stop = float(pos.get("structural_index_stop") or 0.0)
                 sl_dist = self.compute_dynamic_sl_distance(avg_price, opt_delta, atr_5m, tight_mode=tight_mode)
                 if struct_idx_stop > 0:
-                    # Structural swing trades rely on completed index structure stop + 22% option disaster cap
-                    sl_dist = max(sl_dist, round(avg_price * 0.22, 2))
+                    # Structural swing trades rely on completed index structure stop + shared option disaster cap
+                    sl_dist = max(sl_dist, self.structural_disaster_sl_pts(avg_price))
                 init_r_dist = float(pos.get("initial_sl_dist") or sl_dist)
                 tsl_trigger_pts, tsl_trail_pts = self.compute_dynamic_tsl_params(
                     avg_price, opt_delta, atr_5m, tight_mode=tight_mode
@@ -2968,21 +3159,24 @@ class RiskManager:
                                 "reason": f"Thesis Invalidation Exit (EMA9 + 5m/15m Momentum + CVD Reversal @ ₹{ltp})",
                             }
 
-            # Time-Based Auto-Exit (Theta Protection — only after 15 mins of genuine sideways stagnation)
-            if hold_time > 900.0:
-                range_pts = abs(float(pos["highest_price"]) - float(pos["lowest_price"]))
-                net_move = abs(ltp - avg_price)
-                if range_pts <= 6.0 and net_move <= 4.0:
-                    logger.info(
-                        f"THETA PROTECTION [{self.mode}]: Exiting {symbol}. Stagnant for {int(hold_time)}s (range={range_pts:.1f}pt)."
-                    )
-                    return {
-                        "action": side,
-                        "symbol": symbol,
-                        "qty": abs(qty),
-                        "confidence": 100,
-                        "reason": "Theta Protection Auto-Exit (>15m stagnant option)",
-                    }
+            # Time-Based Auto-Exit (Percentage-normalized Theta Protection & Slow Underwater Bleed Cut)
+            theta_reason = self.should_exit_theta_stagnation(
+                avg_price=avg_price,
+                ltp=ltp,
+                highest_price=float(pos["highest_price"]),
+                lowest_price=float(pos["lowest_price"]),
+                hold_time_sec=hold_time,
+                structural_index_stop=float(pos.get("structural_index_stop") or 0.0),
+            )
+            if theta_reason:
+                logger.info(f"THETA PROTECTION [{self.mode}]: Exiting {symbol}. {theta_reason}")
+                return {
+                    "action": side,
+                    "symbol": symbol,
+                    "qty": abs(qty),
+                    "confidence": 100,
+                    "reason": theta_reason,
+                }
         return None
 
     async def monitor_open_positions(self):

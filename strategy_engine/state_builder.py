@@ -853,6 +853,19 @@ def compute_short_term_technicals(
         raw_put_stop = max(float(prev_5m["high"]), float(cur_5m["high"]), float(ema21)) + (atr_f_pb * 0.25)
         suggested_idx_stop_put = round(min(spot + atr_f_pb * 2.4, max(spot + atr_f_pb * 1.1, raw_put_stop)), 2)
 
+    pa_intel = _analyze_5m_price_action(
+        bars_5m_ohlc=bars_5m_ohlc,
+        today_bars=today_bars,
+        today_5m_ohlc=today_5m_ohlc,
+        atr_eff=atr_f_pb,
+        spot=spot,
+        mom_5m=mom_5m,
+        consolidation_breakout=consolidation_breakout,
+        idx_scale=idx_scale,
+    )
+    if pa_intel["consolidation_breakout"] and not consolidation_breakout:
+        consolidation_breakout = pa_intel["consolidation_breakout"]
+
     return {
         "momentum_5m_pts": mom_5m,
         "momentum_15m_pts": mom_15m,
@@ -897,10 +910,274 @@ def compute_short_term_technicals(
         "pullback_curl_signal": pullback_curl_signal,
         "suggested_idx_stop_call": suggested_idx_stop_call,
         "suggested_idx_stop_put": suggested_idx_stop_put,
+        "candle_pattern": pa_intel["candle_pattern"],
+        "candle_bias": pa_intel["candle_bias"],
+        "momentum_deceleration": pa_intel["momentum_deceleration"],
+        "exhaustion_ratio": pa_intel["exhaustion_ratio"],
+        "neutral_box_active": pa_intel["neutral_box_active"],
+        "neutral_box_high": pa_intel["neutral_box_high"],
+        "neutral_box_low": pa_intel["neutral_box_low"],
+        "neutral_box_breakout": pa_intel["neutral_box_breakout"],
         "bars_5m_count": len(bars_5m),
         "bars_session_date": latest_bar_day or None,
         "is_prior_session_bars": is_prior_session_bars,
     }
+
+
+def _bar_anatomy(bar: Dict[str, Any]) -> tuple[float, float, float, float, float, float, float, float]:
+    """Returns (open, high, low, close, range, body, upper_wick, lower_wick) for a 5m OHLC candle."""
+    o = float(bar.get("open") or 0.0)
+    h = float(bar.get("high") or o)
+    l = float(bar.get("low") or o)
+    c = float(bar.get("close") or o)
+    rng = max(0.01, h - l)
+    body = abs(c - o)
+    uwick = max(0.0, h - max(o, c))
+    lwick = max(0.0, min(o, c) - l)
+    return o, h, l, c, rng, body, uwick, lwick
+
+
+def _analyze_5m_price_action(
+    bars_5m_ohlc: List[Dict[str, float]],
+    today_bars: List[Dict[str, Any]],
+    today_5m_ohlc: List[Dict[str, float]],
+    atr_eff: float,
+    spot: float,
+    mom_5m: float,
+    consolidation_breakout: str,
+    idx_scale: float,
+) -> Dict[str, Any]:
+    """Detects 5m candlestick reversal patterns, momentum deceleration (exhaustion_ratio), and Neutral Box ranges."""
+    candle_pattern = "NONE"
+    candle_bias = "NEUTRAL"
+    momentum_deceleration = "NONE"
+    exhaustion_ratio = 1.0
+    neutral_box_active = False
+    neutral_box_high = 0.0
+    neutral_box_low = 0.0
+    neutral_box_breakout = ""
+    box_consol_brk = ""
+
+    if len(bars_5m_ohlc) >= 4:
+        b3, b2, b1 = bars_5m_ohlc[-3], bars_5m_ohlc[-2], bars_5m_ohlc[-1]
+        o3, h3, l3, c3, r3, bd3, _, _ = _bar_anatomy(b3)
+        o2, h2, l2, c2, r2, bd2, uw2, lw2 = _bar_anatomy(b2)
+        o1, h1, l1, c1, r1, bd1, uw1, lw1 = _bar_anatomy(b1)
+
+        ctx_bars = bars_5m_ohlc[-7:-1] if len(bars_5m_ohlc) >= 7 else bars_5m_ohlc[:-1]
+        prior_hi = max(float(b["high"]) for b in ctx_bars)
+        prior_lo = min(float(b["low"]) for b in ctx_bars)
+        prior_drop = prior_hi - min(l2, l1, c2)
+        prior_rise = max(h2, h1, c2) - prior_lo
+        min_trend_leg = max(12.0 * idx_scale, atr_eff * 0.65)
+        pad = 2.0 * idx_scale
+
+        # Evaluate single-bar pin/doji on current bar (or just-closed b2 while b1 is forming inside b2)
+        single_bar = b1
+        if r1 < atr_eff * 0.35 and r2 >= atr_eff * 0.40 and (l1 >= l2 - pad or h1 <= h2 + pad):
+            single_bar = b2
+        os_, hs_, ls_, cs_, rs_, bds_, uws_, lws_ = _bar_anatomy(single_bar)
+
+        if prior_drop >= min_trend_leg:
+            if c3 < o3 and bd3 >= 0.40 * r3 and bd2 <= 0.35 * r2 and l2 <= c3 + pad and c1 > o1 and bd1 >= 0.40 * r1 and c1 >= (o3 + c3) * 0.5:
+                candle_pattern, candle_bias = "MORNING_STAR", "BULLISH"
+            elif c2 < o2 and c1 > o1 and bd1 >= max(3.0 * idx_scale, bd2 * 1.08) and o1 <= c2 + pad and c1 >= o2:
+                candle_pattern, candle_bias = "BULLISH_ENGULFING", "BULLISH"
+            elif lws_ >= max(4.0 * idx_scale, bds_ * 2.0) and uws_ <= 0.25 * rs_ and rs_ >= atr_eff * 0.35 and cs_ >= ls_ + 0.55 * rs_:
+                candle_pattern = "DRAGONFLY_DOJI" if bds_ <= 0.14 * rs_ else "HAMMER"
+                candle_bias = "BULLISH"
+            elif c2 < o2 and bd2 >= 0.45 * r2 and c1 > o1 and o1 <= l2 + pad and (o2 + c2) * 0.5 <= c1 < o2:
+                candle_pattern, candle_bias = "PIERCING_LINE", "BULLISH"
+            elif c2 < o2 and c1 > o1 and abs(l2 - l1) <= 2.5 * idx_scale and bd1 >= 0.35 * r1:
+                candle_pattern, candle_bias = "TWEEZER_BOTTOM", "BULLISH"
+            elif c3 > o3 and c2 > o2 and c1 > o1 and c1 > c2 > c3 and min(bd3 / r3, bd2 / r2, bd1 / r1) >= 0.45:
+                candle_pattern, candle_bias = "THREE_WHITE_SOLDIERS", "BULLISH"
+
+        if candle_pattern == "NONE" and prior_rise >= min_trend_leg:
+            if c3 > o3 and bd3 >= 0.40 * r3 and bd2 <= 0.35 * r2 and h2 >= c3 - pad and c1 < o1 and bd1 >= 0.40 * r1 and c1 <= (o3 + c3) * 0.5:
+                candle_pattern, candle_bias = "EVENING_STAR", "BEARISH"
+            elif c2 > o2 and c1 < o1 and bd1 >= max(3.0 * idx_scale, bd2 * 1.08) and o1 >= c2 - pad and c1 <= o2:
+                candle_pattern, candle_bias = "BEARISH_ENGULFING", "BEARISH"
+            elif uws_ >= max(4.0 * idx_scale, bds_ * 2.0) and lws_ <= 0.25 * rs_ and rs_ >= atr_eff * 0.35 and cs_ <= hs_ - 0.55 * rs_:
+                candle_pattern = "GRAVESTONE_DOJI" if bds_ <= 0.14 * rs_ else "SHOOTING_STAR"
+                candle_bias = "BEARISH"
+            elif c2 > o2 and bd2 >= 0.45 * r2 and c1 < o1 and o1 >= h2 - pad and o2 < c1 <= (o2 + c2) * 0.5:
+                candle_pattern, candle_bias = "DARK_CLOUD_COVER", "BEARISH"
+            elif c2 > o2 and c1 < o1 and abs(h2 - h1) <= 2.5 * idx_scale and bd1 >= 0.35 * r1:
+                candle_pattern, candle_bias = "TWEEZER_TOP", "BEARISH"
+            elif c3 < o3 and c2 < o2 and c1 < o1 and c1 < c2 < c3 and min(bd3 / r3, bd2 / r2, bd1 / r1) >= 0.45:
+                candle_pattern, candle_bias = "THREE_BLACK_CROWS", "BEARISH"
+
+    if len(bars_5m_ohlc) >= 6:
+        early_bars = bars_5m_ohlc[-6:-3]
+        late_bars = bars_5m_ohlc[-3:]
+        early_imp = max(abs(float(b["close"]) - float(b["open"])) for b in early_bars)
+        down_leg = float(early_bars[0]["open"]) - float(late_bars[-1]["close"])
+        up_leg = float(late_bars[-1]["close"]) - float(early_bars[0]["open"])
+        if down_leg >= atr_eff * 0.8 and early_imp >= atr_eff * 0.55:
+            avg_late_bear = sum(max(0.0, float(b["open"]) - float(b["close"])) for b in late_bars) / 3.0
+            ratio = round(avg_late_bear / max(1.0, early_imp), 2)
+            late_lo = min(float(b["low"]) for b in late_bars)
+            prior_lo_win = min(float(b["low"]) for b in bars_5m_ohlc[-5:])
+            if ratio <= 0.48 and (late_lo >= prior_lo_win - 3.5 * idx_scale or float(late_bars[-1]["close"]) > float(late_bars[-1]["open"])):
+                momentum_deceleration = "BULL_DECEL_BOTTOM"
+                exhaustion_ratio = ratio
+        elif up_leg >= atr_eff * 0.8 and early_imp >= atr_eff * 0.55:
+            avg_late_bull = sum(max(0.0, float(b["close"]) - float(b["open"])) for b in late_bars) / 3.0
+            ratio = round(avg_late_bull / max(1.0, early_imp), 2)
+            late_hi = max(float(b["high"]) for b in late_bars)
+            prior_hi_win = max(float(b["high"]) for b in bars_5m_ohlc[-5:])
+            if ratio <= 0.48 and (late_hi <= prior_hi_win + 3.5 * idx_scale or float(late_bars[-1]["close"]) < float(late_bars[-1]["open"])):
+                momentum_deceleration = "BEAR_DECEL_TOP"
+                exhaustion_ratio = ratio
+
+    if len(today_5m_ohlc) >= 6 and spot > 0:
+        box_5m = today_5m_ohlc[-6:-1]
+        b5_hi = max(float(b["high"]) for b in box_5m)
+        b5_lo = min(float(b["low"]) for b in box_5m)
+        b5_w = b5_hi - b5_lo
+        box_cap = max(18.0 * idx_scale, atr_eff * 2.2)
+        if 0 < b5_w <= box_cap:
+            neutral_box_active = True
+            neutral_box_high = round(b5_hi, 2)
+            neutral_box_low = round(b5_lo, 2)
+            if spot > b5_hi + (2.5 * idx_scale) and mom_5m >= (6.0 * idx_scale):
+                neutral_box_breakout = "BULL_BREAKOUT"
+                box_consol_brk = "BULLISH_CONSOL_BREAKOUT"
+            elif spot < b5_lo - (2.5 * idx_scale) and mom_5m <= (-6.0 * idx_scale):
+                neutral_box_breakout = "BEAR_BREAKDOWN"
+                box_consol_brk = "BEARISH_CONSOL_BREAKOUT"
+
+    if not neutral_box_breakout and consolidation_breakout:
+        if consolidation_breakout == "BULLISH_CONSOL_BREAKOUT":
+            neutral_box_breakout = "BULL_BREAKOUT"
+        elif consolidation_breakout == "BEARISH_CONSOL_BREAKOUT":
+            neutral_box_breakout = "BEAR_BREAKDOWN"
+
+    return {
+        "candle_pattern": candle_pattern,
+        "candle_bias": candle_bias,
+        "momentum_deceleration": momentum_deceleration,
+        "exhaustion_ratio": exhaustion_ratio,
+        "neutral_box_active": neutral_box_active,
+        "neutral_box_high": neutral_box_high,
+        "neutral_box_low": neutral_box_low,
+        "neutral_box_breakout": neutral_box_breakout,
+        "consolidation_breakout": box_consol_brk,
+    }
+
+
+def _analyze_option_chain_matrix(
+    chain: Dict[str, Any],
+    spot: float,
+    ce_oi_shift_15m: int,
+    pe_oi_shift_15m: int,
+) -> Dict[str, Any]:
+    """
+    FAST Option Chain Matrix: classifies ATM CE/PE quadrant (LB/SB/SC/LU),
+    identifies active Call/Put OI walls, flags >=1.8x strike volume surges,
+    and detects Put/Call Premium Exhaustion near OI walls.
+    """
+    out = {
+        "call_wall_strike": 0,
+        "put_wall_strike": 0,
+        "atm_ce_trend": "NEUTRAL",
+        "atm_pe_trend": "NEUTRAL",
+        "strike_vol_surge_ratio": 1.0,
+        "premium_exhaustion_signal": "NONE",
+    }
+    if not chain or spot <= 0:
+        return out
+
+    atm = int(round(spot / 50.0)) * 50
+
+    def _quad(m: Dict[str, Any]) -> str:
+        d1m = float(m.get("delta_ltp_1m") or m.get("ltp_change") or 0.0)
+        doi = int(m.get("delta_oi") or 0)
+        if d1m > 0.05 and doi > 0:
+            return "LB"
+        if d1m < -0.05 and doi > 0:
+            return "SB"
+        if d1m > 0.05 and doi < 0:
+            return "SC"
+        if d1m < -0.05 and doi < 0:
+            return "LU"
+        return "NEUTRAL"
+
+    atm_ce = chain.get(f"{atm}CE") or {}
+    atm_pe = chain.get(f"{atm}PE") or {}
+    out["atm_ce_trend"] = _quad(atm_ce)
+    out["atm_pe_trend"] = _quad(atm_pe)
+
+    best_ce_oi, best_pe_oi = -1, -1
+    all_dvols: List[float] = []
+    near_dvols: List[float] = []
+    all_vols: List[float] = []
+    near_vols: List[float] = []
+
+    for k, v in chain.items():
+        if not isinstance(v, dict):
+            continue
+        digits = "".join(ch for ch in str(k) if ch.isdigit())
+        strike = int(digits) if digits else 0
+        if strike <= 0:
+            continue
+        oi = int(v.get("oi") or 0)
+        if str(k).endswith("CE") and strike >= atm - 50 and oi > best_ce_oi:
+            best_ce_oi = oi
+            out["call_wall_strike"] = strike
+        elif str(k).endswith("PE") and strike <= atm + 50 and oi > best_pe_oi:
+            best_pe_oi = oi
+            out["put_wall_strike"] = strike
+
+        dv = abs(float(v.get("delta_volume") or 0.0))
+        vol = abs(float(v.get("volume") or 0.0))
+        if dv > 0:
+            all_dvols.append(dv)
+            if abs(strike - atm) <= 100:
+                near_dvols.append(dv)
+        if vol > 0:
+            all_vols.append(vol)
+            if abs(strike - atm) <= 100:
+                near_vols.append(vol)
+
+    if len(all_dvols) >= 4 and near_dvols:
+        sorted_v = sorted(all_dvols)
+        med = sorted_v[len(sorted_v) // 2]
+        if med > 0:
+            out["strike_vol_surge_ratio"] = round(max(near_dvols) / med, 2)
+    elif len(all_vols) >= 4 and near_vols:
+        sorted_v = sorted(all_vols)
+        med = sorted_v[len(sorted_v) // 2]
+        if med > 0 and max(near_vols) > med:
+            out["strike_vol_surge_ratio"] = round(max(near_vols) / med, 2)
+
+    cw = out["call_wall_strike"]
+    pw = out["put_wall_strike"]
+    ce_d1m = float(atm_ce.get("delta_ltp_1m") or atm_ce.get("ltp_change") or 0.0)
+    pe_d1m = float(atm_pe.get("delta_ltp_1m") or atm_pe.get("ltp_change") or 0.0)
+    ce_doi = int(atm_ce.get("delta_oi") or 0)
+    pe_doi = int(atm_pe.get("delta_oi") or 0)
+
+    near_put_wall = pw > 0 and -25.0 <= (spot - pw) <= 65.0
+    near_call_wall = cw > 0 and -65.0 <= (spot - cw) <= 25.0
+
+    put_premium_fading = (
+        out["atm_pe_trend"] in ("LU", "SB")
+        or (pe_d1m < -0.5 and pe_doi <= 0)
+        or (pe_oi_shift_15m >= 1_200_000 and pe_d1m <= 0.0)
+    )
+    call_premium_fading = (
+        out["atm_ce_trend"] in ("LU", "SB")
+        or (ce_d1m < -0.5 and ce_doi <= 0)
+        or (ce_oi_shift_15m >= 1_200_000 and ce_d1m <= 0.0)
+    )
+    if near_put_wall and put_premium_fading and (out["atm_ce_trend"] in ("SC", "LB") or ce_d1m > 0.3):
+        out["premium_exhaustion_signal"] = "PUT_EXHAUSTION_BOTTOM"
+    elif near_call_wall and call_premium_fading and (out["atm_pe_trend"] in ("SC", "LB") or pe_d1m > 0.3):
+        out["premium_exhaustion_signal"] = "CALL_EXHAUSTION_TOP"
+
+    return out
 
 
 def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, Any]:
@@ -1141,6 +1418,8 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     else:
         breakout_override = "NONE"
 
+    oc_matrix = _analyze_option_chain_matrix(chain, spot, ce_oi_shift_15m, pe_oi_shift_15m)
+
     return {
         "gamma_regime": gamma_regime,
         "max_pain_dist_pts": mp_dist,
@@ -1160,6 +1439,12 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
         "pe_oi_shift_15m": pe_oi_shift_15m,
         "oi_unwind_signal": oi_unwind_signal,
         "oi_flow_bias": oi_flow_bias,
+        "call_wall_strike": oc_matrix["call_wall_strike"],
+        "put_wall_strike": oc_matrix["put_wall_strike"],
+        "atm_ce_trend": oc_matrix["atm_ce_trend"],
+        "atm_pe_trend": oc_matrix["atm_pe_trend"],
+        "strike_vol_surge_ratio": oc_matrix["strike_vol_surge_ratio"],
+        "premium_exhaustion_signal": oc_matrix["premium_exhaustion_signal"],
         "seller_trap_risk": seller_trap_risk,
         "zero_gamma_strike": zero_gamma_strike,
         "smt_divergence": smt_divergence,
@@ -2762,6 +3047,7 @@ class StateBuilder:
             if isinstance(f, dict) and f.get("name")
         }
         min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
+        min_rr_prompt = round(float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4), 2)
 
         llm_indices = {}
         for idx_k, idx_v in (state_dict.get("indices") or {}).items():
@@ -2832,9 +3118,13 @@ class StateBuilder:
             "breaking_news": _compact_news(state_dict.get("breaking_news"), 3),
         }
 
+        min_rr = round(float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4), 2)
         exec_part_c = execution_state or {
             "open_positions": state_dict.get("portfolio", {}),
             "capital_available": getattr(settings, "MAX_CAPITAL", 50000),
+            "max_daily_loss": getattr(settings, "MAX_DAILY_LOSS", 5000),
+            "remaining_daily_loss_headroom": getattr(settings, "MAX_DAILY_LOSS", 5000),
+            "min_pretrade_rr": min_rr,
             "trades_executed_today": 0,
             "max_daily_trades": 5,
             "cooldown_remaining_seconds": 0,
@@ -2848,17 +3138,17 @@ class StateBuilder:
                 "entry_policy_rule": execution_policy_text(state_dict.get("trading_mode") or getattr(settings, "TRADING_MODE", "PAPER")),
                 "continuity_rule": "Cite exact regime shift, reversal signal, or metric delta vs part_a_previous_decision.",
                 "dual_horizon_rule": (
-                    "Separate SESSION bias (vs yesterday close) from LIVE INTRADAY REGIME (`quant_signal.intraday_regime` in TREND_UP/TREND_DOWN/BALANCE_ROTATION/EXPIRY_PIN, `micro_bias`, `micro_score`, `reversal_detected`, `playbook`). "
-                    "When `quant_signal.playbook == 'FAILED_AUCTION_REVERSAL'` (`reversal_detected` in BEARISH_TOP_REVERSAL / BULLISH_BOTTOM_REVERSAL) confirms with EMA9 break + CHoCH + CVD + >=2 structural failure signals, execute `ENTER_PUT` (`setup='REVERSAL_TOP_FADE_PUT'`) or `ENTER_CALL` (`setup='REVERSAL_BOTTOM_FADE_CALL'`) even while morning day_change disagrees. Conversely, NEVER short a mild pullback during active TREND_UP!"
+                    "Separate SESSION bias from 4-STATE LIVE MARKET PHASE (`quant_signal.market_phase` in TREND_BULLISH / TREND_BEARISH / NEUTRAL_RANGE / REVERSAL_WATCH_BOTTOM / REVERSAL_WATCH_TOP / EXPIRY_PIN & `intraday_regime`, `candle_pattern`, `momentum_deceleration`). "
+                    "When `quant_signal.playbook == 'FAILED_AUCTION_REVERSAL'` (`reversal_detected` in BEARISH_TOP_REVERSAL / BULLISH_BOTTOM_REVERSAL) confirms via candlestick reversal (`HAMMER`/`ENGULFING`/`MORNING_STAR`/`SHOOTING_STAR`/`EVENING_STAR`) + `momentum_deceleration` (`exhaustion_ratio <= 0.48`) or Option Chain `premium_exhaustion_signal` (`PUT_EXHAUSTION_BOTTOM`/`CALL_EXHAUSTION_TOP`) + EMA9 reclaim/break, execute `ENTER_CALL`/`ENTER_PUT` immediately without waiting for yesterday-anchored bias."
                 ),
                 "patience_rule": (
-                    f"SNIPER EXECUTION (>= {min_conf}%): Prefer `TREND_PULLBACK_TO_VALUE` (pullback curl near EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT`, `VWAP_ACCEPTANCE_TREND_DRIVE`, `SQUEEZE_WRITER_UNWIND`, `FAILED_AUCTION_REVERSAL`, OR `quant_intel.breakout_momentum_override` in ('CALL_BREAKOUT_ADX_WAIVED','PUT_BREAKOUT_ADX_WAIVED'). Strict ORB rule: trend pullbacks & expansion breakouts REQUIRE `ABOVE_ORB_HIGH` (CALL) or `BELOW_ORB_LOW` (PUT) — NEVER enter trends `INSIDE_ORB`. Respect NSE VIX sweet-spot `13.0-18.5` & non-0-DTE (`dte_nifty >= 0.7`) on non-squeeze trend entries (unless `|mom15| >= 38` panic impulse), require BankNifty `spot_eq_vwap`/`ema_cross_5m` agreement, require `adx14_5m >= 23` in 11:10-11:55 lunch chop, and NEVER buy Calls into `top_trap_active == true`!"
+                    f"SNIPER EXECUTION (>= {min_conf}%): Prefer `TREND_PULLBACK_TO_VALUE` (pullback curl near EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT` (verified Neutral Box `neutral_box_breakout` + volume surge `>= 1.8x` / CVD), `VWAP_ACCEPTANCE_TREND_DRIVE`, `SQUEEZE_WRITER_UNWIND`, `FAILED_AUCTION_REVERSAL`, OR `quant_intel.breakout_momentum_override` in ('CALL_BREAKOUT_ADX_WAIVED','PUT_BREAKOUT_ADX_WAIVED'). Strict ORB rule: trend pullbacks REQUIRE `ABOVE_ORB_HIGH` (CALL) or `BELOW_ORB_LOW` (PUT) — NEVER enter trends `INSIDE_ORB`; only verified Neutral Box range breakouts (`CONSOLIDATION_EXPANSION_BREAKOUT`) may break out of a midday range. Respect VIX `13.0-18.5` & `dte_nifty >= 0.7`, require BankNifty `spot_eq_vwap`/`ema_cross_5m` agreement, NEVER buy Calls into `top_trap_active == true`, and NEVER panic EXIT a `structural_index_stop` position before VWAP/structural stop is breached!"
                 ),
                 "anti_late_chase_rule": (
                     "NEVER trigger ENTER_PUT when `late_put_chase == true` or ENTER_CALL when `late_call_chase == true` or `|mom5| >= 50`. Conversely, when `late_call_chase==false` (or `late_put_chase==false`) on a fresh breakout/writer-unwind squeeze, do not fabricate a z-score override while `|mom5|<55`."
                 ),
                 "hold_vs_observe_rule": (
-                    "STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP). "
+                    f"STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP; fixed-target entries MUST offer >= {min_rr}:1 R:R and >= 15pt / 0.85 ATR runway before intact `call_wall_strike`/`put_wall_strike`, respecting `remaining_daily_loss_headroom`). "
                     "Output HOLD or EXIT ONLY when `part_c.open_positions` is non-empty. On every HOLD, act as an active R-multiple manager using `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
                     "NEVER tighten `stop_loss` to breakeven before +1.1R open profit (+20 to +25 pts); wait through normal 10-15pt noise inside MIN_HOLD_SECONDS unless VWAP+EMA21 thesis breaks, tighten `stop_loss` above `avg_price` ONLY once +1.1R+ profit locks profit (never lower it), use extended >= +4.5R `take_profit` on structural Spot Chandelier trends (+2.8 ATR Index BE + +4.0 ATR Chandelier manage runners automatically), state the new SL & profit-lock plan in `reason`, and output EXIT if structure genuinely breaks against the position."
                 ),
@@ -2907,6 +3197,7 @@ class StateBuilder:
             )
 
         min_conf = max(90, int(getattr(settings, "LLM_MIN_CONFIDENCE", 90) or 90))
+        min_rr_prompt = round(float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4), 2)
         new_entries_allowed = bool(ctx.get("new_entries_allowed", True))
         phase_directive = ""
         if not new_entries_allowed:
@@ -2931,17 +3222,15 @@ class StateBuilder:
             f"SESSION: {day_name}, {trade_date} | Phase: {market_session} | Mins to 15:40 Close: {mins_to_close} | Entries Allowed: {new_entries_allowed}.\n"
             f"{phase_directive}"
             f"{entry_policy}"
-            "SUPER-QUANT EXECUTION PLAYBOOKS (Use `part_b.quant_signal` (`intraday_regime`, `playbook`, `micro_score`) + `quant_intel` + live orderflow/options):\n"
-            f"1. TREND PULLBACK & EXPANSION PLAYBOOKS (`>= {min_conf}%`): Trade WITH active `intraday_regime` (`TREND_UP` / `TREND_DOWN`) via `TREND_PULLBACK_TO_VALUE` (5m pullback curl off EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT`, or `VWAP_ACCEPTANCE_TREND_DRIVE`. STRICT ORB & REGIME ALIGNMENT: require `ABOVE_ORB_HIGH` (CALL) or `BELOW_ORB_LOW` (PUT) — NEVER enter trends `INSIDE_ORB`; require `VIX 13.0-18.5` and `dte_nifty >= 0.7` on non-squeeze trend entries (unless extreme macro impulse `|mom15| >= 38`), BankNifty `spot_eq_vwap`/`ema_cross_5m` agreement, `adx14_5m >= 23` in 11:10-11:55 lunch chop, and NEVER chase vertical spikes (`|mom5| >= 50`) or short healthy pullbacks in `TREND_UP`!\n"
-            "2. FAILED AUCTION REVERSAL (`FAILED_AUCTION_REVERSAL` / `REVERSAL_TOP_FADE_PUT` / `REVERSAL_BOTTOM_FADE_CALL`): Enter counter-trend ONLY when `quant_signal.reversal_detected` fires with >=2 genuine structural failure confirmations (SMT divergence, RSI divergence, L2 absorption, VAH/VAL rejection, VWAP loss, 15m opposing OI buildup) + EMA9 break.\n"
-            "3. WRITER-UNWIND SQUEEZE (`SQUEEZE_WRITER_UNWIND`): Execute cleanly when `quant_intel.oi_unwind_signal` (`CALL_WRITERS_UNWINDING`/`PUT_WRITERS_UNWINDING`, 15m OI <= -500k) or `CALL_BREAKOUT_ADX_WAIVED`/`PUT_BREAKOUT_ADX_WAIVED` aligns with fresh rolling CVD & heavyweight momentum.\n"
-            "4. TRUE GAMMA PIN / CHOP EMBARGO: Stay in `OBSERVE` during `EXPIRY_PIN` (`STRADDLE_WRITING_PIN` + `LONG_GAMMA_PIN` + `pin_risk == HIGH`) or `BALANCE_ROTATION` mid-range chop.\n"
+            "SUPER-QUANT EXECUTION PLAYBOOKS (Use `part_b.quant_signal` (`market_phase`, `intraday_regime`, `playbook`, `micro_score`) + `quant_intel` (Option Chain `LB/SB/SC/LU`, `premium_exhaustion_signal`, `strike_vol_surge_ratio`) + 5m `candle_pattern`/`momentum_deceleration`):\n"
+            f"1. TREND PULLBACK & NEUTRAL-BOX BREAKOUT (`>= {min_conf}%`): Trade WITH active `intraday_regime` (`TREND_UP` / `TREND_DOWN`) via `TREND_PULLBACK_TO_VALUE` (tight EMA9 pullback curl `-0.4..+0.85` ATR CALL / `-0.85..+0.4` ATR PUT), `CONSOLIDATION_EXPANSION_BREAKOUT` (verified Neutral Box breakout `neutral_box_breakout` + Option Chain/CVD/volume surge confirmation), `VWAP_ACCEPTANCE_TREND_DRIVE`, or `SQUEEZE_WRITER_UNWIND`. STRICT ORB & REGIME ALIGNMENT: require `ABOVE_ORB_HIGH` (CALL) or `BELOW_ORB_LOW` (PUT) — NEVER enter trends `INSIDE_ORB` (only verified Neutral Box range breakouts may trigger inside a wide morning OR); require `VIX 13.0-18.5` and `dte_nifty >= 0.7` on non-squeeze trend entries (unless extreme macro impulse `|mom15| >= 38`), BankNifty `spot_eq_vwap`/`ema_cross_5m` agreement, `adx14_5m >= 23` in 11:10-11:55 lunch chop, and NEVER chase vertical spikes (`|mom5| >= 50`)!\n"
+            "2. REVERSAL WATCH -> CONFIRMED REVERSAL (`FAILED_AUCTION_REVERSAL` / `REVERSAL_TOP_FADE_PUT` / `REVERSAL_BOTTOM_FADE_CALL`): Enter counter-trend when `quant_signal.reversal_detected` fires on momentum deceleration (`momentum_deceleration` / `exhaustion_ratio <= 0.48`), candlestick reversal (`candle_pattern`), Option Chain `premium_exhaustion_signal` (`PUT_EXHAUSTION_BOTTOM`/`CALL_EXHAUSTION_TOP`) or SMT/RSI/L2/VAH-VAL failure + EMA9 reclaim/break.\n"
+            "3. WRITER-UNWIND SQUEEZE (`SQUEEZE_WRITER_UNWIND`): Execute cleanly when `quant_intel.oi_unwind_signal` (`CALL_WRITERS_UNWINDING`/`PUT_WRITERS_UNWINDING`, 15m OI <= -500k) or `CALL_BREAKOUT_ADX_WAIVED`/`PUT_BREAKOUT_ADX_WAIVED` or `atm_ce_trend`/`atm_pe_trend` SC/LB aligns with fresh rolling CVD & heavyweight momentum.\n"
+            "4. TRUE GAMMA PIN / NEUTRAL RANGE HOLD: Stay in `OBSERVE` during `EXPIRY_PIN` or compressed `NEUTRAL_RANGE` chop until a verified box breakout or confirmed reversal fires.\n"
             "CORE RULES:\n"
-            "- OPTION CHAIN TRUTH: Prioritize live 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`), per-strike volume (`vol`, last-minute `vol1m`), "
-            "order-book buy vs sell quantity (`tbq`/`tsq`), `NIFTY_DELTA_IV_5M`, Zero-Gamma strike, and Black-76 Greeks over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
+            "- OPTION CHAIN TRUTH: Track `atm_ce_trend`/`atm_pe_trend` (`LB`=Long Buildup, `SB`=Short Buildup, `SC`=Short Covering, `LU`=Long Unwinding), OI walls (`call_wall_strike`/`put_wall_strike`), `premium_exhaustion_signal`, `strike_vol_surge_ratio` (`>= 1.8x`), live 5m/15m OI shifts, `tbq`/`tsq`, `NIFTY_DELTA_IV_5M`, and Black-76 Greeks. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
-            "- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM) and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` (use an extended >= +4.5R stretch `take_profit` on structural trends so server +2.8 ATR Index BE & +4.0 ATR Spot Chandelier can trail big runners without capping upside early). "
-            "Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. On every `HOLD`, review `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`): respect MIN_HOLD_SECONDS and NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R in profit raise `stop_loss` above `avg_price` to lock profit (never lower it), update `take_profit` if the move changes, and explain the new SL & profit-lock status in `reason`. Exit only on genuine VWAP/EMA9 + momentum + CVD structural reversal.\n"
+            f"- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM; avoid illiquid high-premium 10+ DTE Monthly contracts on small accounts), check `part_c.remaining_daily_loss_headroom` & `call_wall_strike`/`put_wall_strike` runway (>= 15pt / 0.85 ATR unless writers are unwinding), and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` offering >= {min_rr_prompt}:1 R:R (or an extended >= +4.5R stretch `take_profit` on structural trends so server +2.8 ATR Index BE & +4.0 ATR Spot Chandelier can trail big runners without capping upside early). Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. On every `HOLD`, respect MIN_HOLD_SECONDS, %-scaled Theta Protection (>15m stagnant chop / >20m non-structural bleed), and NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R raise `stop_loss` above `avg_price` to lock profit (never lower it). IMPORTANT: When a position has `structural_index_stop`, DO NOT panic `EXIT` during a normal -0.25R..-0.40R pullback while Cash Spot remains cleanly on the thesis side of `structural_index_stop` and `spot_eq_vwap`! Exit only if Spot breaks VWAP/structural stop or a confirmed opposite `FAILED_AUCTION_REVERSAL` fires.\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"
             "OUTPUT STRICTLY ONE valid JSON object (no markdown fences):\n"
             '{"decision_id":"DEC_<HHMMSS>","timestamp":"<IST_ISO>","instrument":"NIFTY50|BANKNIFTY","timeframe":"1m",'

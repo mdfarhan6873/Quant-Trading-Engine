@@ -41,7 +41,7 @@ class StrategyBrain:
         self._was_breakout_hot: bool = False
         self._last_fasttrack_ts: float = 0.0
         self.fasttrack_enabled: bool = bool(settings.QUANT_FASTTRACK_ENABLED)
-        self.fasttrack_llm_timeout_s: float = 4.0
+        self.fasttrack_llm_timeout_s: float = 1.5
 
         self.state_builder = StateBuilder()
         self.llm_client = LLMClient()
@@ -52,6 +52,7 @@ class StrategyBrain:
         state_dict: Dict[str, Any],
         session_ctx: Dict[str, Any],
         server_factor_audit: Optional[Dict[str, Any]],
+        avail_capital: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Deterministic QuantAlpha entry built without waiting for the LLM (NIFTY50 + BANKNIFTY).
@@ -77,6 +78,9 @@ class StrategyBrain:
 
         candidates: List[tuple[int, int, float, str, str, int, Dict[str, Any], Dict[str, Any]]] = []
         indices = state_dict.get("indices") or {}
+        eff_avail_cap = float(avail_capital if avail_capital is not None else getattr(settings, "MAX_CAPITAL", 50000) or 50000)
+        exp_ctx_ft = state_dict.get("expiry_context") or {}
+        chain_all_ft = (state_dict.get("options_data") or {}).get("chain") or {}
         for idx_k, opt_pfx, step, sig_key in (
             ("NIFTY50", "NIFTY", 50, "quant_signal"),
             ("BANKNIFTY", "BANKNIFTY", 100, "quant_signal_banknifty"),
@@ -95,6 +99,18 @@ class StrategyBrain:
             )
             if not validated and not (self.fasttrack_enabled and sig_conf >= 91 and not has_breaking_news):
                 continue
+            # Avoid oversized illiquid 8+ DTE Monthly BankNifty contracts when capital < ₹1L
+            if idx_k == "BANKNIFTY" and not validated and eff_avail_cap < 100000.0:
+                bn_chain = chain_all_ft.get("BANKNIFTY") or {}
+                dte_bn = float(exp_ctx_ft.get("dte_banknifty") or 2.0)
+                if bn_chain:
+                    opt_s_chk = "CE" if rec_act == "ENTER_CALL" else "PE"
+                    sym_chk = RiskManager.select_optimal_itm_symbol(spot, opt_s_chk, chain=bn_chain, idx_key="BANKNIFTY", base_lot=30)
+                    tok_chk = sym_chk.split(":")[-1]
+                    q_chk = bn_chain.get(tok_chk) or {}
+                    px_chk = float(q_chk.get("ask") or q_chk.get("ltp") or 0.0)
+                    if px_chk > 0 and ((dte_bn >= 8.0 and px_chk >= 450.0) or (px_chk * 30.0) > (eff_avail_cap * 0.52)):
+                        continue
             score_rank = abs(float(qsig.get("micro_score") or 0.0)) + (10.0 if idx_k == "NIFTY50" else 0.0)
             candidates.append((int(validated), sig_conf, score_rank, idx_k, opt_pfx, step, qsig, idx_doc))
 
@@ -483,7 +499,12 @@ class StrategyBrain:
                         and cd_rem_now <= 0
                         and (time.time() - self._last_fasttrack_ts) >= 20.0
                     ):
-                        fast_cand = self._build_quant_fasttrack_decision(state_dict, session_ctx, server_factor_audit)
+                        fast_cand = self._build_quant_fasttrack_decision(
+                            state_dict,
+                            session_ctx,
+                            server_factor_audit,
+                            avail_capital=(execution_state or {}).get("capital_available") if isinstance(execution_state, dict) else None,
+                        )
 
                     if (
                         fast_cand
@@ -498,41 +519,49 @@ class StrategyBrain:
                             f"(exit plan {fast_cand.get('exit_plan')})"
                         )
                     elif fast_cand and (fast_cand.get("risk_controls") or {}).get("execution_authorized"):
-                        should_call_llm = True
                         self.last_state_hash = state_hash
                         self.last_llm_call = time.time()
                         self._last_fasttrack_ts = time.time()
-                        llm_fast: Optional[Dict[str, Any]] = None
-                        try:
-                            llm_fast = await asyncio.wait_for(
-                                self.llm_client.get_decision(
-                                    system_prompt,
-                                    tripartite_payload,
-                                    session_ctx=session_ctx,
-                                    server_factor_audit=server_factor_audit,
-                                    has_open_position=False,
-                                    position_age_seconds=None,
-                                ),
-                                timeout=self.fasttrack_llm_timeout_s,
-                            )
-                        except asyncio.TimeoutError:
-                            logger.info(
-                                f"Fast-Track QuantAlpha: LLM > {self.fasttrack_llm_timeout_s:.1f}s — executing verified "
-                                f"{fast_cand['action']} {fast_cand['symbol']} ({fast_cand['confidence']}%) without latency drift!"
-                            )
-                        except Exception as ft_err:
-                            logger.debug(f"Fast-Track LLM confirmation notice: {ft_err}")
-
-                        if (
-                            llm_fast
-                            and str(llm_fast.get("action") or "").upper() == fast_cand["action"]
-                            and (llm_fast.get("risk_controls") or {}).get("execution_authorized")
-                        ):
-                            decision = llm_fast
-                        elif llm_fast is None or int(fast_cand.get("confidence") or 0) >= 92:
+                        if int(fast_cand.get("confidence") or 0) >= 92 or self.fasttrack_llm_timeout_s <= 0.0:
+                            should_call_llm = False
                             decision = fast_cand
+                            logger.info(
+                                f"Fast-Track QuantAlpha Zero-Drift Execution: {fast_cand['action']} {fast_cand['symbol']} "
+                                f"({fast_cand['confidence']}%) without LLM timeout wait."
+                            )
                         else:
-                            decision = llm_fast
+                            should_call_llm = True
+                            llm_fast: Optional[Dict[str, Any]] = None
+                            try:
+                                llm_fast = await asyncio.wait_for(
+                                    self.llm_client.get_decision(
+                                        system_prompt,
+                                        tripartite_payload,
+                                        session_ctx=session_ctx,
+                                        server_factor_audit=server_factor_audit,
+                                        has_open_position=False,
+                                        position_age_seconds=None,
+                                    ),
+                                    timeout=self.fasttrack_llm_timeout_s,
+                                )
+                            except asyncio.TimeoutError:
+                                logger.info(
+                                    f"Fast-Track QuantAlpha: LLM > {self.fasttrack_llm_timeout_s:.1f}s — executing verified "
+                                    f"{fast_cand['action']} {fast_cand['symbol']} ({fast_cand['confidence']}%) without latency drift!"
+                                )
+                            except Exception as ft_err:
+                                logger.debug(f"Fast-Track LLM confirmation notice: {ft_err}")
+
+                            if (
+                                llm_fast
+                                and str(llm_fast.get("action") or "").upper() == fast_cand["action"]
+                                and (llm_fast.get("risk_controls") or {}).get("execution_authorized")
+                            ):
+                                decision = llm_fast
+                            elif llm_fast is None or int(fast_cand.get("confidence") or 0) >= 92:
+                                decision = fast_cand
+                            else:
+                                decision = llm_fast
                     elif decision_stale or time_since_last_call >= eval_interval or just_ignited:
                         should_call_llm = True
                         self.last_state_hash = state_hash

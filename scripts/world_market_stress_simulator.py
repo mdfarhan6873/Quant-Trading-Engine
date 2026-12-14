@@ -687,6 +687,7 @@ def _passes_risk_entry_gates(
     consol_break_ok = (
         setup_u in ("CONSOLIDATION_EXPANSION_BREAKOUT", "VWAP_ACCEPTANCE_TREND_DRIVE")
         or bool(st.get("consolidation_breakout"))
+        or bool(st.get("neutral_box_breakout"))
         or (
             float(st.get("or_width_pts") or 0.0) >= 85.0
             and (adx_val is None or float(adx_val) >= 18.0)
@@ -694,7 +695,7 @@ def _passes_risk_entry_gates(
             and ((is_call and dcvd >= 1500) or (is_put and dcvd <= -1500) or not has_cvd)
         )
     )
-    if orb_state == "INSIDE_ORB" and not consol_break_ok:
+    if orb_state == "INSIDE_ORB" and not consol_break_ok and not mean_rev_fade_ok:
         if not (abs(mom_5m) >= 25.0 and abs(mom_15m) >= 30.0 and ((is_call and dcvd >= 2500) or (is_put and dcvd <= -2500))):
             return "ORB_INSIDE_CHOP_GUARD"
 
@@ -949,7 +950,7 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
                 else:
                     consec_losses = 0
                     cooldown_until = i + 5
-                if daily_pnl <= -5000.0 or consec_losses >= 5 or (consec_losses >= 3 and daily_pnl <= -2000.0):
+                if daily_pnl <= -5000.0 or consec_losses >= 5 or (consec_losses >= 3 and daily_pnl <= -3250.0):
                     halted_today = True
                 elif consec_losses >= 3:
                     cooldown_until = max(cooldown_until, i + 30)

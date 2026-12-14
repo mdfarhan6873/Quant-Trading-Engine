@@ -274,7 +274,7 @@ def _replay_one_session(task) -> Dict[str, Any]:
                 daily_pnl += pnl
                 consec_losses = (consec_losses + 1) if pnl <= 0 else 0
                 cooldown_bar = i + (30 if consec_losses >= 3 else (10 if pnl <= 0 else 5))
-                if daily_pnl <= -5000.0 or consec_losses >= 5 or (consec_losses >= 3 and daily_pnl <= -2000.0):
+                if daily_pnl <= -5000.0 or consec_losses >= 5 or (consec_losses >= 3 and daily_pnl <= -3250.0):
                     halted = True
                 open_pos = None
             continue
@@ -338,7 +338,7 @@ def _replay_one_session(task) -> Dict[str, Any]:
         sd["quant_signal"] = qsig
         if qsig["recommended_action"] not in ("ENTER_CALL", "ENTER_PUT"):
             continue
-        if qsig["playbook"] not in ("TREND_PULLBACK_TO_VALUE", "SQUEEZE_WRITER_UNWIND"):
+        if qsig["playbook"] not in ("TREND_PULLBACK_TO_VALUE", "SQUEEZE_WRITER_UNWIND", "CONSOLIDATION_EXPANSION_BREAKOUT", "FAILED_AUCTION_REVERSAL"):
             continue
 
         side = "CALL" if qsig["recommended_action"] == "ENTER_CALL" else "PUT"

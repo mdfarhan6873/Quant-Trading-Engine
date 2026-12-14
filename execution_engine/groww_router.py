@@ -743,6 +743,33 @@ class GrowwRouter:
             await asyncio.sleep(0.25)
         return latest
 
+    @classmethod
+    def _sl_limit_price(
+        cls,
+        trigger_price: float,
+        limit_price: float = 0.0,
+        side: str = "SELL",
+        tick_size: float = 0.05,
+    ) -> float:
+        """
+        Computes a defensive Stop-Limit (`SL`) fill floor/ceiling beyond trigger_price
+        (8% / min ₹3 buffer, capped at 15%) to absorb fast gap-through ticks on NSE options
+        where naked SL-M orders are restricted.
+        """
+        trig_val = cls._round_to_tick(trigger_price, tick_size) if trigger_price > 0 else 0.0
+        if trig_val <= 0:
+            return cls._round_to_tick(limit_price, tick_size) if limit_price > 0 else 0.0
+        side_u = side.upper()
+        if limit_price > 0:
+            lim_val = cls._round_to_tick(limit_price, tick_size)
+        else:
+            buf_gap = min(trig_val * 0.15, max(3.0, trig_val * 0.08))
+            buf = (trig_val - buf_gap) if side_u == "SELL" else (trig_val + buf_gap)
+            lim_val = cls._round_to_tick(max(tick_size, buf), tick_size)
+        if lim_val > 0:
+            lim_val = min(lim_val, trig_val) if side_u == "SELL" else max(lim_val, trig_val)
+        return lim_val
+
     async def _place_single_slice(
         self,
         meta: Dict[str, Any],
@@ -773,16 +800,7 @@ class GrowwRouter:
         if ord_type == "LIMIT":
             limit_val = self._round_to_tick(price, tick_sz) if price > 0 else 0
         elif ord_type == "SL":
-            if price > 0:
-                limit_val = self._round_to_tick(price, tick_sz)
-            elif trig_val > 0:
-                buf_gap = min(trig_val * 0.15, max(2.0, trig_val * 0.05))
-                buf = (trig_val - buf_gap) if side.upper() == "SELL" else (trig_val + buf_gap)
-                limit_val = self._round_to_tick(max(tick_sz, buf), tick_sz)
-            else:
-                limit_val = 0
-            if trig_val > 0 and limit_val > 0:
-                limit_val = min(limit_val, trig_val) if side.upper() == "SELL" else max(limit_val, trig_val)
+            limit_val = self._sl_limit_price(trig_val, price, side=side, tick_size=tick_sz)
         else:
             limit_val = 0
 
@@ -994,10 +1012,7 @@ class GrowwRouter:
         freeze_q = self._max_legal_slice_qty(meta)
         tick_sz = float(meta.get("tick_size") or 0.05)
         trig_val = self._round_to_tick(trigger_price, tick_sz)
-        if limit_price <= 0:
-            buf_gap = min(trig_val * 0.15, max(2.0, trig_val * 0.05))
-            buf = (trig_val - buf_gap) if side.upper() == "SELL" else (trig_val + buf_gap)
-            limit_price = self._round_to_tick(max(tick_sz, buf), tick_sz)
+        limit_price = self._sl_limit_price(trig_val, limit_price, side=side, tick_size=tick_sz)
 
         placed: List[Dict[str, Any]] = []
         remaining = int(qty)
@@ -1036,16 +1051,12 @@ class GrowwRouter:
         ord_u = order_type.upper()
         side_u = side.upper()
         trig_val = self._round_to_tick(trigger_price, tick_size) if trigger_price > 0 else 0.0
-        if price > 0:
+        if ord_u == "SL" and trig_val > 0:
+            limit_val = self._sl_limit_price(trig_val, price, side=side_u, tick_size=tick_size)
+        elif price > 0:
             limit_val = self._round_to_tick(price, tick_size)
-        elif ord_u == "SL" and trig_val > 0:
-            buf_gap = min(trig_val * 0.15, max(2.0, trig_val * 0.05))
-            buf = (trig_val - buf_gap) if side_u == "SELL" else (trig_val + buf_gap)
-            limit_val = self._round_to_tick(max(tick_size, buf), tick_size)
         else:
             limit_val = 0.0
-        if ord_u == "SL" and trig_val > 0 and limit_val > 0:
-            limit_val = min(limit_val, trig_val) if side_u == "SELL" else max(limit_val, trig_val)
 
         payload: Dict[str, Any] = {
             "groww_order_id": groww_order_id,

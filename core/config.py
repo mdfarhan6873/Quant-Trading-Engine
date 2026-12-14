@@ -81,6 +81,7 @@ class Config:
     MIN_HOLD_SECONDS = max(0, int(os.getenv("MIN_HOLD_SECONDS", "180") or 180))
     BREAKEVEN_LOCK_R = max(0.5, float(os.getenv("BREAKEVEN_LOCK_R", "1.1") or 1.1))
     MAX_TRADE_RISK_PCT = max(0.005, min(0.10, float(os.getenv("MAX_TRADE_RISK_PCT", "0.025") or 0.025)))
+    MIN_PRETRADE_RR = max(1.0, min(3.0, float(os.getenv("MIN_PRETRADE_RR", "1.4") or 1.4)))
     CHOP_COOLDOWN_SECONDS = max(60, int(os.getenv("CHOP_COOLDOWN_SECONDS", "1800") or 1800))
 
     # Empirical NSE PF/Drawdown boosters (732-session OOS calibrated: VIX 13.0-18.5 sweet spot, 0-DTE filter, +2.8 ATR BE rail)
