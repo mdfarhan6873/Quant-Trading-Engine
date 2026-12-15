@@ -3402,7 +3402,110 @@ def run_offline_unit_checks():
             quant_rm.daily_pnl = 0.0
             quant_rm.is_halted = False
 
-            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience, and 4-State Candle/Decel/NeutralBox/OC-Matrix/Dec14 Fixes verified cleanly")
+            # Regression test: execute StrategyBrain.start() open-market branch once so undefined names like `execution_state` fail CI immediately
+            import strategy_engine.brain as brain_mod
+            orig_win_fn = brain_mod.get_active_market_window_status
+            orig_brain_err = brain_mod.logger.error
+            brain_open = brain_mod.StrategyBrain(mode="PAPER")
+            brain_open.risk_manager = quant_rm
+            captured_avail_cap = []
+            brain_errors = []
+            orig_ft_fn = brain_open._build_quant_fasttrack_decision
+            orig_sync_fn = quant_rm.sync_execution_state
+
+            def _spy_ft(state_dict, session_ctx, server_factor_audit, avail_capital=None):
+                captured_avail_cap.append(avail_capital)
+                return orig_ft_fn(state_dict, session_ctx, server_factor_audit, avail_capital=avail_capital)
+
+            async def _spy_sync():
+                return await orig_sync_fn()
+
+            async def _fake_state():
+                return {
+                    "session_context": {
+                        "is_market_open": True,
+                        "market_session": "MORNING_TREND",
+                        "trade_date": "2026-12-15",
+                        "new_entries_allowed": True,
+                    },
+                    "analysis_window": None,
+                    "indices": {
+                        "NIFTY50": {"ltp": 25950.0, "short_term": {"atr_5m_pts": 18.0, "momentum_5m_pts": 2.0, "orb_state": "INSIDE_ORB"}},
+                        "BANKNIFTY": {"ltp": 64200.0, "short_term": {"atr_5m_pts": 50.0, "momentum_5m_pts": 5.0, "orb_state": "INSIDE_ORB"}},
+                    },
+                    "options_data": {"chain": {}},
+                    "orderflow": {},
+                    "quant_intel": {},
+                    "portfolio": {},
+                }
+
+            async def _fake_prompt(is_open=True, analysis_window=None, session_ctx=None):
+                return "TEST_SYSTEM_PROMPT"
+
+            async def _fake_pub_status():
+                return None
+
+            async def _fake_mon():
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    return
+
+            async def _fake_init():
+                return True
+
+            async def _fake_llm(*args, **kwargs):
+                brain_open.is_running = False
+                return {
+                    "decision_id": "DEC_OPEN_REGRESS",
+                    "action": "OBSERVE",
+                    "direction": "NEUTRAL",
+                    "setup": "NONE",
+                    "symbol": "",
+                    "lots": 0,
+                    "confidence": 0,
+                    "direction_confidence": 0,
+                    "setup_confidence": 0,
+                    "entry_confidence": 0,
+                    "reason": "Open-market StrategyBrain loop regression check OK",
+                    "provider": "test",
+                    "timestamp": "2026-12-15T10:00:00+05:30",
+                }
+
+            def _capture_err(msg, *args, **kwargs):
+                brain_errors.append(str(msg))
+                return orig_brain_err(msg, *args, **kwargs)
+
+            orig_rm_init = quant_rm.initialize
+            orig_rm_mon = quant_rm.monitor_open_positions
+            try:
+                brain_mod.get_active_market_window_status = lambda: (True, 0.0)
+                brain_mod.logger.error = _capture_err
+                brain_open._build_quant_fasttrack_decision = _spy_ft
+                brain_open.state_builder.build_market_state_dict = _fake_state
+                brain_open.state_builder.get_system_prompt = _fake_prompt
+                brain_open.llm_client.publish_status = _fake_pub_status
+                brain_open.llm_client.get_decision = _fake_llm
+                quant_rm.sync_execution_state = _spy_sync
+                quant_rm.initialize = _fake_init
+                quant_rm.monitor_open_positions = _fake_mon
+                await asyncio.wait_for(brain_open.start(), timeout=5.0)
+                await brain_open.stop()
+            finally:
+                brain_mod.get_active_market_window_status = orig_win_fn
+                brain_mod.logger.error = orig_brain_err
+                quant_rm.sync_execution_state = orig_sync_fn
+                quant_rm.initialize = orig_rm_init
+                quant_rm.monitor_open_positions = orig_rm_mon
+
+            assert not brain_errors, f"StrategyBrain.start() must complete open-market loop without errors, got: {brain_errors}"
+            assert len(captured_avail_cap) == 1 and captured_avail_cap[0] is not None and float(captured_avail_cap[0]) > 0, (
+                f"Expected open-market fast-track check with live capital_available, got: {captured_avail_cap}"
+            )
+            open_dec = await redis_db.get_json("DECISION:LATEST")
+            assert (open_dec or {}).get("decision_id") == "DEC_OPEN_REGRESS", f"Expected persisted open-market decision, got: {open_dec}"
+
+            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience, Open-Market StrategyBrain.start() Regression, and 4-State Candle/Decel/NeutralBox/OC-Matrix/Dec14 Fixes verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

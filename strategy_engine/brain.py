@@ -503,7 +503,7 @@ class StrategyBrain:
                             state_dict,
                             session_ctx,
                             server_factor_audit,
-                            avail_capital=(execution_state or {}).get("capital_available") if isinstance(execution_state, dict) else None,
+                            avail_capital=(exec_state or {}).get("capital_available") if isinstance(exec_state, dict) else None,
                         )
 
                     if (
