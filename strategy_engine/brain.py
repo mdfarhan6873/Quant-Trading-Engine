@@ -40,6 +40,7 @@ class StrategyBrain:
         self._last_failed_window_ts: Dict[str, float] = {}
         self._was_breakout_hot: bool = False
         self._last_fasttrack_ts: float = 0.0
+        self._last_eval_completed_ts: float = 0.0
         self.fasttrack_enabled: bool = bool(settings.QUANT_FASTTRACK_ENABLED)
         self.fasttrack_llm_timeout_s: float = 1.5
 
@@ -341,16 +342,21 @@ class StrategyBrain:
                                 ref_opt_quotes[f"OPT:{und_k}:{str(sk).upper()}"] = ltp_v
                 except Exception:
                     pass
-                raw_portfolio = state_dict.get("portfolio") or {}
+                exec_state = await self.risk_manager.sync_execution_state()
+                live_portfolio = (
+                    exec_state.get("open_positions")
+                    if isinstance(exec_state, dict) and isinstance(exec_state.get("open_positions"), dict)
+                    else state_dict.get("portfolio")
+                ) or {}
                 has_open_positions = any(
-                    abs(int(p.get("net_qty", p.get("qty", 0)) or 0)) > 0
-                    for p in raw_portfolio.values()
-                ) if isinstance(raw_portfolio, dict) else False
+                    abs(int((p or {}).get("net_qty", (p or {}).get("qty", 0)) or 0)) > 0
+                    for p in live_portfolio.values()
+                ) if isinstance(live_portfolio, dict) else False
 
                 open_pos_ages = []
-                if has_open_positions and isinstance(raw_portfolio, dict):
+                if has_open_positions and isinstance(live_portfolio, dict):
                     now_pos_t = time.time()
-                    for p in raw_portfolio.values():
+                    for p in live_portfolio.values():
                         if abs(int((p or {}).get("net_qty", (p or {}).get("qty", 0)) or 0)) > 0 and (p or {}).get("entry_time"):
                             try:
                                 open_pos_ages.append(max(0.0, now_pos_t - float(p["entry_time"])))
@@ -364,8 +370,6 @@ class StrategyBrain:
                 should_call_llm = False
 
                 prev_decision = await redis_db.get_json("DECISION:LATEST")
-                # Always recompute live execution state (cooldown countdown, market_session, capital) before LLM evaluation
-                exec_state = await self.risk_manager.sync_execution_state()
                 decision_stale = is_decision_stale_for_session(
                     prev_decision, session_ctx, has_open_positions=has_open_positions
                 )
@@ -401,6 +405,7 @@ class StrategyBrain:
                             has_open_position=has_open_positions,
                             position_age_seconds=pos_age_s,
                         )
+                        self.last_llm_call = time.time()
                         if decision:
                             self._last_failed_window_ts.pop(analysis_window, None)
                             await self._stamp_closed_llm_ts(time.time())
@@ -470,6 +475,7 @@ class StrategyBrain:
                             has_open_position=has_open_positions,
                             position_age_seconds=pos_age_s,
                         )
+                        self.last_llm_call = time.time()
                         if decision:
                             await self._stamp_closed_llm_ts(time.time())
                             if session_ctx.get("market_session"):
@@ -494,9 +500,11 @@ class StrategyBrain:
                     # (>=94%) races LLM confirmation with a 4.0s timeout so free-LLM lag never misses fast moves.
                     fast_cand = None
                     cd_rem_now = int((exec_state or {}).get("cooldown_remaining_seconds") or 0)
+                    eval_gap_ok = self._last_eval_completed_ts <= 0.0 or (time.time() - self._last_eval_completed_ts) >= 3.0
                     if (
                         not has_open_positions
                         and cd_rem_now <= 0
+                        and eval_gap_ok
                         and (time.time() - self._last_fasttrack_ts) >= 20.0
                     ):
                         fast_cand = self._build_quant_fasttrack_decision(
@@ -571,10 +579,12 @@ class StrategyBrain:
                             has_open_position=has_open_positions,
                             position_age_seconds=pos_age_s,
                         )
+                        self.last_llm_call = time.time()
                     else:
                         logger.debug(f"Throttling LLM query to preserve rate limits (Next call in {eval_interval - time_since_last_call:.1f}s)")
 
                 if decision:
+                    skip_persist_duplicate_open = False
                     if is_open and not is_analysis_call:
                         # Run Risk Gauntlet BEFORE finalizing persistence so risk_controls reflect final approval
                         orig_action = str(decision.get("action") or "OBSERVE").upper()
@@ -600,12 +610,23 @@ class StrategyBrain:
                         log_ft_exec = bool(decision.pop("_log_fasttrack_exec", False))
                         for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_vix_ltp", "_vix_chg_pct", "_dte"):
                             decision.pop(tmp_k, None)
-                        if log_ft_exec and (decision.get("risk_controls") or {}).get("execution_authorized"):
+                        rc_after = decision.get("risk_controls") or {}
+                        exec_auth = bool(rc_after.get("execution_authorized"))
+                        blk_after = list(rc_after.get("block_reasons") or [])
+                        if exec_auth and orig_action in (
+                            "ENTER_CALL", "ENTER_PUT", "BUY", "SELL", "EXIT", "REDUCE", "CLOSE_ALL",
+                            "SELL_CALL", "SELL_PUT", "SELL_TO_OPEN", "CREDIT_SPREAD", "IRON_CONDOR", "CLOSE_SPREAD",
+                        ):
+                            self._latest_state_dict = {}
+                            self._latest_state_ts = 0.0
+                        if log_ft_exec and exec_auth:
                             logger.info(
                                 f"Fast-Track QuantAlpha Zero-Drift Execution: {orig_action} {decision.get('symbol')} "
                                 f"({decision.get('confidence')}%) executed cleanly."
                             )
-                        if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not (decision.get("risk_controls") or {}).get("execution_authorized"):
+                        if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not exec_auth:
+                            if "OPEN_POSITION_ACTIVE" in blk_after:
+                                skip_persist_duplicate_open = True
                             decision["blocked_action"] = orig_action
                             decision["action"] = "OBSERVE"
                             decision["lots"] = 0
@@ -626,38 +647,46 @@ class StrategyBrain:
                             decision["entry_confidence"] = 0
                             decision["reason"] = f"[FLAT POST-EXIT HOLD NORMALIZED TO OBSERVE] {decision.get('reason', '')}"
 
-                    await redis_db.set_json("LATEST_AI_SIGNAL", decision)
-                    await redis_db.set_json("DECISION:LATEST", decision)
-                    dec_id = decision.get("decision_id") or f"DEC_{today_str}_{int(time.time())}"
-                    await redis_db.set_json(f"DECISION:HISTORY:{dec_id}", decision, ex=86400)
+                    if not skip_persist_duplicate_open:
+                        await redis_db.set_json("LATEST_AI_SIGNAL", decision)
+                        await redis_db.set_json("DECISION:LATEST", decision)
+                        dec_id = decision.get("decision_id") or f"DEC_{today_str}_{int(time.time())}"
+                        await redis_db.set_json(f"DECISION:HISTORY:{dec_id}", decision, ex=86400)
 
-                    timeline_key = f"DECISION:TIMELINE:{today_str}"
-                    timeline = await redis_db.get_json(timeline_key) or []
-                    if not isinstance(timeline, list):
-                        timeline = []
-                    timeline.append({
-                        "decision_id": dec_id,
-                        "timestamp": decision.get("timestamp"),
-                        "action": decision.get("action"),
-                        "symbol": decision.get("symbol"),
-                        "confidence": decision.get("confidence"),
-                        "provider": decision.get("provider"),
-                    })
-                    await redis_db.set_json(timeline_key, timeline[-120:], ex=86400)
+                        timeline_key = f"DECISION:TIMELINE:{today_str}"
+                        timeline = await redis_db.get_json(timeline_key) or []
+                        if not isinstance(timeline, list):
+                            timeline = []
+                        timeline.append({
+                            "decision_id": dec_id,
+                            "timestamp": decision.get("timestamp"),
+                            "action": decision.get("action"),
+                            "symbol": decision.get("symbol"),
+                            "confidence": decision.get("confidence"),
+                            "provider": decision.get("provider"),
+                        })
+                        await redis_db.set_json(timeline_key, timeline[-120:], ex=86400)
+
+                    self._last_eval_completed_ts = time.time()
 
                     if is_analysis_call:
                         logger.info(f"ANALYSIS REPORT GENERATED: {decision.get('reason')}")
                     else:
                         logger.info(f"LLM DECISION [{decision.get('provider')}]: {decision.get('action')} {decision.get('symbol')} ({decision.get('confidence')}%)")
                 elif should_call_llm:
+                    self._last_eval_completed_ts = time.time()
                     logger.warning("LLM returned no valid decision this cycle (check SYSTEM:LLM_STATUS).")
-                    
+
+                if not self.is_running:
+                    break
+
                 # 4. Latency tracking
                 latency = time.time() - start_time
                 logger.debug(f"Slow Loop Cycle Time: {latency:.2f}s")
-                
-                # Dynamic sleep to maintain exact polling interval & wake up promptly at 08:30 AM IST
-                sleep_time = max(0.1, self.polling_interval - latency)
+
+                # Dynamic sleep to maintain polling interval & prevent instant post-LLM spin cycles
+                min_cycle_pause = self.polling_interval if (should_call_llm or decision is not None) else 0.1
+                sleep_time = max(min_cycle_pause, self.polling_interval - latency)
                 if not is_active_win and secs_to_active > 0:
                     sleep_time = min(sleep_time, max(1.0, secs_to_active))
                 await asyncio.sleep(sleep_time)

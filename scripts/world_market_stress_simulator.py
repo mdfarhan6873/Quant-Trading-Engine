@@ -675,12 +675,23 @@ def _passes_risk_entry_gates(
 
     adx_val = st.get("adx14_5m")
     if adx_val is not None and float(adx_val) < 20.0 and not mean_rev_fade_ok:
+        adx_f_val = float(adx_val)
         ema_c_adx = str(st.get("ema_cross_5m") or "").upper()
         mkt_st_adx = str(st.get("market_structure") or "").upper()
+        brk_ovr_adx = str(qi.get("breakout_momentum_override") or "").upper()
         v_rev_call = is_call and ema_c_adx == "BULLISH" and mkt_st_adx in ("HH_HL_UPTREND", "BULLISH_CHOCH") and orb_state == "ABOVE_ORB_HIGH" and mom_15m >= 40.0 and mom_5m >= 10.0 and dcvd >= 2000
         v_rev_put = is_put and ema_c_adx == "BEARISH" and mkt_st_adx in ("LH_LL_DOWNTREND", "BEARISH_CHOCH") and orb_state == "BELOW_ORB_LOW" and mom_15m <= -40.0 and mom_5m <= -10.0 and dcvd <= -2000
         strong_orb = abs(mom_5m) >= 30.0 and abs(mom_15m) >= 35.0 and ((is_call and dcvd >= 2000) or (is_put and dcvd <= -2000))
-        if not (strong_orb or v_rev_call or v_rev_put):
+        orb_trend_breakout = (
+            adx_f_val >= 15.0
+            and has_cvd
+            and (
+                (is_call and orb_state == "ABOVE_ORB_HIGH" and ema_c_adx == "BULLISH" and mkt_st_adx in ("HH_HL_UPTREND", "BULLISH_CHOCH") and mom_5m >= 12.0 and mom_15m >= 20.0 and runway <= -20.0 and dcvd >= 2000)
+                or (is_put and orb_state == "BELOW_ORB_LOW" and ema_c_adx == "BEARISH" and mkt_st_adx in ("LH_LL_DOWNTREND", "BEARISH_CHOCH") and mom_5m <= -12.0 and mom_15m <= -20.0 and runway >= 20.0 and dcvd <= -2000)
+            )
+        )
+        brk_override_ok = (is_call and brk_ovr_adx == "CALL_BREAKOUT_ADX_WAIVED" and orb_state == "ABOVE_ORB_HIGH") or (is_put and brk_ovr_adx == "PUT_BREAKOUT_ADX_WAIVED" and orb_state == "BELOW_ORB_LOW")
+        if not (strong_orb or v_rev_call or v_rev_put or orb_trend_breakout or brk_override_ok):
             return "LOW_TREND_ADX:CHOP_GUARD"
 
     setup_u = str(decision.get("setup") or "").upper()
@@ -841,8 +852,9 @@ def evaluate_bar_session(sess: Dict[str, Any]) -> Dict[str, Any]:
                     or (open_pos["side"] == "PUT" and spot <= float(ema9_live) - 3.0)
                 )
             )
-            be_pct = 0.145 if ema9_hold_runner else 0.115
-            be_trigger = max(16.0, round(sl_dist * 1.1, 2), round(entry_opt * be_pct, 2))
+            be_pct = 0.145 if ema9_hold_runner else 0.11
+            be_cap_pts = round((1075.0 if ema9_hold_runner else 1020.0) / 65.0, 2)
+            be_trigger = min(be_cap_pts, max(15.5, round(sl_dist * 1.1, 2), round(entry_opt * be_pct, 2)))
             be_floor = round(entry_opt + 4.5, 2)
             if open_pos["be_locked"]:
                 hard_sl = max(hard_sl, be_floor)

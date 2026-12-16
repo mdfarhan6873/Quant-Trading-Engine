@@ -1387,32 +1387,38 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     else:
         playbook = "PATIENT_STRUCTURE_MONITOR"
 
-    # Mirror RiskManager's v_rev_call / v_rev_put post-compression ORB breakout exception
+    # Mirror RiskManager's v_rev / orb_trend_breakout post-compression ORB breakout exceptions
     ema_c_brk = str(st.get("ema_cross_5m") or "").upper()
     mkt_st_brk = str(st.get("market_structure") or "").upper()
     mom5_brk = float(st.get("momentum_5m_pts") or 0.0)
     mom15_brk = float(st.get("momentum_15m_pts") or 0.0)
     rsi_brk = float(st.get("rsi14_5m") or 50.0)
+    adx_brk = float(st.get("adx14_5m") or 0.0)
+    runway_brk = float(st.get("runway_to_vwap_pts") or 0.0)
     if (
         orb_state == "ABOVE_ORB_HIGH"
         and ema_c_brk == "BULLISH"
-        and mkt_st_brk == "HH_HL_UPTREND"
-        and mom15_brk >= 40.0
-        and 10.0 <= mom5_brk < 55.0
+        and mkt_st_brk in ("HH_HL_UPTREND", "BULLISH_CHOCH")
         and rsi_brk < 76.0
         and dcvd >= 2000
         and seller_trap_risk == "LOW"
+        and (
+            (mom15_brk >= 40.0 and 10.0 <= mom5_brk < 55.0)
+            or (adx_brk >= 15.0 and mom15_brk >= 20.0 and 12.0 <= mom5_brk < 55.0 and runway_brk <= -20.0)
+        )
     ):
         breakout_override = "CALL_BREAKOUT_ADX_WAIVED"
     elif (
         orb_state == "BELOW_ORB_LOW"
         and ema_c_brk == "BEARISH"
-        and mkt_st_brk == "LH_LL_DOWNTREND"
-        and mom15_brk <= -40.0
-        and -55.0 < mom5_brk <= -10.0
+        and mkt_st_brk in ("LH_LL_DOWNTREND", "BEARISH_CHOCH")
         and rsi_brk > 24.0
         and dcvd <= -2000
         and seller_trap_risk == "LOW"
+        and (
+            (mom15_brk <= -40.0 and -55.0 < mom5_brk <= -10.0)
+            or (adx_brk >= 15.0 and mom15_brk <= -20.0 and -55.0 < mom5_brk <= -12.0 and runway_brk >= 20.0)
+        )
     ):
         breakout_override = "PUT_BREAKOUT_ADX_WAIVED"
     else:

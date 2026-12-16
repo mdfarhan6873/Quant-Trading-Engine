@@ -1355,6 +1355,42 @@ class RiskManager:
                         )
                 except Exception as e:
                     logger.debug(f"Ignored invalid AI HOLD SL/TP update: {e}")
+            if raw_action == "HOLD":
+                try:
+                    hold_positions = await redis_db.get_json(self._positions_redis_key()) or {}
+                    sym_hold_u = str(symbol or "").upper()
+                    hold_match = None
+                    if sym_hold_u and sym_hold_u in hold_positions and abs(int((hold_positions[sym_hold_u] or {}).get("net_qty") or 0)) > 0:
+                        hold_match = (sym_hold_u, hold_positions[sym_hold_u])
+                    else:
+                        hold_match = next(
+                            (
+                                (k, p) for k, p in hold_positions.items()
+                                if abs(int((p or {}).get("net_qty") or 0)) > 0
+                                and (not sym_hold_u or k.upper() == sym_hold_u or str((p or {}).get("broker_symbol") or "").upper() == sym_hold_u)
+                            ),
+                            None,
+                        )
+                        if not hold_match:
+                            hold_match = next(
+                                ((k, p) for k, p in hold_positions.items() if abs(int((p or {}).get("net_qty") or 0)) > 0),
+                                None,
+                            )
+                    if hold_match:
+                        h_sym, h_pos = hold_match
+                        if not decision.get("symbol"):
+                            decision["symbol"] = h_sym
+                        srv_sl = float(h_pos.get("stop_loss") or h_pos.get("custom_stop_loss") or 0.0)
+                        srv_tsl = float(h_pos.get("trailing_sl") or 0.0)
+                        if not h_pos.get("manual_override") and srv_tsl > srv_sl:
+                            srv_sl = srv_tsl
+                        if srv_sl > 0:
+                            decision["stop_loss"] = round(srv_sl, 2)
+                        srv_tp = float(h_pos.get("take_profit") or 0.0)
+                        if srv_tp > 0:
+                            decision["take_profit"] = round(srv_tp, 2)
+                except Exception as e:
+                    logger.debug(f"Could not sync HOLD SL/TP telemetry: {e}")
             cooldown_rem = 0
             if self.last_trade_closed_time > 0:
                 cooldown_rem = max(0, int(self.post_trade_cooldown_seconds - (time.time() - self.last_trade_closed_time)))
@@ -2032,6 +2068,11 @@ class RiskManager:
                     if ai_strike_matched and init_sl < ai_sl_val < (fill_price - 0.5):
                         init_sl = round(ai_sl_val, 2)
                         ai_sl_applied = True
+                    eff_init_sl_dist = (
+                        round(max(1.0, fill_price - init_sl), 2)
+                        if ai_sl_applied and fill_price > 0 and init_sl
+                        else init_sl_dist
+                    )
                     live_doc = await redis_db.get_json("LIVE_POSITIONS") or {}
                     live_pos = {
                         "symbol": symbol,
@@ -2042,7 +2083,7 @@ class RiskManager:
                         "highest_price": round(fill_price, 2),
                         "lowest_price": round(fill_price, 2),
                         "stop_loss": init_sl,
-                        "initial_sl_dist": init_sl_dist,
+                        "initial_sl_dist": eff_init_sl_dist,
                         "setup": str(decision.get("setup") or ""),
                         "entry_spot": float((st_live_full.get("indices") or {}).get(idx_init, {}).get("ltp") or 0.0),
                         "entry_atr_5m": atr_init,
@@ -2197,9 +2238,14 @@ class RiskManager:
                     if ai_strike_matched and init_sl and avg_p > 0 and init_sl < ai_sl_val < (avg_p - 0.5):
                         init_sl = round(ai_sl_val, 2)
                         ai_sl_applied = True
+                    eff_init_sl_dist = (
+                        round(max(1.0, avg_p - init_sl), 2)
+                        if ai_sl_applied and avg_p > 0 and init_sl
+                        else init_sl_dist
+                    )
                     pos_doc[symbol]["is_expiry_dte"] = exp_flag
                     pos_doc[symbol]["is_scalp"] = is_scalp_entry
-                    pos_doc[symbol]["initial_sl_dist"] = init_sl_dist
+                    pos_doc[symbol]["initial_sl_dist"] = eff_init_sl_dist
                     pos_doc[symbol]["setup"] = str(decision.get("setup") or "")
                     pos_doc[symbol]["entry_spot"] = float((st_p_full.get("indices") or {}).get(idx_p, {}).get("ltp") or 0.0)
                     pos_doc[symbol]["entry_atr_5m"] = atr_p
@@ -2474,11 +2520,14 @@ class RiskManager:
             if mom_15m_signed > -25.0 or (factor_veto and summary and net_align < 76.0) or dcvd >= 0:
                 return "GAP_FILL_HEADWIND:PUT_IN_GAP_FILL"
 
-        # Block low-ADX sideways chop unless high-velocity breakout OR confirmed V-reversal structure
+        # Block low-ADX sideways chop unless high-velocity breakout, confirmed V-reversal,
+        # verified breakout override, or post-consolidation outside-ORB trend breakdown/breakout confirms
         adx_val = st.get("adx14_5m")
         if adx_val is not None and float(adx_val) < 20.0 and not mean_rev_fade_ok:
+            adx_f_val = float(adx_val)
             ema_c_adx = str(st.get("ema_cross_5m") or "").upper()
             mkt_st_adx = str(st.get("market_structure") or "").upper()
+            brk_ovr_adx = str((qi_opt or {}).get("breakout_momentum_override") or "").upper()
             v_rev_call = (
                 is_call
                 and ema_c_adx == "BULLISH"
@@ -2503,7 +2552,38 @@ class RiskManager:
                 and abs(mom_15m_signed) >= (35.0 * idx_scale_v)
                 and ((is_call and dcvd >= 2000) or (is_put and dcvd <= -2000) or not has_cvd)
             )
-            if not (strong_orb or v_rev_call or v_rev_put):
+            orb_trend_breakout = (
+                adx_f_val >= 15.0
+                and entry_conf >= 92.0
+                and has_cvd
+                and (
+                    (
+                        is_call
+                        and orb_state == "ABOVE_ORB_HIGH"
+                        and ema_c_adx == "BULLISH"
+                        and mkt_st_adx in ("HH_HL_UPTREND", "BULLISH_CHOCH")
+                        and mom_5m_signed >= (12.0 * idx_scale_v)
+                        and mom_15m_signed >= (20.0 * idx_scale_v)
+                        and runway <= (-20.0 * idx_scale_v)
+                        and dcvd >= 2000
+                    )
+                    or (
+                        is_put
+                        and orb_state == "BELOW_ORB_LOW"
+                        and ema_c_adx == "BEARISH"
+                        and mkt_st_adx in ("LH_LL_DOWNTREND", "BEARISH_CHOCH")
+                        and mom_5m_signed <= (-12.0 * idx_scale_v)
+                        and mom_15m_signed <= (-20.0 * idx_scale_v)
+                        and runway >= (20.0 * idx_scale_v)
+                        and dcvd <= -2000
+                    )
+                )
+            )
+            brk_override_ok = (
+                (is_call and brk_ovr_adx == "CALL_BREAKOUT_ADX_WAIVED" and orb_state == "ABOVE_ORB_HIGH")
+                or (is_put and brk_ovr_adx == "PUT_BREAKOUT_ADX_WAIVED" and orb_state == "BELOW_ORB_LOW")
+            )
+            if not (strong_orb or v_rev_call or v_rev_put or orb_trend_breakout or brk_override_ok):
                 return "LOW_TREND_ADX:CHOP_GUARD"
 
         # Sniper Institutional ORB Gate: block entries inside stale morning Opening Range chop
@@ -3037,11 +3117,16 @@ class RiskManager:
                         elif sym_u_run.endswith("PE") and sp_run <= (e9_f - 3.0 * sc_run):
                             ema9_hold_runner = True
 
-                # Universal +1.1R (~+Rs 1,000+ per Nifty lot) Breakeven Cost-Lock: NEVER turn a solid green winner into a loss
+                # Universal ~+Rs 1,000+ per lot Breakeven Cost-Lock: NEVER turn a solid green winner into a loss
                 be_lock_r = float(getattr(settings, "BREAKEVEN_LOCK_R", 1.1) or 1.1)
                 be_pct = 0.145 if (ema9_hold_runner and struct_idx_stop <= 0) else 0.11
                 be_min_pts = 32.0 if is_bank else 15.5
-                be_trigger_pts = max(be_min_pts, round(init_r_dist * be_lock_r, 2), round(avg_price * be_pct, 2))
+                be_cap_inr = 1075.0 if (ema9_hold_runner and struct_idx_stop <= 0) else 1020.0
+                be_cap_pts = max(be_min_pts, round(be_cap_inr / max(1, base_lot), 2))
+                be_trigger_pts = min(
+                    be_cap_pts,
+                    max(be_min_pts, round(init_r_dist * be_lock_r, 2), round(avg_price * be_pct, 2)),
+                )
                 if profit_pts >= be_trigger_pts and not pos.get("manual_override"):
                     prev_tsl_val = float(pos.get("trailing_sl") or 0.0)
                     locked_be = max(prev_tsl_val, be_floor)
@@ -3053,17 +3138,25 @@ class RiskManager:
 
                 if (hold_time >= 10.0 or custom_sl > 0) and ltp <= hard_sl:
                     is_be_exit = bool(pos.get("breakeven_locked")) and hard_sl >= avg_price
-                    logger.warning(f"{'BREAKEVEN SL' if is_be_exit else 'HARD SL'} HIT [{self.mode}] for {symbol} @ ₹{ltp} (SL ₹{hard_sl})")
+                    is_profit_ratchet_exit = is_be_exit and (
+                        int(pos.get("tp_extensions") or 0) > 0
+                        or hard_sl > round(be_floor + (5.0 if is_bank else 2.0), 2)
+                    )
+                    if is_profit_ratchet_exit:
+                        logger.warning(f"DYNAMIC PROFIT-LOCK SL HIT [{self.mode}] for {symbol} @ ₹{ltp} (SL ₹{hard_sl})")
+                        exit_reason_txt = f"Dynamic Profit-Lock SL Hit (₹{ltp} <= ₹{hard_sl})"
+                    elif is_be_exit:
+                        logger.warning(f"BREAKEVEN SL HIT [{self.mode}] for {symbol} @ ₹{ltp} (SL ₹{hard_sl})")
+                        exit_reason_txt = f"Breakeven Cost-Lock SL Hit (₹{ltp} <= ₹{hard_sl})"
+                    else:
+                        logger.warning(f"HARD SL HIT [{self.mode}] for {symbol} @ ₹{ltp} (SL ₹{hard_sl})")
+                        exit_reason_txt = f"Hard Protective SL Hit (₹{ltp} <= ₹{hard_sl})"
                     return {
                         "action": side,
                         "symbol": symbol,
                         "qty": abs(qty),
                         "confidence": 100,
-                        "reason": (
-                            f"Breakeven Cost-Lock SL Hit (₹{ltp} <= ₹{hard_sl})"
-                            if is_be_exit
-                            else f"Hard Protective SL Hit (₹{ltp} <= ₹{hard_sl})"
-                        ),
+                        "reason": exit_reason_txt,
                     }
 
                 # Dynamic Take-Profit (TP) auto-ratchet when approaching TP with active trend momentum aligned

@@ -3679,7 +3679,221 @@ def run_offline_unit_checks():
             reset_chart_targets = await dec15_rm.update_position_targets(symbol="OPT:NIFTY:26050PE", reset_auto=True)
             assert reset_chart_targets.get("status") == "success" and not reset_chart_targets["position"].get("custom_stop_loss") and not reset_chart_targets["position"].get("take_profit") and reset_chart_targets["position"].get("manual_override") is False, reset_chart_targets
 
-            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience, Open-Market StrategyBrain.start() Regression, Dec 15 Exit/BE/TP/0-DTE Fixes, and 4-State Candle/Decel/NeutralBox/OC-Matrix/Dec14 Fixes verified cleanly")
+            # K) Dec 16 Forensics Fixes:
+            # 1) Tighter AI SL updates initial_sl_dist AND BE Cost-Lock caps Nifty requirement at ~+Rs 1,075/lot (+16.54 pts),
+            #    so +Rs 1,118 (+17.20 pts) green winners like OPT:NIFTY:25800PE lock cost instead of closing at -Rs 1,322!
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await dec15_rm.paper_trader.hydrate_from_redis()
+            db_mod.set_setting("PAPER_FUNDS", "50000.0")
+            dec15_rm.daily_trades_count = 0
+            dec15_rm.last_trade_closed_time = 0.0
+            dec15_rm.consecutive_losses = 0
+            dec15_rm.daily_pnl = 0.0
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25675.85, "timestamp": time.time()})
+            await redis_db.set_json("LTP:OPT:NIFTY:25800PE", {"ltp": 225.65, "bid": 225.40, "ask": 225.90, "timestamp": time.time()})
+            await redis_db.set_json("GREEKS:OPT:NIFTY:25800PE", {"delta": -0.58, "iv": 14.5, "expiry_date": "2026-12-22"})
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "data_sources": {"last_poll_ts": time.time(), "data_age_seconds": 1.0},
+                "indices": {"NIFTY50": {"ltp": 25675.85, "spot_eq_vwap": 25764.09, "vwap": 25764.09, "short_term": {
+                    "atr_5m_pts": 20.0, "adx14_5m": 25.9, "orb_state": "BELOW_ORB_LOW", "ema9_5m": 25700.0,
+                    "ema_cross_5m": "BEARISH", "market_structure": "LH_LL_DOWNTREND",
+                    "momentum_5m_pts": -28.95, "momentum_15m_pts": -34.65, "runway_to_vwap_pts": 88.24,
+                }}},
+                "orderflow": {"delta_nifty_cvd_1m": -4816},
+                "quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR", "seller_trap_risk": "LOW", "max_pain_dist_pts": -74.0},
+            })
+            dec16_entry = {
+                "action": "ENTER_PUT", "symbol": "OPT:NIFTY:25800PE", "lots": 1, "confidence": 92, "entry_confidence": 92,
+                "stop_loss": 205.0, "take_profit": 290.0, "setup": "TREND_PULLBACK_TO_VALUE",
+                "_session_ctx": orb_ctx, "_dte": 6.25, "_vix_ltp": 14.65, "_vix_chg_pct": 0.5,
+            }
+            assert await dec15_rm.process_decision(dec16_entry) is True, f"Dec 16 25800PE entry should succeed: {dec16_entry}"
+            filled_sym_25800 = str(dec16_entry.get("symbol") or "OPT:NIFTY:25800PE")
+            pos_25800 = (await redis_db.get_json("PAPER_POSITIONS") or {}).get(filled_sym_25800) or {}
+            avg_25800 = float(pos_25800.get("avg_price") or 0.0)
+            assert abs(float(pos_25800.get("initial_sl_dist") or 0.0) - round(avg_25800 - 205.0, 2)) <= 0.1, (
+                f"Expected initial_sl_dist to match applied AI SL risk, got {pos_25800}"
+            )
+            # Peak +17.20 pts (+Rs 1,118) with ema9_hold_runner=True must arm BE Cost-Lock and exit in profit on pullback
+            pos_25800["highest_price"] = round(avg_25800 + 17.20, 2)
+            pos_25800["entry_time"] = time.time() - 600.0
+            await redis_db.set_json("LTP:OPT:NIFTY:25800PE", {"ltp": round(avg_25800 + 3.5, 2), "bid": round(avg_25800 + 3.3, 2), "ask": round(avg_25800 + 3.7, 2), "timestamp": time.time()})
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "data_sources": {"last_poll_ts": time.time()},
+                "indices": {"NIFTY50": {"ltp": 25651.2, "spot_eq_vwap": 25753.4, "short_term": {"atr_5m_pts": 20.0, "ema9_5m": 25680.0}}},
+            })
+            be_saved = await dec15_rm._evaluate_position_risk_rules({"OPT:NIFTY:25800PE": pos_25800}, {"is_market_open": True, "square_off_window": False})
+            assert be_saved and "Breakeven Cost-Lock" in str(be_saved.get("reason")), f"+17.20pt (+Rs1118) peak must trigger BE Cost-Lock even with ema9_hold_runner: {be_saved}"
+
+            # 2) HOLD omits take_profit -> RiskManager syncs authoritative server SL/trailing_sl & TP onto HOLD decision
+            pos_25800["stop_loss"] = 235.54
+            pos_25800["trailing_sl"] = 235.54
+            pos_25800["take_profit"] = 267.74
+            await redis_db.set_json("PAPER_POSITIONS", {"OPT:NIFTY:25800PE": pos_25800})
+            await dec15_rm.paper_trader.hydrate_from_redis()
+            hold_sync_dec = {"action": "HOLD", "symbol": "OPT:NIFTY:25800PE", "confidence": 80, "_session_ctx": orb_ctx}
+            await dec15_rm.process_decision(hold_sync_dec)
+            assert hold_sync_dec.get("stop_loss") == 235.54 and hold_sync_dec.get("take_profit") == 267.74, (
+                f"HOLD decision must reflect live server SL/TP instead of tp=None: {hold_sync_dec}"
+            )
+
+            # 3) TP-extended ratcheted SL exit logs 'Dynamic Profit-Lock SL Hit' instead of misleading 'Breakeven Cost-Lock SL Hit'
+            ratchet_pos = {
+                "OPT:NIFTY:25850PE": {
+                    "net_qty": 65, "avg_price": 208.69, "initial_sl_dist": 21.0, "entry_time": time.time() - 300.0,
+                    "stop_loss": 247.07, "trailing_sl": 247.07, "take_profit": 285.48, "tp_extensions": 2,
+                    "breakeven_locked": True, "highest_price": 259.75, "lowest_price": 207.0,
+                }
+            }
+            await redis_db.set_json("LTP:OPT:NIFTY:25850PE", {"ltp": 246.7, "bid": 246.5, "ask": 246.9, "timestamp": time.time()})
+            ratchet_exit = await dec15_rm._evaluate_position_risk_rules(ratchet_pos, {"is_market_open": True, "square_off_window": False})
+            assert ratchet_exit and "Dynamic Profit-Lock SL Hit" in str(ratchet_exit.get("reason")), (
+                f"TP-extended exit at +18.4% must label Dynamic Profit-Lock SL Hit: {ratchet_exit}"
+            )
+
+            # 4) Emerging Post-Consolidation ORB Breakdown (15 <= ADX < 20) allowed while INSIDE_ORB chop stays blocked
+            dec16_noon_put = {
+                "confidence": 96, "entry_confidence": 96,
+                "_vix_ltp": 14.59, "_vix_chg_pct": -0.5,
+                "_short_term": {
+                    "adx14_5m": 15.3, "orb_state": "BELOW_ORB_LOW", "ema_cross_5m": "BEARISH",
+                    "market_structure": "LH_LL_DOWNTREND", "momentum_5m_pts": -24.55,
+                    "momentum_15m_pts": -22.2, "runway_to_vwap_pts": 64.4,
+                },
+                "_orderflow": {"delta_nifty_cvd_1m": -8306},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR", "seller_trap_risk": "LOW"},
+            }
+            veto_noon_res = await dec15_rm._check_anti_late_chase("ENTER_PUT", "OPT:NIFTY:25850PE", dec16_noon_put)
+            assert veto_noon_res is None, (
+                f"Confirmed BELOW_ORB_LOW trend breakdown at ADX=15.3 + CVD -8306 must not be blocked: {veto_noon_res}"
+            )
+            qi_noon = compute_institutional_quant_intel({
+                "indices": {"NIFTY50": {"ltp": 25730.2, "short_term": dec16_noon_put["_short_term"]}},
+                "orderflow": dec16_noon_put["_orderflow"],
+                "options_data": {"chain": {"NIFTY": {}}},
+                "heavyweights": {},
+            })
+            assert qi_noon["breakout_momentum_override"] == "PUT_BREAKOUT_ADX_WAIVED", f"Expected PUT_BREAKOUT_ADX_WAIVED: {qi_noon}"
+
+            dec16_1041_chop = {
+                "confidence": 95, "entry_confidence": 95,
+                "_short_term": {
+                    "adx14_5m": 11.8, "orb_state": "INSIDE_ORB", "ema_cross_5m": "BULLISH",
+                    "market_structure": "HH_HL_UPTREND", "momentum_5m_pts": 18.4,
+                    "momentum_15m_pts": 30.75, "runway_to_vwap_pts": -27.45,
+                },
+                "_orderflow": {"delta_nifty_cvd_1m": 9748},
+                "_quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR"},
+            }
+            assert await dec15_rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25700CE", dec16_1041_chop) == "LOW_TREND_ADX:CHOP_GUARD", (
+                "10:41 INSIDE_ORB low-ADX (11.8) fake bounce must still be blocked"
+            )
+
+            # 5) StrategyBrain.start() post-LLM fill MUST NOT trigger stale 0.1s Fast-Track duplicate entry or overwrite DECISION:LATEST
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await dec15_rm.paper_trader.hydrate_from_redis()
+            dec15_rm.daily_trades_count = 0
+            dec15_rm.last_trade_closed_time = 0.0
+            await redis_db.set_json("LTP:OPT:NIFTY:25800PE", {"ltp": 225.65, "bid": 225.4, "ask": 225.9, "timestamp": time.time()})
+            stale_snap = {
+                "session_context": {"is_market_open": True, "market_session": "AFTERNOON_SESSION", "trade_date": "2026-12-16", "new_entries_allowed": True},
+                "analysis_window": None,
+                "data_sources": {"data_age_seconds": 1.0, "last_poll_ts": time.time()},
+                "indices": {
+                    "NIFTY50": {"ltp": 25675.85, "spot_eq_vwap": 25764.09, "vwap": 25764.09, "short_term": {
+                        "atr_5m_pts": 20.0, "adx14_5m": 25.9, "orb_state": "BELOW_ORB_LOW",
+                        "ema_cross_5m": "BEARISH", "market_structure": "LH_LL_DOWNTREND",
+                        "momentum_5m_pts": -28.95, "momentum_15m_pts": -34.65, "runway_to_vwap_pts": 88.24,
+                    }},
+                    "BANKNIFTY": {"ltp": 63237.55, "short_term": {"atr_5m_pts": 50.0}},
+                    "INDIAVIX": {"ltp": 14.65, "pct_change": 0.5},
+                },
+                "options_data": {"chain": {"NIFTY": {"25800PE": {"ltp": 225.65, "ask": 225.9, "bid": 225.4, "delta": -0.58, "oi": 2000000, "volume": 500000}}}},
+                "orderflow": {"delta_nifty_cvd_1m": -4816},
+                "quant_intel": {"gamma_regime": "SHORT_GAMMA_ACCELERATOR", "seller_trap_risk": "LOW", "max_pain_dist_pts": -74.0},
+                "quant_signal": {"recommended_action": "ENTER_PUT", "signal_confidence": 95, "micro_score": -73.7, "playbook": "TREND_PULLBACK_TO_VALUE"},
+                "expiry_context": {"dte_nifty": 6.25},
+                "portfolio": {},
+            }
+            race_brain = brain_mod.StrategyBrain(mode="PAPER")
+            race_brain.risk_manager = dec15_rm
+            race_brain.fasttrack_enabled = True
+            race_brain._latest_state_dict = copy.deepcopy(stale_snap)
+            race_brain._latest_state_ts = time.time()
+            race_brain.last_llm_call = time.time() - 15.0
+            race_brain._last_fasttrack_ts = 0.0  # first cycle FT check disabled briefly via eval_gap below OR let LLM win turn 1
+            race_brain._last_eval_completed_ts = time.time() - 1.0  # mimic just starting with active LLM turn
+            ft_calls_after_fill = []
+            llm_turn = {"n": 0}
+            orig_race_ft = race_brain._build_quant_fasttrack_decision
+            orig_race_init = dec15_rm.initialize
+            orig_race_mon = dec15_rm.monitor_open_positions
+            orig_race_win = brain_mod.get_active_market_window_status
+            try:
+                async def _race_init():
+                    return True
+                async def _race_mon():
+                    try:
+                        await asyncio.sleep(10.0)
+                    except asyncio.CancelledError:
+                        return
+                async def _race_state():
+                    return copy.deepcopy(stale_snap)
+                async def _race_prompt(**kwargs):
+                    return "TEST"
+                async def _race_pub():
+                    return None
+                def _race_ft_spy(*args, **kwargs):
+                    ft_calls_after_fill.append(1)
+                    return orig_race_ft(*args, **kwargs)
+                async def _race_llm(*args, **kwargs):
+                    llm_turn["n"] += 1
+                    if llm_turn["n"] == 1:
+                        return {
+                            "decision_id": "DEC_RACE_ENTRY", "action": "ENTER_PUT", "direction": "BEARISH",
+                            "setup": "TREND_PULLBACK_TO_VALUE", "symbol": "OPT:NIFTY:25800PE", "lots": 1,
+                            "confidence": 92, "entry_confidence": 92, "stop_loss": 205.0, "take_profit": 290.0,
+                            "provider": "tokenrouter", "reason": "Race entry test", "timestamp": "2026-12-16T14:01:51+05:30",
+                        }
+                    race_brain.is_running = False
+                    return None
+                brain_mod.get_active_market_window_status = lambda: (True, 0.0)
+                dec15_rm.initialize = _race_init
+                dec15_rm.monitor_open_positions = _race_mon
+                race_brain.state_builder.build_market_state_dict = _race_state
+                race_brain.state_builder.get_system_prompt = _race_prompt
+                race_brain.llm_client.publish_status = _race_pub
+                race_brain.llm_client.get_decision = _race_llm
+                race_brain._build_quant_fasttrack_decision = _race_ft_spy
+                race_brain._last_eval_completed_ts = time.time()  # force LLM branch on cycle 1 before FT triggers
+                race_brain._last_fasttrack_ts = time.time() - 30.0
+                # Patch asyncio.sleep inside brain_mod only so loop iterations advance deterministically
+                orig_b_sleep = brain_mod.asyncio.sleep
+                async def _b_sleep(sec):
+                    race_brain.last_llm_call = time.time() - 30.0
+                    await orig_b_sleep(0.01)
+                brain_mod.asyncio.sleep = _b_sleep
+                try:
+                    await asyncio.wait_for(race_brain.start(), timeout=5.0)
+                    await race_brain.stop()
+                finally:
+                    brain_mod.asyncio.sleep = orig_b_sleep
+            finally:
+                brain_mod.get_active_market_window_status = orig_race_win
+                dec15_rm.initialize = orig_race_init
+                dec15_rm.monitor_open_positions = orig_race_mon
+
+            latest_after_race = await redis_db.get_json("DECISION:LATEST")
+            assert not ft_calls_after_fill, f"Fast-track must NEVER run behind open LLM entry even with stale snapshot: {ft_calls_after_fill}"
+            assert (latest_after_race or {}).get("decision_id") == "DEC_RACE_ENTRY" and (latest_after_race or {}).get("action") == "ENTER_PUT", (
+                f"DECISION:LATEST must stay ENTER_PUT DEC_RACE_ENTRY instead of being overwritten by OBSERVE: {latest_after_race}"
+            )
+            await redis_db.set_json("PAPER_POSITIONS", {})
+            await dec15_rm.paper_trader.hydrate_from_redis()
+            dec15_rm.daily_trades_count = 0
+            dec15_rm.last_trade_closed_time = 0.0
+
+            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience, Open-Market StrategyBrain.start() Regression, Dec 15 Exit/BE/TP/0-DTE Fixes, Dec 16 BE-Cap/Post-Fill-Race/Low-ADX-Breakout/HOLD-Sync Fixes, and 4-State Candle/Decel/NeutralBox/OC-Matrix/Dec14 Fixes verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db
