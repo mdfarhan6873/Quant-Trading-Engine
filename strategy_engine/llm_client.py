@@ -363,6 +363,7 @@ class LLMClient:
                 server_factor_audit=server_factor_audit,
                 has_open_position=has_open_position,
                 position_age_seconds=position_age_seconds,
+                authoritative_server_stamp=True,
             )
 
         # Multi-brain Consensus (2+ active providers)
@@ -372,6 +373,7 @@ class LLMClient:
             server_factor_audit=server_factor_audit,
             has_open_position=has_open_position,
             position_age_seconds=position_age_seconds,
+            authoritative_server_stamp=True,
         )
 
     def _merge_consensus(
@@ -381,16 +383,26 @@ class LLMClient:
         server_factor_audit: Optional[Dict[str, Any]] = None,
         has_open_position: Optional[bool] = None,
         position_age_seconds: Optional[float] = None,
+        authoritative_server_stamp: bool = False,
     ) -> Dict[str, Any]:
         """Merges 2+ valid provider decisions with safety-first consensus while preserving Contract 1 audit."""
+        ai_exit_enabled = bool(getattr(settings, "AI_EXIT_ENABLED", False))
         primary = next((d for d in decisions if d.get("factor_audit")), decisions[0])
-        actions = [str(d.get("action", "OBSERVE")).upper() for d in decisions]
+        raw_actions = [str(d.get("action", "OBSERVE")).upper() for d in decisions]
+        if not ai_exit_enabled and has_open_position is True:
+            actions = [
+                ("HOLD" if (a in ("EXIT", "REDUCE", "CLOSE_ALL", "SELL") and str(d.get("provider") or "").lower() != "system") else a)
+                for d, a in zip(decisions, raw_actions)
+            ]
+        else:
+            actions = raw_actions
         reasons = [f"[{d.get('provider', 'llm').upper()}] {d.get('reason', 'N/A')}" for d in decisions]
         enforce_kw = {
             "session_ctx": session_ctx,
             "server_factor_audit": server_factor_audit,
             "has_open_position": has_open_position,
             "position_age_seconds": position_age_seconds,
+            "authoritative_server_stamp": authoritative_server_stamp,
         }
 
         if any(a == "CLOSE_ALL" for a in actions):
@@ -489,11 +501,16 @@ class LLMClient:
         server_factor_audit: Optional[Dict[str, Any]] = None,
         has_open_position: Optional[bool] = None,
         position_age_seconds: Optional[float] = None,
+        authoritative_server_stamp: bool = False,
     ) -> Dict[str, Any]:
         """Recomputes factor_audit.summary_metrics independently in Python, separates confidences, and enforces session/audit locks."""
         tz = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.datetime.now(tz)
 
+        if authoritative_server_stamp:
+            decision["timestamp"] = now_ist.isoformat()
+            if str(decision.get("action", "")).upper() not in ("ANALYSIS", "MARKET_CLOSED"):
+                decision["decision_id"] = f"DEC_{now_ist.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4].upper()}"
         decision.setdefault("decision_id", f"DEC_{now_ist.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4].upper()}")
         decision.setdefault("timestamp", now_ist.isoformat())
         decision.setdefault("instrument", "NIFTY50")
@@ -605,11 +622,27 @@ class LLMClient:
                 block_reasons.append(f"SESSION_EMBARGO:{mkt_phase}")
                 decision["reason"] = f"[SESSION GUARD: {mkt_phase} blocks new option entries] {decision.get('reason', '')}"
 
+        ai_exit_enabled = bool(getattr(settings, "AI_EXIT_ENABLED", False))
+        is_system_actor = str(decision.get("provider") or "").lower() == "system"
         hold_floor = int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 55) or 0)
         min_hold_secs = max(0, int(getattr(settings, "MIN_HOLD_SECONDS", 180) or 0))
         inside_min_hold = position_age_seconds is not None and float(position_age_seconds) < float(min_hold_secs)
-        if (
-            action == "HOLD"
+        if action in ("EXIT", "REDUCE", "CLOSE_ALL", "SELL") and has_open_position is True and not is_system_actor:
+            if not ai_exit_enabled:
+                decision["blocked_action"] = action
+                action = "HOLD"
+                decision["action"] = "HOLD"
+                block_reasons.append("AI_EXIT_DISABLED:SYSTEM_SL_TP_ACTIVE")
+                decision["reason"] = f"[AI EXIT DISABLED: Server 1s SL/TP/TSL manages exits] {decision.get('reason', '')}"
+            elif inside_min_hold and confidence < 85:
+                decision["blocked_action"] = action
+                action = "HOLD"
+                decision["action"] = "HOLD"
+                block_reasons.append(f"EXIT_BLOCKED_IN_MIN_HOLD:{int(float(position_age_seconds))}s<{min_hold_secs}s")
+                decision["reason"] = f"[ANTI-CHURN MIN_HOLD ({int(float(position_age_seconds))}s<{min_hold_secs}s): holding] {decision.get('reason', '')}"
+        elif (
+            ai_exit_enabled
+            and action == "HOLD"
             and has_open_position is True
             and hold_floor > 0
             and decision.get("confidence") is not None
@@ -976,7 +1009,7 @@ class LLMClient:
         base_payload: Dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 1500,
+            "max_tokens": 2400,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},

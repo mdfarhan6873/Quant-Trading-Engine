@@ -7,7 +7,7 @@ const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "sw
 const jetbrains = JetBrains_Mono({ subsets: ["latin"], variable: "--font-jetbrains", display: "swap" });
 
 export const metadata: Metadata = {
-  title: "JINI · Quant Terminal",
+  title: "Quant Terminal",
   description: "Autonomous NIFTY options trading terminal",
 };
 

@@ -10,6 +10,15 @@ import { fmt, fmtInr, fmtInrSigned, fmtPct, fmtSigned, humanize, isNum } from "@
 import { PlaybookPanel } from "@/components/PlaybookPanel";
 import { isValidatedPosition, marketPhaseTone } from "@/utils/playbook";
 
+interface TargetUpdatePayload {
+  symbol: string;
+  stop_loss?: number | null;
+  take_profit?: number | null;
+  trailing_offset?: number | null;
+  structural_index_stop?: number | null;
+  reset_auto?: boolean;
+}
+
 interface CenterTradeDetailsProps {
   positions?: Record<string, Position> | null;
   lastDecision?: LLMDecisionContract | null;
@@ -18,6 +27,8 @@ interface CenterTradeDetailsProps {
   executionState?: ExecutionStateSummary | null;
   tradingMode?: string;
   onSquareOffPosition?: (symbol: string) => Promise<void>;
+  onUpdateTargets?: (payload: TargetUpdatePayload) => Promise<boolean>;
+  onFocusChart?: (symbol: string) => void;
 }
 
 type BottomTab = "playbook" | "positions" | "plan" | "orders";
@@ -61,6 +72,8 @@ export function CenterTradeDetails({
   executionState,
   tradingMode = "PAPER",
   onSquareOffPosition,
+  onUpdateTargets,
+  onFocusChart,
 }: CenterTradeDetailsProps) {
   const [userTab, setUserTab] = useState<BottomTab | null>(null);
   const [historyView, setHistoryView] = useState<"journal" | "raw">("journal");
@@ -122,10 +135,13 @@ export function CenterTradeDetails({
     ? "Advisory only: the AI view never places orders. Only the validated playbook auto-executes."
     : "AI trading is off, so no trades are placed.";
   const holdFloor = aiPolicy?.hold_min_confidence ?? 0;
-  const aiExitNote = [
-    orbAuto ? "" : " It can close any trade at once.",
-    holdFloor > 0 ? ` A trade closes when the AI's confidence in it falls below ${holdFloor}%.` : "",
-  ].join("");
+  const aiExitEnabled = Boolean(aiPolicy?.ai_exit_enabled);
+  const aiExitNote = !aiExitEnabled
+    ? " Deterministic 1s server SL / +1.1R breakeven / dynamic TP & TSL manages exits (AI panic exits disabled)."
+    : [
+        orbAuto ? "" : " It can close any trade at once.",
+        holdFloor > 0 ? ` A trade closes when the AI's confidence in it falls below ${holdFloor}%.` : "",
+      ].join("");
   const aiPolicyNote = aiTrades
     ? `The AI places trades only at ${aiMinConf}%+ entry confidence: ${aiPolicy?.max_lots ?? 1} lot, stop-loss, breakeven lock and trailing stop.${aiExitNote}`
     : aiOffNote;
@@ -322,13 +338,42 @@ export function CenterTradeDetails({
                             ? "Risk guard: Structural Spot Chandelier (+2.8 ATR BE / +4.0 ATR Trail) + disaster cap"
                             : "Risk guard: ATR stop, dynamic TSL & %-scaled Theta Protection"}
                       </span>
-                      <button
-                        onClick={() => onSquareOffPosition && onSquareOffPosition(symbol)}
-                        className="inline-flex h-7 items-center gap-1.5 rounded-md border border-down/30 bg-down/10 px-3 text-[12px] font-medium text-down transition-colors hover:bg-down/20"
-                      >
-                        <XCircle size={13} />
-                        Square off
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {onFocusChart && (
+                          <button
+                            onClick={() => onFocusChart(symbol)}
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-accent/30 bg-accent/10 px-2.5 text-[11.5px] font-medium text-accent transition-colors hover:bg-accent/20"
+                            title="Open option chart & drag SL / TP lines directly"
+                          >
+                            Chart SL/TP
+                          </button>
+                        )}
+                        {onUpdateTargets && !validated && ltp > entry + (isBankPos ? 6.5 : 4.5) && !pos.breakeven_locked && (
+                          <button
+                            onClick={() => void onUpdateTargets({ symbol, stop_loss: Number((entry + (isBankPos ? 6.5 : 4.5)).toFixed(2)) })}
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-up/30 bg-up/10 px-2.5 text-[11.5px] font-medium text-up transition-colors hover:bg-up/20"
+                            title="Move Stop Loss to Breakeven + brokerage cushion"
+                          >
+                            Move SL → BE
+                          </button>
+                        )}
+                        {onUpdateTargets && pos.manual_override && (
+                          <button
+                            onClick={() => void onUpdateTargets({ symbol, reset_auto: true })}
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-line bg-surface-2 px-2.5 text-[11.5px] font-medium text-fg-2 transition-colors hover:bg-surface-3"
+                            title="Restore automated dynamic SL/BE/TP/TSL rules"
+                          >
+                            Auto SL/TP
+                          </button>
+                        )}
+                        <button
+                          onClick={() => onSquareOffPosition && onSquareOffPosition(symbol)}
+                          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-down/30 bg-down/10 px-3 text-[12px] font-medium text-down transition-colors hover:bg-down/20"
+                        >
+                          <XCircle size={13} />
+                          Square off
+                        </button>
+                      </div>
                     </div>
                   </Card>
                 );

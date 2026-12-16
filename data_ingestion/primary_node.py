@@ -414,6 +414,26 @@ class PrimaryDataNode:
         self._opt_meta_cache[internal_symbol] = dict(tick)
         return tick
 
+    def _extract_live_1m_ohlc(self, ohlc_list: list, ltp: float, now_ts: float) -> Dict[str, Any] | None:
+        """Extracts Upstox V3 live 1m exchange candle ('I1') when present in marketOHLC."""
+        bar_1m = next((o for o in ohlc_list if isinstance(o, dict) and o.get("interval") == "I1"), None)
+        if not isinstance(bar_1m, dict) or self._num(bar_1m.get("open"), 0.0) <= 0:
+            return None
+        raw_bts = int(self._num(bar_1m.get("ts"), 0))
+        if raw_bts > 1_000_000_000_000:
+            raw_bts //= 1000
+        raw_bts = (raw_bts // 60) * 60 if raw_bts > 0 else (int(now_ts) // 60) * 60
+        b_o = round(self._num(bar_1m.get("open"), ltp), 2)
+        b_c = round(self._num(bar_1m.get("close"), ltp), 2)
+        return {
+            "timestamp": raw_bts,
+            "open": b_o,
+            "high": round(max(b_o, b_c, self._num(bar_1m.get("high"), ltp)), 2),
+            "low": round(min(b_o, b_c, self._num(bar_1m.get("low"), ltp)), 2),
+            "close": b_c,
+            "volume": int(self._num(bar_1m.get("vol"), 0)),
+        }
+
     async def process_tick(self, tick: dict):
         """Processes Upstox MarketDataStreamerV3 decoded tick (both marketFF and indexFF) -> Redis."""
         try:
@@ -435,6 +455,7 @@ class PrimaryDataNode:
                     prev_close = self._num(ltpc.get("cp"), 0.0)
                     ohlc_list = index_ff.get("marketOHLC", {}).get("ohlc", [])
                     daily_ohlc = next((o for o in ohlc_list if o.get("interval") == "1d"), ohlc_list[0] if ohlc_list else {})
+                    live_1m_payload = self._extract_live_1m_ohlc(ohlc_list, ltp, now_ts)
                     change = round(ltp - prev_close, 2) if prev_close > 0 else 0.0
                     pct_change = round((change / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
 
@@ -445,6 +466,7 @@ class PrimaryDataNode:
                         "open": self._num(daily_ohlc.get("open"), ltp),
                         "high": self._num(daily_ohlc.get("high"), ltp),
                         "low": self._num(daily_ohlc.get("low"), ltp),
+                        "live_1m": live_1m_payload,
                         "change": change,
                         "pct_change": pct_change,
                         "day_change": change,
@@ -483,6 +505,7 @@ class PrimaryDataNode:
 
                     ohlc_list = market_ff.get("marketOHLC", {}).get("ohlc", [])
                     daily_ohlc = next((o for o in ohlc_list if o.get("interval") == "1d"), ohlc_list[0] if ohlc_list else {})
+                    live_1m_payload = self._extract_live_1m_ohlc(ohlc_list, ltp, now_ts)
                     change = round(ltp - prev_close, 2) if prev_close > 0 else 0.0
                     pct_change = round((change / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
 
@@ -508,6 +531,7 @@ class PrimaryDataNode:
                         "open": self._num(daily_ohlc.get("open"), ltp),
                         "high": self._num(daily_ohlc.get("high"), ltp),
                         "low": self._num(daily_ohlc.get("low"), ltp),
+                        "live_1m": live_1m_payload,
                         "change": change,
                         "pct_change": pct_change,
                         "day_change": change,

@@ -2052,6 +2052,7 @@ def build_ai_trading_policy(mode: str) -> Dict[str, Any]:
         "orb_auto_execute": bool(getattr(settings, "ORB_AUTO_EXECUTE", False)),
         "factor_veto": bool(getattr(settings, "AI_FACTOR_VETO", False)),
         "hold_min_confidence": int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 55) or 0),
+        "ai_exit_enabled": bool(getattr(settings, "AI_EXIT_ENABLED", False)),
         "quant_fasttrack_enabled": bool(getattr(settings, "QUANT_FASTTRACK_ENABLED", True)),
         "min_pretrade_rr": round(float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4), 2),
         "max_trade_risk_pct": round(float(getattr(settings, "MAX_TRADE_RISK_PCT", 0.025) or 0.025), 4),
@@ -2074,6 +2075,7 @@ def ai_entry_policy_text(mode: str) -> str:
 def execution_policy_text(mode: str) -> str:
     hold_floor = int(getattr(settings, "AI_HOLD_MIN_CONFIDENCE", 55) or 0)
     min_hold_s = int(getattr(settings, "MIN_HOLD_SECONDS", 180) or 180)
+    ai_exit_on = bool(getattr(settings, "AI_EXIT_ENABLED", False))
     sell_note = (
         "Defined-risk spreads enabled."
         if bool(getattr(settings, "OPTION_SELLING_ENABLED", False))
@@ -2084,19 +2086,27 @@ def execution_policy_text(mode: str) -> str:
             "The server executes the validated NARROW_ORB_TREND_DAY playbook itself (1 lot, index stop at the far side of the opening range, "
             "15:10 time exit) and ignores EXIT/REDUCE or SL/TP edits for that position."
         )
-        exits = "Never output EXIT for an open NARROW_ORB_TREND_DAY position."
+        exits = (
+            "Never output EXIT for an open NARROW_ORB_TREND_DAY position."
+            if ai_exit_on
+            else "All exits, +1.1R breakeven lock, trailing SL/TP and Chandelier protection are managed automatically by the server 1s risk engine; output HOLD (not EXIT) while open."
+        )
         held = "any other open trade"
     else:
         orb = (
             "The NARROW_ORB_TREND_DAY breakout (`quant_signal.validated_playbook == true`) is a signal only: the server never trades it by itself, "
             "so enter it only when the live option chain, OI shifts, volume and CVD confirm it."
         )
-        exits = "Output EXIT for any open position as soon as its scenario weakens; the exit executes at once."
+        exits = (
+            "Output EXIT for any open position as soon as its scenario weakens; the exit executes at once."
+            if ai_exit_on
+            else "All exits, +1.1R breakeven lock, trailing SL/TP and Chandelier protection are managed automatically by the server 1s risk engine; output HOLD (never EXIT) while open."
+        )
         held = "an open trade"
     hold = (
         f" While holding {held}, set `confidence` to how sure you are it still works; below {hold_floor}% the server closes it at once (after MIN_HOLD_SECONDS={min_hold_s}s). {sell_note}"
-        if hold_floor > 0
-        else f" {sell_note}"
+        if (ai_exit_on and hold_floor > 0)
+        else f" While holding {held}, keep outputting HOLD and let the server SL/BE/Trailing SL engine manage the exit. {sell_note}"
     )
     return f"{orb} {ai_entry_policy_text(mode)} {exits}{hold}"
 
@@ -3153,8 +3163,8 @@ class StateBuilder:
                 ),
                 "hold_vs_observe_rule": (
                     f"STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP; fixed-target entries MUST offer >= {min_rr}:1 R:R and >= 15pt / 0.85 ATR runway before intact `call_wall_strike`/`put_wall_strike`, respecting `remaining_daily_loss_headroom`). "
-                    "Output HOLD or EXIT ONLY when `part_c.open_positions` is non-empty. On every HOLD, act as an active R-multiple manager using `part_c.open_positions` (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
-                    "NEVER tighten `stop_loss` to breakeven before +1.1R open profit (+20 to +25 pts); wait through normal 10-15pt noise inside MIN_HOLD_SECONDS unless VWAP+EMA21 thesis breaks, tighten `stop_loss` above `avg_price` ONLY once +1.1R+ profit locks profit (never lower it), use extended >= +4.5R `take_profit` on structural Spot Chandelier trends (+2.8 ATR Index BE + +4.0 ATR Chandelier manage runners automatically), state the new SL & profit-lock plan in `reason`, and output EXIT if structure genuinely breaks against the position."
+                    "Output HOLD ONLY when `part_c.open_positions` is non-empty (server 1s RiskManager handles all exits via Hard SL, +1.1R BE lock, Trailing SL/TP & Chandelier unless AI_EXIT_ENABLED=true). On every HOLD, monitor R-multiple progress (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
+                    "NEVER tighten `stop_loss` to breakeven before +1.1R open profit (+20 to +25 pts); tighten `stop_loss` above `avg_price` ONLY once +1.1R+ profit locks profit (never lower it), use extended >= +4.5R `take_profit` on structural Spot Chandelier trends, and state the SL/profit-lock plan in `reason`."
                 ),
                 "vwap_coordinate_rule": (
                     "indices.*.vwap in part_b is Spot-Equivalent VWAP (`spot_eq_vwap`, aligned directly with Spot `ltp` and `dist_to_vwap`); compare Cash Spot strictly against `spot_eq_vwap`, NEVER `futures_vwap`. Prioritize LIVE 5m/15m OI shifts (`NIFTY_CE_OI_SHIFT_5M/15M`, `NIFTY_PE_OI_SHIFT_5M/15M`) over stale cumulative OI. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support."
@@ -3234,7 +3244,7 @@ class StateBuilder:
             "CORE RULES:\n"
             "- OPTION CHAIN TRUTH: Track `atm_ce_trend`/`atm_pe_trend` (`LB`=Long Buildup, `SB`=Short Buildup, `SC`=Short Covering, `LU`=Long Unwinding), OI walls (`call_wall_strike`/`put_wall_strike`), `premium_exhaustion_signal`, `strike_vol_surge_ratio` (`>= 1.8x`), live 5m/15m OI shifts, `tbq`/`tsq`, `NIFTY_DELTA_IV_5M`, and Black-76 Greeks. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
-            f"- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM; avoid illiquid high-premium 10+ DTE Monthly contracts on small accounts), check `part_c.remaining_daily_loss_headroom` & `call_wall_strike`/`put_wall_strike` runway (>= 15pt / 0.85 ATR unless writers are unwinding), and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` offering >= {min_rr_prompt}:1 R:R (or an extended >= +4.5R stretch `take_profit` on structural trends so server +2.8 ATR Index BE & +4.0 ATR Spot Chandelier can trail big runners without capping upside early). Output `HOLD` or `EXIT` ONLY when `part_c.open_positions` is non-empty; when flat output `OBSERVE`. On every `HOLD`, respect MIN_HOLD_SECONDS, %-scaled Theta Protection (>15m stagnant chop / >20m non-structural bleed), and NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R raise `stop_loss` above `avg_price` to lock profit (never lower it). IMPORTANT: When a position has `structural_index_stop`, DO NOT panic `EXIT` during a normal -0.25R..-0.40R pullback while Cash Spot remains cleanly on the thesis side of `structural_index_stop` and `spot_eq_vwap`! Exit only if Spot breaks VWAP/structural stop or a confirmed opposite `FAILED_AUCTION_REVERSAL` fires.\n"
+            f"- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM; avoid illiquid high-premium 10+ DTE Monthly contracts on small accounts), check `part_c.remaining_daily_loss_headroom` & `call_wall_strike`/`put_wall_strike` runway (>= 15pt / 0.85 ATR unless writers are unwinding), and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` offering >= {min_rr_prompt}:1 R:R (or an extended >= +4.5R stretch `take_profit` on structural trends so server +1.1R Option BE, Dynamic TSL/TP & +4.0 ATR Spot Chandelier trail runners automatically). Output `HOLD` when `part_c.open_positions` is non-empty (and `OBSERVE` when flat); server RiskManager handles all exits deterministically (`AI_EXIT_ENABLED=false`). When proposing SL updates on `HOLD`, NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R raise `stop_loss` above `avg_price` to lock profit (never lower it).\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"
             "OUTPUT STRICTLY ONE valid JSON object (no markdown fences):\n"
             '{"decision_id":"DEC_<HHMMSS>","timestamp":"<IST_ISO>","instrument":"NIFTY50|BANKNIFTY","timeframe":"1m",'

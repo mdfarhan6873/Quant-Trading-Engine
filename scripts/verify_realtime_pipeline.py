@@ -1377,7 +1377,12 @@ def run_offline_unit_checks():
             assert runner_pos.get("net_qty") == 65 and runner_pos.get("broker_sl_slices"), f"Runner lot did not re-arm SL after partial TP: {runner_pos}"
             mock_state["broker_positions"] = [{"trading_symbol": "NIFTY04DEC2625800CE", "quantity": 65, "net_price": 152.5, "realised_pnl": 0.0, "product": "MIS", "segment": "FNO"}]
             orders_before_ai_exit = len(mock_state["order_create_payloads"])
-            await live_parity_rm.process_decision({"action": "EXIT", "symbol": "OPT:NIFTY:26000CE", "lots": 1, "confidence": 90, "provider": "tokenrouter", "_session_ctx": wed_morning})
+            prev_ai_exit_live = settings.AI_EXIT_ENABLED
+            settings.AI_EXIT_ENABLED = True
+            try:
+                await live_parity_rm.process_decision({"action": "EXIT", "symbol": "OPT:NIFTY:26000CE", "lots": 1, "confidence": 90, "provider": "tokenrouter", "_session_ctx": wed_morning})
+            finally:
+                settings.AI_EXIT_ENABLED = prev_ai_exit_live
             ai_exit_orders = [p for p in mock_state["order_create_payloads"][orders_before_ai_exit:] if p.get("order_type") != "SL"]
             assert (
                 len(ai_exit_orders) == 1
@@ -1878,28 +1883,33 @@ def run_offline_unit_checks():
             low_align_c1 = llm_chk._enforce_contract1(dict(low_align_dec), session_ctx=wed_morning, server_factor_audit=low_align_audit, has_open_position=False)
             settings.AI_FACTOR_VETO = False
             assert low_align_c1["action"] == "OBSERVE" and any("SNIPER_LOW_FACTOR_ALIGNMENT" in b for b in low_align_c1["risk_controls"]["block_reasons"]), f"AI_FACTOR_VETO must restore the <74% alignment block: {low_align_c1}"
-            exit_c1 = llm_chk._enforce_contract1(
-                {"action": "EXIT", "symbol": "OPT:NIFTY:25600PE", "confidence": 90, "cooldown_seconds": 180, "reason": "Thesis reversed"},
-                session_ctx=wed_morning,
-                has_open_position=True,
-            )
-            assert exit_c1["action"] == "EXIT" and exit_c1["risk_controls"]["execution_authorized"] is True, f"EXIT contract broken: {exit_c1}"
-            hold_c1 = llm_chk._enforce_contract1(
-                {"action": "HOLD", "symbol": "OPT:NIFTY:25600PE", "stop_loss": 162.5, "take_profit": 205.0, "confidence": 85},
-                session_ctx=wed_morning,
-                has_open_position=True,
-            )
-            assert hold_c1["action"] == "HOLD" and hold_c1["stop_loss"] == 162.5 and hold_c1["take_profit"] == 205.0, f"HOLD SL/TP stripped: {hold_c1}"
-            weak_hold = llm_chk._enforce_contract1(
-                {"action": "HOLD", "symbol": "OPT:NIFTY:25600PE", "confidence": 65, "reason": "Momentum fading"},
-                session_ctx=wed_morning,
-                has_open_position=True,
-            )
-            assert weak_hold["action"] == "EXIT" and weak_hold["risk_controls"]["execution_authorized"] is True and "AI CONFIDENCE EXIT" in weak_hold["reason"], (
-                f"A HOLD below AI_HOLD_MIN_CONFIDENCE must close the trade: {weak_hold}"
-            )
-            bare_hold = llm_chk._enforce_contract1({"action": "HOLD", "symbol": "OPT:NIFTY:25600PE"}, session_ctx=wed_morning, has_open_position=True)
-            assert bare_hold["action"] == "HOLD", f"A HOLD without a confidence must not close the trade: {bare_hold}"
+            prev_ai_exit_c1 = settings.AI_EXIT_ENABLED
+            settings.AI_EXIT_ENABLED = True
+            try:
+                exit_c1 = llm_chk._enforce_contract1(
+                    {"action": "EXIT", "symbol": "OPT:NIFTY:25600PE", "confidence": 90, "cooldown_seconds": 180, "reason": "Thesis reversed"},
+                    session_ctx=wed_morning,
+                    has_open_position=True,
+                )
+                assert exit_c1["action"] == "EXIT" and exit_c1["risk_controls"]["execution_authorized"] is True, f"EXIT contract broken: {exit_c1}"
+                hold_c1 = llm_chk._enforce_contract1(
+                    {"action": "HOLD", "symbol": "OPT:NIFTY:25600PE", "stop_loss": 162.5, "take_profit": 205.0, "confidence": 85},
+                    session_ctx=wed_morning,
+                    has_open_position=True,
+                )
+                assert hold_c1["action"] == "HOLD" and hold_c1["stop_loss"] == 162.5 and hold_c1["take_profit"] == 205.0, f"HOLD SL/TP stripped: {hold_c1}"
+                weak_hold = llm_chk._enforce_contract1(
+                    {"action": "HOLD", "symbol": "OPT:NIFTY:25600PE", "confidence": 65, "reason": "Momentum fading"},
+                    session_ctx=wed_morning,
+                    has_open_position=True,
+                )
+                assert weak_hold["action"] == "EXIT" and weak_hold["risk_controls"]["execution_authorized"] is True and "AI CONFIDENCE EXIT" in weak_hold["reason"], (
+                    f"A HOLD below AI_HOLD_MIN_CONFIDENCE must close the trade: {weak_hold}"
+                )
+                bare_hold = llm_chk._enforce_contract1({"action": "HOLD", "symbol": "OPT:NIFTY:25600PE"}, session_ctx=wed_morning, has_open_position=True)
+                assert bare_hold["action"] == "HOLD", f"A HOLD without a confidence must not close the trade: {bare_hold}"
+            finally:
+                settings.AI_EXIT_ENABLED = prev_ai_exit_c1
 
             # 6b) 2026-12-07 14:55 -> 15:06 IST Afternoon Compression-Breakout Regression Replay
             mon_afternoon = {
@@ -2599,7 +2609,12 @@ def run_offline_unit_checks():
             await orb_rm.process_decision(orb_dec2)
             assert "PLAYBOOK_ALREADY_TRADED_TODAY" in orb_dec2["risk_controls"]["block_reasons"], f"{orb_dec2['risk_controls']}"
             llm_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:25950CE", "confidence": 92, "provider": "tokenrouter", "_session_ctx": orb_ctx}
-            await orb_rm.process_decision(llm_exit)
+            prev_ai_exit_orb = settings.AI_EXIT_ENABLED
+            settings.AI_EXIT_ENABLED = True
+            try:
+                await orb_rm.process_decision(llm_exit)
+            finally:
+                settings.AI_EXIT_ENABLED = prev_ai_exit_orb
             assert "FIXED_EXIT_PLAN_ACTIVE" in llm_exit["risk_controls"]["block_reasons"] and "OPT:NIFTY:25950CE" in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"{llm_exit['risk_controls']}"
             await orb_rm.process_decision({"action": "HOLD", "symbol": "OPT:NIFTY:25950CE", "stop_loss": 139.0, "take_profit": 150.0, "_session_ctx": orb_ctx})
             orb_pos = (await redis_db.get_json("PAPER_POSITIONS") or {})["OPT:NIFTY:25950CE"]
@@ -2681,61 +2696,66 @@ def run_offline_unit_checks():
             assert await ai_rm._evaluate_position_risk_rules(auto_tsl_pos, orb_ctx) is None and auto_tsl_pos[ai_sym]["trailing_sl"] > 152.0, (
                 f"Auto-TSL must keep ratcheting higher after AI HOLD lock: {auto_tsl_pos[ai_sym]}"
             )
-            # A leftover fixed-plan ORB position must still obey AI exits once ORB_AUTO_EXECUTE is off
-            ai_positions = await redis_db.get_json("PAPER_POSITIONS") or {}
-            ai_positions[ai_sym]["exit_profile"] = orb.EXIT_PROFILE
-            await redis_db.set_json("PAPER_POSITIONS", ai_positions)
-            ai_exit = {"action": "EXIT", "symbol": ai_sym, "confidence": 92, "provider": "tokenrouter", "_session_ctx": orb_ctx}
-            await ai_rm.process_decision(ai_exit)
-            assert ai_sym not in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"AI EXIT must close any position: {ai_exit.get('risk_controls')}"
-            await redis_db.set_json("PAPER_POSITIONS", {ai_sym: ai_open[ai_sym]})
-            await ai_rm.paper_trader.hydrate_from_redis()
-            wrong_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:26150CE", "lots": 1, "confidence": 91, "provider": "tokenrouter", "_session_ctx": orb_ctx}
-            await ai_rm.process_decision(wrong_exit)
-            after_wrong = await redis_db.get_json("PAPER_POSITIONS") or {}
-            assert ai_sym not in after_wrong and "OPT:NIFTY:26150CE" not in after_wrong, f"AI EXIT naming a contract we do not hold must close the open trade only: {after_wrong}"
-            split_votes = [
-                {"action": "HOLD", "symbol": ai_sym, "confidence": 70, "provider": "groq"},
-                {"action": "EXIT", "symbol": ai_sym, "confidence": 80, "provider": "gemini"},
-            ]
-            split_open = LLMClient()._merge_consensus([dict(d) for d in split_votes], session_ctx=orb_ctx, has_open_position=True)
-            assert split_open["action"] == "EXIT" and split_open["risk_controls"]["execution_authorized"] is True, f"One provider's EXIT must close the trade: {split_open}"
-            split_flat = LLMClient()._merge_consensus([dict(d) for d in split_votes], session_ctx=orb_ctx, has_open_position=False)
-            assert split_flat["action"] != "EXIT", f"An EXIT vote while flat must not produce an exit: {split_flat}"
-            weak_pair = LLMClient()._merge_consensus(
-                [
-                    {"action": "HOLD", "symbol": ai_sym, "confidence": 85, "provider": "groq"},
-                    {"action": "HOLD", "symbol": ai_sym, "confidence": 60, "provider": "gemini"},
-                ],
-                session_ctx=orb_ctx,
-                has_open_position=True,
-            )
-            assert weak_pair["action"] == "EXIT", f"One provider's HOLD below AI_HOLD_MIN_CONFIDENCE must close the trade: {weak_pair}"
-            prev_trading_mode = settings.TRADING_MODE
-            for ai_on, mode_chk in ((True, "PAPER"), (True, "LIVE"), (False, "LIVE")):
-                settings.AI_TRADING_ENABLED = ai_on
-                settings.TRADING_MODE = mode_chk
-                sys_p = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
-                assert (f"EXECUTE in {mode_chk}" in sys_p) is ai_on and (f"NOT executed in {mode_chk}" in sys_p) is not ai_on, (
-                    f"{mode_chk} system prompt must state the AI entry policy (AI_TRADING_ENABLED={ai_on})"
+            # A leftover fixed-plan ORB position must still obey AI exits once ORB_AUTO_EXECUTE is off & AI_EXIT_ENABLED=True
+            orig_ai_exit_flag = settings.AI_EXIT_ENABLED
+            settings.AI_EXIT_ENABLED = True
+            try:
+                ai_positions = await redis_db.get_json("PAPER_POSITIONS") or {}
+                ai_positions[ai_sym]["exit_profile"] = orb.EXIT_PROFILE
+                await redis_db.set_json("PAPER_POSITIONS", ai_positions)
+                ai_exit = {"action": "EXIT", "symbol": ai_sym, "confidence": 92, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+                await ai_rm.process_decision(ai_exit)
+                assert ai_sym not in (await redis_db.get_json("PAPER_POSITIONS") or {}), f"AI EXIT must close any position: {ai_exit.get('risk_controls')}"
+                await redis_db.set_json("PAPER_POSITIONS", {ai_sym: ai_open[ai_sym]})
+                await ai_rm.paper_trader.hydrate_from_redis()
+                wrong_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:26150CE", "lots": 1, "confidence": 91, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+                await ai_rm.process_decision(wrong_exit)
+                after_wrong = await redis_db.get_json("PAPER_POSITIONS") or {}
+                assert ai_sym not in after_wrong and "OPT:NIFTY:26150CE" not in after_wrong, f"AI EXIT naming a contract we do not hold must close the open trade only: {after_wrong}"
+                split_votes = [
+                    {"action": "HOLD", "symbol": ai_sym, "confidence": 70, "provider": "groq"},
+                    {"action": "EXIT", "symbol": ai_sym, "confidence": 80, "provider": "gemini"},
+                ]
+                split_open = LLMClient()._merge_consensus([dict(d) for d in split_votes], session_ctx=orb_ctx, has_open_position=True)
+                assert split_open["action"] == "EXIT" and split_open["risk_controls"]["execution_authorized"] is True, f"One provider's EXIT must close the trade: {split_open}"
+                split_flat = LLMClient()._merge_consensus([dict(d) for d in split_votes], session_ctx=orb_ctx, has_open_position=False)
+                assert split_flat["action"] != "EXIT", f"An EXIT vote while flat must not produce an exit: {split_flat}"
+                weak_pair = LLMClient()._merge_consensus(
+                    [
+                        {"action": "HOLD", "symbol": ai_sym, "confidence": 85, "provider": "groq"},
+                        {"action": "HOLD", "symbol": ai_sym, "confidence": 60, "provider": "gemini"},
+                    ],
+                    session_ctx=orb_ctx,
+                    has_open_position=True,
                 )
-                assert build_ai_trading_policy(mode_chk)["enabled"] is ai_on, f"{build_ai_trading_policy(mode_chk)}"
-            settings.TRADING_MODE = prev_trading_mode
-            settings.AI_TRADING_ENABLED = True
-            assert "EXECUTE in LIVE (real money)" in ai_entry_policy_text("LIVE"), "LIVE AI entries must be described as real-money trades"
-            orb_off_prompt = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
-            assert (
-                "the server never trades it by itself" in orb_off_prompt
-                and "Output EXIT for any open position" in orb_off_prompt
-                and "Never output EXIT" not in orb_off_prompt
-                and build_ai_trading_policy("PAPER")["orb_auto_execute"] is False
-            ), "ORB_AUTO_EXECUTE=false must hand the breakout entry and every exit to the LLM"
-            assert "below 70% the server closes it at once" in orb_off_prompt and build_ai_trading_policy("PAPER")["hold_min_confidence"] == 70, (
-                "The LLM must be told that a HOLD below AI_HOLD_MIN_CONFIDENCE closes the trade"
-            )
-            assert "lock profit" in orb_off_prompt and "`stop_loss` and `take_profit` on every `ENTER_*`" in orb_off_prompt, (
-                "The LLM must be instructed to set SL/target on entry and tighten SL / lock profit on every HOLD"
-            )
+                assert weak_pair["action"] == "EXIT", f"One provider's HOLD below AI_HOLD_MIN_CONFIDENCE must close the trade: {weak_pair}"
+                prev_trading_mode = settings.TRADING_MODE
+                for ai_on, mode_chk in ((True, "PAPER"), (True, "LIVE"), (False, "LIVE")):
+                    settings.AI_TRADING_ENABLED = ai_on
+                    settings.TRADING_MODE = mode_chk
+                    sys_p = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
+                    assert (f"EXECUTE in {mode_chk}" in sys_p) is ai_on and (f"NOT executed in {mode_chk}" in sys_p) is not ai_on, (
+                        f"{mode_chk} system prompt must state the AI entry policy (AI_TRADING_ENABLED={ai_on})"
+                    )
+                    assert build_ai_trading_policy(mode_chk)["enabled"] is ai_on, f"{build_ai_trading_policy(mode_chk)}"
+                settings.TRADING_MODE = prev_trading_mode
+                settings.AI_TRADING_ENABLED = True
+                assert "EXECUTE in LIVE (real money)" in ai_entry_policy_text("LIVE"), "LIVE AI entries must be described as real-money trades"
+                orb_off_prompt = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
+                assert (
+                    "the server never trades it by itself" in orb_off_prompt
+                    and "Output EXIT for any open position" in orb_off_prompt
+                    and "Never output EXIT" not in orb_off_prompt
+                    and build_ai_trading_policy("PAPER")["orb_auto_execute"] is False
+                ), "ORB_AUTO_EXECUTE=false must hand the breakout entry and every exit to the LLM"
+                assert "below 70% the server closes it at once" in orb_off_prompt and build_ai_trading_policy("PAPER")["hold_min_confidence"] == 70, (
+                    "The LLM must be told that a HOLD below AI_HOLD_MIN_CONFIDENCE closes the trade"
+                )
+                assert "lock profit" in orb_off_prompt and "`stop_loss` and `take_profit` on every `ENTER_*`" in orb_off_prompt, (
+                    "The LLM must be instructed to set SL/target on entry and tighten SL / lock profit on every HOLD"
+                )
+            finally:
+                settings.AI_EXIT_ENABLED = orig_ai_exit_flag
             settings.AI_MAX_LOTS = 2
 
             # --- Forensic P0-P3 Regressions (Dec 8-11 Production Audit Fixes) ---
@@ -2757,29 +2777,33 @@ def run_offline_unit_checks():
             )
 
             # B) LLMClient + RiskManager MIN_HOLD_SECONDS anti-churn guard vs AI CONFIDENCE EXIT + +1.1R BE gate
-            c1_in_hold = LLMClient()._enforce_contract1(
-                {"action": "HOLD", "symbol": "OPT:NIFTY:25850CE", "confidence": 52, "reason": "Small 12pt pullback"},
-                session_ctx=orb_ctx,
-                has_open_position=True,
-                position_age_seconds=45.0,
-            )
-            assert c1_in_hold["action"] == "HOLD", f"HOLD below floor inside MIN_HOLD_SECONDS must NOT panic-exit: {c1_in_hold}"
+            settings.AI_EXIT_ENABLED = True
+            try:
+                c1_in_hold = LLMClient()._enforce_contract1(
+                    {"action": "HOLD", "symbol": "OPT:NIFTY:25850CE", "confidence": 52, "reason": "Small 12pt pullback"},
+                    session_ctx=orb_ctx,
+                    has_open_position=True,
+                    position_age_seconds=45.0,
+                )
+                assert c1_in_hold["action"] == "HOLD", f"HOLD below floor inside MIN_HOLD_SECONDS must NOT panic-exit: {c1_in_hold}"
 
-            await redis_db.set_json("PAPER_POSITIONS", {
-                "OPT:NIFTY:25850CE": {"net_qty": 65, "avg_price": 170.0, "initial_sl_dist": 22.0, "highest_price": 175.0, "entry_time": time.time() - 30.0}
-            })
-            await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 175.0, "bid": 174.8, "ask": 175.2, "timestamp": time.time()})
-            await quant_rm.paper_trader.hydrate_from_redis()
-            # Premature HOLD BE tighten (+5 pts < +1.1R=+24.2 pts) must be blocked
-            await quant_rm.process_decision({"action": "HOLD", "symbol": "OPT:NIFTY:25850CE", "stop_loss": 172.0, "confidence": 85, "_session_ctx": orb_ctx})
-            p_noblock = (await redis_db.get_json("PAPER_POSITIONS") or {})["OPT:NIFTY:25850CE"]
-            assert not p_noblock.get("breakeven_locked"), f"Premature HOLD BE lock at +5pts must be ignored: {p_noblock}"
-            # Confidence exit <180s on small scratch must be blocked by MIN_HOLD_TIME_ACTIVE
-            prem_conf_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:25850CE", "confidence": 52, "_ai_confidence_exit": True, "provider": "tokenrouter", "_session_ctx": orb_ctx}
-            await quant_rm.process_decision(prem_conf_exit)
-            assert "OPT:NIFTY:25850CE" in (await redis_db.get_json("PAPER_POSITIONS") or {}) and any(
-                "MIN_HOLD_TIME_ACTIVE" in b for b in prem_conf_exit["risk_controls"]["block_reasons"]
-            ), f"Premature confidence exit inside 180s should be blocked: {prem_conf_exit}"
+                await redis_db.set_json("PAPER_POSITIONS", {
+                    "OPT:NIFTY:25850CE": {"net_qty": 65, "avg_price": 170.0, "initial_sl_dist": 22.0, "highest_price": 175.0, "entry_time": time.time() - 30.0}
+                })
+                await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 175.0, "bid": 174.8, "ask": 175.2, "timestamp": time.time()})
+                await quant_rm.paper_trader.hydrate_from_redis()
+                # Premature HOLD BE tighten (+5 pts < +1.1R=+24.2 pts) must be blocked
+                await quant_rm.process_decision({"action": "HOLD", "symbol": "OPT:NIFTY:25850CE", "stop_loss": 172.0, "confidence": 85, "_session_ctx": orb_ctx})
+                p_noblock = (await redis_db.get_json("PAPER_POSITIONS") or {})["OPT:NIFTY:25850CE"]
+                assert not p_noblock.get("breakeven_locked"), f"Premature HOLD BE lock at +5pts must be ignored: {p_noblock}"
+                # Confidence exit <180s on small scratch must be blocked by MIN_HOLD_TIME_ACTIVE
+                prem_conf_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:25850CE", "confidence": 52, "_ai_confidence_exit": True, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+                await quant_rm.process_decision(prem_conf_exit)
+                assert "OPT:NIFTY:25850CE" in (await redis_db.get_json("PAPER_POSITIONS") or {}) and any(
+                    "MIN_HOLD_TIME_ACTIVE" in b for b in prem_conf_exit["risk_controls"]["block_reasons"]
+                ), f"Premature confidence exit inside 180s should be blocked: {prem_conf_exit}"
+            finally:
+                settings.AI_EXIT_ENABLED = orig_ai_exit_flag
 
             # C) Chop cooldown vs full-day halt: 3 small losses (-630 total out of -5000) -> 30m cooldown, NOT halted!
             quant_rm.is_halted = False
@@ -3301,7 +3325,11 @@ def run_offline_unit_checks():
                 "quant_signal": {"reversal_detected": "NONE"},
             })
             panic_exit_dec = {"action": "EXIT", "symbol": "OPT:NIFTY:26000PE", "confidence": 42, "provider": "tokenrouter", "_session_ctx": orb_ctx}
-            await quant_rm.process_decision(panic_exit_dec)
+            settings.AI_EXIT_ENABLED = True
+            try:
+                await quant_rm.process_decision(panic_exit_dec)
+            finally:
+                settings.AI_EXIT_ENABLED = orig_ai_exit_flag
             assert panic_exit_dec["risk_controls"]["execution_authorized"] is False and "STRUCTURAL_STOP_INTACT" in panic_exit_dec["risk_controls"]["block_reasons"], (
                 f"Panic -0.30R LLM EXIT must be blocked while spot 25820 < stop 25910 & VWAP 25880: {panic_exit_dec['risk_controls']}"
             )
@@ -3505,7 +3533,153 @@ def run_offline_unit_checks():
             open_dec = await redis_db.get_json("DECISION:LATEST")
             assert (open_dec or {}).get("decision_id") == "DEC_OPEN_REGRESS", f"Expected persisted open-market decision, got: {open_dec}"
 
-            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience, Open-Market StrategyBrain.start() Regression, and 4-State Candle/Decel/NeutralBox/OC-Matrix/Dec14 Fixes verified cleanly")
+            # J) Dec 15 Forensics Fixes:
+            # 1) Default AI_EXIT_ENABLED=false stops LLM panic EXITs in _enforce_contract1, _merge_consensus, & RiskManager while server handles SL/TP/TSL
+            orig_ai_exit_j = settings.AI_EXIT_ENABLED
+            try:
+                settings.AI_EXIT_ENABLED = False
+                assert build_ai_trading_policy("PAPER")["ai_exit_enabled"] is False
+                sys_prompt_no_exit = await StateBuilder().get_system_prompt(is_open=True, session_ctx=orb_ctx)
+                assert "never EXIT" in sys_prompt_no_exit and "1s risk engine" in sys_prompt_no_exit, sys_prompt_no_exit
+                c1_no_exit = LLMClient()._enforce_contract1(
+                    {"action": "EXIT", "symbol": "OPT:NIFTY:26050PE", "confidence": 42, "timestamp": "2026-12-15T13:54:00+05:30", "reason": "Panic EXIT"},
+                    session_ctx=orb_ctx,
+                    has_open_position=True,
+                    position_age_seconds=65.0,
+                    authoritative_server_stamp=True,
+                )
+                assert c1_no_exit["action"] == "HOLD" and "AI_EXIT_DISABLED:SYSTEM_SL_TP_ACTIVE" in c1_no_exit["risk_controls"]["block_reasons"], c1_no_exit
+                assert not str(c1_no_exit["timestamp"]).startswith("2026-12-15T13:54:00"), f"Server clock must override hallucinated LLM timestamp: {c1_no_exit['timestamp']}"
+                merged_no_exit = LLMClient()._merge_consensus(
+                    [{"action": "HOLD", "symbol": "OPT:NIFTY:26050PE", "confidence": 60, "provider": "groq"}, {"action": "EXIT", "symbol": "OPT:NIFTY:26050PE", "confidence": 42, "provider": "tokenrouter"}],
+                    session_ctx=orb_ctx, has_open_position=True, authoritative_server_stamp=True,
+                )
+                assert merged_no_exit["action"] == "HOLD", f"With AI_EXIT_ENABLED=false, EXIT votes must stay HOLD: {merged_no_exit}"
+
+                dec15_rm = RiskManager(mode="PAPER")
+                dec15_rm.enforce_market_hours = False
+                dec15_rm.is_halted = False
+                dec15_rm._stopped = False
+
+                await redis_db.set_json("PAPER_POSITIONS", {
+                    "OPT:NIFTY:26050PE": {
+                        "net_qty": 65, "avg_price": 100.42, "initial_sl_dist": 18.0, "entry_time": time.time() - 106.0,
+                        "entry_spot": 25947.5, "structural_index_stop": 25986.96, "highest_price": 102.0, "lowest_price": 92.88,
+                    }
+                })
+                await dec15_rm.paper_trader.hydrate_from_redis()
+                await redis_db.set_json("LTP:OPT:NIFTY:26050PE", {"ltp": 93.5, "bid": 93.2, "ask": 93.8, "timestamp": time.time()})
+                await redis_db.set_json("FULL_MARKET_STATE", {
+                    "data_sources": {"last_poll_ts": time.time()},
+                    "indices": {"NIFTY50": {"ltp": 25954.3, "spot_eq_vwap": 25914.4, "vwap": 25914.4, "short_term": {"atr_5m_pts": 18.0}}},
+                    "quant_signal": {"reversal_detected": "NONE"},
+                })
+                blk_llm_exit = {"action": "EXIT", "symbol": "OPT:NIFTY:26050PE", "confidence": 42, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+                await dec15_rm.process_decision(blk_llm_exit)
+                assert "OPT:NIFTY:26050PE" in (await redis_db.get_json("PAPER_POSITIONS") or {}) and "AI_EXIT_DISABLED:SYSTEM_SL_TP_ACTIVE" in blk_llm_exit["risk_controls"]["block_reasons"], blk_llm_exit
+
+                # 2) Even if AI_EXIT_ENABLED=True: (a) <180s direct 42% EXIT is blocked by MIN_HOLD_TIME_ACTIVE, (b) post-180s counter-VWAP top-fade PUT stays protected by Chandelier Guard!
+                settings.AI_EXIT_ENABLED = True
+                blk_106s = {"action": "EXIT", "symbol": "OPT:NIFTY:26050PE", "confidence": 42, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+                await dec15_rm.process_decision(blk_106s)
+                assert any("MIN_HOLD_TIME_ACTIVE" in b for b in blk_106s["risk_controls"]["block_reasons"]), blk_106s
+
+                await redis_db.set_json("PAPER_POSITIONS", {
+                    "OPT:NIFTY:26050PE": {
+                        "net_qty": 65, "avg_price": 100.42, "initial_sl_dist": 18.0, "entry_time": time.time() - 240.0,
+                        "entry_spot": 25947.5, "structural_index_stop": 25986.96, "highest_price": 102.0, "lowest_price": 92.88,
+                    }
+                })
+                await dec15_rm.paper_trader.hydrate_from_redis()
+                blk_rev_chand = {"action": "EXIT", "symbol": "OPT:NIFTY:26050PE", "confidence": 42, "provider": "tokenrouter", "_session_ctx": orb_ctx}
+                await dec15_rm.process_decision(blk_rev_chand)
+                assert "STRUCTURAL_STOP_INTACT" in blk_rev_chand["risk_controls"]["block_reasons"], f"Counter-VWAP PUT above VWAP must stay protected under structural_index_stop: {blk_rev_chand['risk_controls']}"
+            finally:
+                settings.AI_EXIT_ENABLED = orig_ai_exit_j
+
+            # 3) Universal +₹1,000+ (+1.1R) BE Cost-Lock protects structural_index_stop > 0 trades from turning green -> red
+            be_struct_pos = {
+                "OPT:NIFTY:26050PE": {
+                    "net_qty": 65, "avg_price": 125.0, "initial_sl_dist": 18.0, "entry_time": time.time() - 240.0,
+                    "entry_spot": 25930.0, "entry_atr_5m": 18.0, "structural_index_stop": 25980.0,
+                    "highest_price": 144.0, "lowest_price": 124.0,
+                }
+            }
+            await redis_db.set_json("PAPER_POSITIONS", be_struct_pos)
+            await dec15_rm.paper_trader.hydrate_from_redis()
+            await redis_db.set_json("LTP:OPT:NIFTY:26050PE", {"ltp": 129.0, "bid": 128.8, "ask": 129.2, "timestamp": time.time()})
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "data_sources": {"last_poll_ts": time.time()},
+                "indices": {"NIFTY50": {"ltp": 25925.0, "spot_eq_vwap": 25915.0, "short_term": {"atr_5m_pts": 18.0}}},
+            })
+            be_struct_exit = await dec15_rm._evaluate_position_risk_rules(be_struct_pos, {"is_market_open": True, "square_off_window": False})
+            assert be_struct_exit and "Breakeven Cost-Lock" in str(be_struct_exit.get("reason")), f"+₹1,235 structural trade must exit at BE+fees instead of turning red: {be_struct_exit}"
+
+            # 4) Dynamic TP Ratchet automatically extends TP + locks profit when spot momentum is running cleanly
+            dyn_tp_pos = {
+                "OPT:NIFTY:25850CE": {
+                    "net_qty": 65, "avg_price": 150.0, "initial_sl_dist": 20.0, "entry_time": time.time() - 240.0,
+                    "stop_loss": 130.0, "take_profit": 180.0, "highest_price": 176.5, "lowest_price": 149.0,
+                }
+            }
+            await redis_db.set_json("PAPER_POSITIONS", dyn_tp_pos)
+            await dec15_rm.paper_trader.hydrate_from_redis()
+            await redis_db.set_json("LTP:OPT:NIFTY:25850CE", {"ltp": 176.5, "bid": 176.2, "ask": 176.8, "timestamp": time.time()})
+            await redis_db.set_json("FULL_MARKET_STATE", {
+                "data_sources": {"last_poll_ts": time.time()},
+                "indices": {"NIFTY50": {"ltp": 25950.0, "short_term": {"atr_5m_pts": 18.0, "ema9_5m": 25930.0, "momentum_5m_pts": 15.0, "momentum_15m_pts": 22.0}}},
+            })
+            dyn_tp_res = await dec15_rm._evaluate_position_risk_rules(dyn_tp_pos, {"is_market_open": True, "square_off_window": False})
+            assert dyn_tp_res is None and float(dyn_tp_pos["OPT:NIFTY:25850CE"]["take_profit"]) > 180.0 and float(dyn_tp_pos["OPT:NIFTY:25850CE"]["trailing_sl"]) >= 169.0, (
+                f"Approaching TP with strong trend momentum must extend TP and raise trailing SL: {dyn_tp_pos}"
+            )
+
+            # 5) QuantAlpha 0-DTE chop guard keeps Dec 15 13:47 INSIDE_ORB & 14:36 low-ADX SQUEEZE in OBSERVE
+            dec15_sq_chop = copy.deepcopy(trend_pb_state)
+            dec15_sq_chop["market_time"] = "14:36:57"
+            dec15_sq_chop["session_context"] = {"market_time": "14:36:57", "is_market_open": True, "new_entries_allowed": True, "market_session": "AFTERNOON_SESSION", "minutes_since_open": 321}
+            dec15_sq_chop["expiry_context"] = {"dte_nifty": 0.044}
+            dec15_sq_chop["indices"]["NIFTY50"]["short_term"].update({"orb_state": "INSIDE_ORB", "adx14_5m": 13.6, "momentum_5m_pts": 10.85, "momentum_15m_pts": 20.25})
+            dec15_sq_chop["orderflow"] = {"delta_nifty_cvd_1m": 2262}
+            dec15_sq_chop["quant_intel"] = dict(compute_institutional_quant_intel(dec15_sq_chop), oi_unwind_signal="CALL_WRITERS_UNWINDING")
+            assert evaluate_quant_alpha(dec15_sq_chop, "NIFTY50")["recommended_action"] == "OBSERVE", "0-DTE ADX=13.6 squeeze chop must stay OBSERVE"
+
+            # 6) Candle accuracy & chart target updates (regular 09:15..15:29 filter, live I1 merge, Spot-stop validation)
+            ist_tz_c = IST
+            ts_0907 = int(ist_tz_c.localize(_dt.datetime(2026, 12, 15, 9, 7, 0)).timestamp())
+            ts_0915 = int(ist_tz_c.localize(_dt.datetime(2026, 12, 15, 9, 15, 0)).timestamp())
+            ts_0916 = ts_0915 + 60
+            ts_1530 = int(ist_tz_c.localize(_dt.datetime(2026, 12, 15, 15, 30, 0)).timestamp())
+            resamp_clean = lmp.resample_ohlc_bars([
+                {"timestamp": ts_0907, "open": 25800.0, "high": 25850.0, "low": 25790.0, "close": 25810.0, "volume": 10},
+                {"timestamp": ts_0915, "open": 25950.0, "high": 25960.0, "low": 25940.0, "close": 25955.0, "volume": 100},
+                {"timestamp": ts_0916, "open": 25955.0, "high": 25965.0, "low": 25952.0, "close": 25962.0, "volume": 120},
+                {"timestamp": ts_1530, "open": 25885.0, "high": 25885.0, "low": 25885.0, "close": 25885.0, "volume": 50},
+            ], 5)
+            assert len(resamp_clean) == 1 and resamp_clean[0]["timestamp"] == ts_0915 and resamp_clean[0]["open"] == 25950.0 and resamp_clean[0]["close"] == 25962.0, f"Pre-open/post-close noise leaked into 5m bar: {resamp_clean}"
+
+            merged_live_bars = lmp.merge_live_tick_into_1m_candles(
+                [{"timestamp": ts_0915, "time": "09:15", "open": 25950.0, "high": 25958.0, "low": 25945.0, "close": 25954.0, "volume": 0}],
+                {"ltp": 25963.0, "timestamp": ts_0915 + 35, "live_1m": {"timestamp": ts_0915, "open": 25950.0, "high": 25966.0, "low": 25942.0, "close": 25963.0, "volume": 25}},
+                today_iso="2026-12-15",
+            )
+            assert len(merged_live_bars) == 1 and merged_live_bars[0]["high"] == 25966.0 and merged_live_bars[0]["low"] == 25942.0 and merged_live_bars[0]["close"] == 25963.0, merged_live_bars
+            ignored_post_close = lmp.merge_live_tick_into_1m_candles(merged_live_bars, {"ltp": 25800.0, "timestamp": ts_1530 + 10}, today_iso="2026-12-15")
+            assert len(ignored_post_close) == 1 and ignored_post_close[0]["close"] == 25963.0, "Post-15:30 tick must not mutate closed 09:15 candle"
+
+            await redis_db.set_json("LTP:INDEX:NIFTY50", {"ltp": 25940.0, "timestamp": time.time()})
+            await redis_db.set_json("LTP:OPT:NIFTY:26050PE", {"ltp": 135.0, "bid": 134.8, "ask": 135.2, "timestamp": time.time()})
+            await redis_db.set_json("PAPER_POSITIONS", {
+                "OPT:NIFTY:26050PE": {"net_qty": 65, "avg_price": 120.0, "stop_loss": 102.0, "breakeven_locked": True, "trailing_sl": 124.5, "entry_time": time.time() - 200.0}
+            })
+            bad_spot_stop = await dec15_rm.update_position_targets(symbol="OPT:NIFTY:26050PE", structural_index_stop=25920.0)
+            assert bad_spot_stop.get("status") == "error", f"PE Spot stop below current Spot must be rejected: {bad_spot_stop}"
+            ok_chart_targets = await dec15_rm.update_position_targets(symbol="OPT:NIFTY:26050PE", stop_loss=118.0, take_profit=175.0, structural_index_stop=25975.0)
+            assert ok_chart_targets.get("status") == "success" and ok_chart_targets["position"]["custom_stop_loss"] == 118.0 and ok_chart_targets["position"]["take_profit"] == 175.0 and ok_chart_targets["position"]["structural_index_stop"] == 25975.0 and ok_chart_targets["position"]["breakeven_locked"] is False, ok_chart_targets
+            reset_chart_targets = await dec15_rm.update_position_targets(symbol="OPT:NIFTY:26050PE", reset_auto=True)
+            assert reset_chart_targets.get("status") == "success" and not reset_chart_targets["position"].get("custom_stop_loss") and not reset_chart_targets["position"].get("take_profit") and reset_chart_targets["position"].get("manual_override") is False, reset_chart_targets
+
+            print("  Orderflow rollover, BVC protection, MIN_HOLD anti-churn, +1.1R BE gate, Chop Cooldown, QuantAlpha Regime+Playbooks, Strict ORB+Pullback Curl+Chandelier, VIX/0-DTE/BN Alignment+Hedge-First Shield, Super-Quant, Black-76 Parity, GrowwWS, L2 Absorption, Volume Profile, Macro Embargo, Dual-Index Fast-Track, Narrow-ORB AI confirmation (+ optional auto mode), AI 90%+ entries & exits (PAPER & LIVE toggle), SMT/RSI Reversal Unblock, Top-Trap Shield, Zombie-OI purge, GIFT gap/parity, Pre-open/Open rollover, Counter-trend shield, Deep-ITM/Seller/BE-TSL/Thesis guards, Groww v1, Mode-Isolation, 1h Closed-Market LLM, Auth Guard & Headless Resilience, Open-Market StrategyBrain.start() Regression, Dec 15 Exit/BE/TP/0-DTE Fixes, and 4-State Candle/Decel/NeutralBox/OC-Matrix/Dec14 Fixes verified cleanly")
         finally:
             db_mod.DB_PATH = orig_db
             rm_mod.DB_PATH = orig_db

@@ -995,6 +995,7 @@ class RiskManager:
         stop_loss: Optional[float] = None,
         take_profit: Optional[float] = None,
         trailing_offset: Optional[float] = None,
+        structural_index_stop: Optional[float] = None,
         reset_auto: bool = False,
         ai_tighten_only: bool = False,
         force_sync: bool = False,
@@ -1068,6 +1069,9 @@ class RiskManager:
                     pos["custom_stop_loss"] = sl_r
                     pos["stop_loss"] = sl_r
                     pos["manual_override"] = True
+                    avg_p_m = float(pos.get("avg_price") or 0.0)
+                    if avg_p_m > 0 and sl_r < avg_p_m:
+                        pos["breakeven_locked"] = False
                     if pos.get("trailing_sl") is not None and float(pos["trailing_sl"]) > sl_r:
                         pos["trailing_sl"] = sl_r
 
@@ -1092,6 +1096,28 @@ class RiskManager:
                 else:
                     pos["custom_trailing_offset"] = round(max(3.0, float(trailing_offset)), 2)
 
+            if structural_index_stop is not None and not ai_tighten_only:
+                if structural_index_stop <= 0:
+                    pos.pop("structural_index_stop", None)
+                else:
+                    is_bank_pos = "BANK" in matched_sym.upper()
+                    spot_k = "LTP:INDEX:NIFTYBANK" if is_bank_pos else "LTP:INDEX:NIFTY50"
+                    spot_tick_now = await redis_db.get_json(spot_k) or {}
+                    spot_now_px = float(spot_tick_now.get("ltp") or 0.0)
+                    is_put_sym = matched_sym.upper().endswith("PE") or str(pos.get("orb_side") or "").upper() == "PUT"
+                    idx_s_r = round(float(structural_index_stop), 2)
+                    if spot_now_px > 0 and ((not is_put_sym and idx_s_r >= spot_now_px) or (is_put_sym and idx_s_r <= spot_now_px)):
+                        return {
+                            "status": "error",
+                            "message": (
+                                f"Spot stop {idx_s_r:.1f} must stay {'above' if is_put_sym else 'below'} current spot {spot_now_px:.1f}."
+                            ),
+                        }
+                    pos["structural_index_stop"] = idx_s_r
+                    if pos.get("exit_profile") == ORB_EXIT_PROFILE:
+                        pos["index_stop"] = idx_s_r
+                    pos["manual_override"] = True
+
         if self.mode == "LIVE":
             await self._sync_broker_sl_order(
                 matched_sym, pos, abs(net_qty), target_sl=pos.get("custom_stop_loss") or pos.get("stop_loss")
@@ -1110,15 +1136,17 @@ class RiskManager:
         stop_loss: Optional[float] = None,
         take_profit: Optional[float] = None,
         trailing_offset: Optional[float] = None,
+        structural_index_stop: Optional[float] = None,
         reset_auto: bool = False,
     ) -> Dict[str, Any]:
-        """Thread-safe manual/API endpoint updating SL, Target (TP), or TSL offset on an open position."""
+        """Thread-safe manual/API endpoint updating SL, Target (TP), Spot Stop, or TSL offset on an open position."""
         async with self._exec_lock:
             return await self._apply_target_updates_unlocked(
                 symbol=symbol,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 trailing_offset=trailing_offset,
+                structural_index_stop=structural_index_stop,
                 reset_auto=reset_auto,
                 ai_tighten_only=False,
                 force_sync=True,
@@ -1800,6 +1828,12 @@ class RiskManager:
             qty = lots * base_lot
         elif action == "SELL":
             ai_exit = raw_action in ("EXIT", "REDUCE") and bool(decision.get("provider"))
+            is_system_actor = str(decision.get("provider") or "").lower() == "system"
+            if ai_exit and not is_system_actor and not bool(getattr(settings, "AI_EXIT_ENABLED", False)):
+                return _deny(
+                    "AI_EXIT_DISABLED:SYSTEM_SL_TP_ACTIVE",
+                    f"Exit Policy: Deterministic 1s SL/BE/TP/TSL engine manages {symbol}; ignoring LLM {raw_action}.",
+                )
             if ai_exit and bool(getattr(settings, "ORB_AUTO_EXECUTE", False)):
                 fixed_plan_sym = next(
                     (
@@ -1841,11 +1875,11 @@ class RiskManager:
                 q_live_x = await self.paper_trader.get_live_quote(symbol)
                 ltp_chk = float((q_live_x or {}).get("ltp") or pos_chk.get("current_ltp") or avg_chk)
                 sl_d_chk = float(pos_chk.get("initial_sl_dist") or 18.0)
-                if is_conf_exit and hold_age < float(min_hold_s):
+                if (is_conf_exit or confidence < 85) and hold_age < float(min_hold_s):
                     if avg_chk <= 0 or ltp_chk > (avg_chk - sl_d_chk * 0.75):
                         return _deny(
                             f"MIN_HOLD_TIME_ACTIVE:{int(hold_age)}s<{min_hold_s}s",
-                            f"Anti-Churn Guard: Blocking premature confidence exit for {symbol} ({int(hold_age)}s < {min_hold_s}s).",
+                            f"Anti-Churn Guard: Blocking premature {raw_action} ({confidence}%) for {symbol} ({int(hold_age)}s < {min_hold_s}s).",
                         )
                 struct_stop = float(pos_chk.get("structural_index_stop") or 0.0)
                 net_q_chk = int(pos_chk.get("net_qty") or 0)
@@ -1860,8 +1894,15 @@ class RiskManager:
                     rev_x = str(qsig_x.get("reversal_detected") or "").upper()
                     is_put_p = symbol.upper().endswith("PE")
                     is_call_p = symbol.upper().endswith("CE")
+                    entry_spot_x = float(pos_chk.get("entry_spot") or 0.0)
                     spot_clear = (is_put_p and spot_x > 0 and spot_x <= (struct_stop - 2.0)) or (is_call_p and spot_x > 0 and spot_x >= (struct_stop + 2.0))
-                    vwap_intact = (vwap_x <= 0) or (is_put_p and spot_x < vwap_x) or (is_call_p and spot_x > vwap_x)
+                    # Counter-VWAP reversals/squeezes enter above VWAP (PUT) or below VWAP (CALL); only enforce VWAP-hold if entered on trend side
+                    entered_trend_side_vwap = (
+                        entry_spot_x <= 0.0
+                        or (is_put_p and entry_spot_x <= vwap_x)
+                        or (is_call_p and entry_spot_x >= vwap_x)
+                    )
+                    vwap_intact = (vwap_x <= 0) or (not entered_trend_side_vwap) or (is_put_p and spot_x < vwap_x) or (is_call_p and spot_x > vwap_x)
                     opp_rev = (is_put_p and rev_x == "BULLISH_BOTTOM_REVERSAL") or (is_call_p and rev_x == "BEARISH_TOP_REVERSAL")
                     if spot_clear and vwap_intact and pnl_r > -0.65 and not opp_rev and (is_conf_exit or confidence < 85):
                         return _deny(
@@ -2966,11 +3007,10 @@ class RiskManager:
                     tight_mode = await self._is_symbol_expiry_dte(symbol)
 
                 struct_idx_stop = float(pos.get("structural_index_stop") or 0.0)
-                sl_dist = self.compute_dynamic_sl_distance(avg_price, opt_delta, atr_5m, tight_mode=tight_mode)
-                if struct_idx_stop > 0:
-                    # Structural swing trades rely on completed index structure stop + shared option disaster cap
-                    sl_dist = max(sl_dist, self.structural_disaster_sl_pts(avg_price))
-                init_r_dist = float(pos.get("initial_sl_dist") or sl_dist)
+                sl_dist_base = self.compute_dynamic_sl_distance(avg_price, opt_delta, atr_5m, tight_mode=tight_mode)
+                sl_dist = max(sl_dist_base, self.structural_disaster_sl_pts(avg_price)) if struct_idx_stop > 0 else sl_dist_base
+                init_r_raw = float(pos.get("initial_sl_dist") or sl_dist_base)
+                init_r_dist = min(init_r_raw, round(sl_dist_base * 1.15, 2)) if struct_idx_stop > 0 else float(pos.get("initial_sl_dist") or sl_dist)
                 tsl_trigger_pts, tsl_trail_pts = self.compute_dynamic_tsl_params(
                     avg_price, opt_delta, atr_5m, tight_mode=tight_mode
                 )
@@ -2997,10 +3037,12 @@ class RiskManager:
                         elif sym_u_run.endswith("PE") and sp_run <= (e9_f - 3.0 * sc_run):
                             ema9_hold_runner = True
 
+                # Universal +1.1R (~+Rs 1,000+ per Nifty lot) Breakeven Cost-Lock: NEVER turn a solid green winner into a loss
                 be_lock_r = float(getattr(settings, "BREAKEVEN_LOCK_R", 1.1) or 1.1)
-                be_pct = 0.145 if ema9_hold_runner else 0.115
-                be_trigger_pts = max(16.0, round(init_r_dist * be_lock_r, 2), round(avg_price * be_pct, 2))
-                if profit_pts >= be_trigger_pts and not pos.get("manual_override") and struct_idx_stop <= 0:
+                be_pct = 0.145 if (ema9_hold_runner and struct_idx_stop <= 0) else 0.11
+                be_min_pts = 32.0 if is_bank else 15.5
+                be_trigger_pts = max(be_min_pts, round(init_r_dist * be_lock_r, 2), round(avg_price * be_pct, 2))
+                if profit_pts >= be_trigger_pts and not pos.get("manual_override"):
                     prev_tsl_val = float(pos.get("trailing_sl") or 0.0)
                     locked_be = max(prev_tsl_val, be_floor)
                     pos["breakeven_locked"] = True
@@ -3024,8 +3066,37 @@ class RiskManager:
                         ),
                     }
 
-                # Explicit Take-Profit (TP) Target exit (user-configured or AI-set)
+                # Dynamic Take-Profit (TP) auto-ratchet when approaching TP with active trend momentum aligned
                 tp_target = float(pos.get("take_profit") or 0.0)
+                tp_ext_cnt = int(pos.get("tp_extensions") or 0)
+                if struct_idx_stop <= 0 and tp_target > 0 and avg_price < ltp < tp_target and tp_ext_cnt < 2 and full_state and st_block:
+                    approach_band = max(3.0, round((tp_target - avg_price) * 0.15, 2))
+                    if ltp >= (tp_target - approach_band):
+                        idx_q_tp = (full_state.get("indices") or {}).get(idx_key) or {}
+                        sp_tp = float(idx_q_tp.get("ltp") or 0.0)
+                        e9_tp = st_block.get("ema9_5m")
+                        m5_tp = float(st_block.get("momentum_5m_pts") or 0.0)
+                        m15_tp = float(st_block.get("momentum_15m_pts") or 0.0)
+                        sc_tp = 2.5 if is_bank else 1.0
+                        sym_tp = symbol.upper()
+                        mom_ok_tp = (
+                            sp_tp > 0 and e9_tp is not None
+                            and (
+                                (sym_tp.endswith("CE") and sp_tp >= (float(e9_tp) + 4.0 * sc_tp) and m5_tp >= 10.0 * sc_tp and m15_tp >= 15.0 * sc_tp)
+                                or (sym_tp.endswith("PE") and sp_tp <= (float(e9_tp) - 4.0 * sc_tp) and m5_tp <= -10.0 * sc_tp and m15_tp <= -15.0 * sc_tp)
+                            )
+                        )
+                        if mom_ok_tp:
+                            old_tp = tp_target
+                            step_tp = round(max(30.0 if is_bank else 12.0, init_r_dist * 0.85), 2)
+                            tp_target = round(old_tp + step_tp, 2)
+                            pos["take_profit"] = tp_target
+                            pos["tp_extensions"] = tp_ext_cnt + 1
+                            tp_lock = round(max(be_floor, avg_price + (old_tp - avg_price) * 0.65), 2)
+                            pos["breakeven_locked"] = True
+                            pos["trailing_sl"] = max(float(pos.get("trailing_sl") or 0.0), tp_lock)
+                            pos["stop_loss"] = max(float(pos["stop_loss"]), pos["trailing_sl"])
+                            logger.info(f"DYNAMIC TP EXTENDED [{self.mode}] {symbol}: TP ₹{old_tp}->₹{tp_target}, SL locked @ ₹{pos['stop_loss']}")
                 if tp_target > 0 and ltp >= tp_target:
                     logger.info(f"TARGET PROFIT HIT [{self.mode}] for {symbol} @ ₹{ltp} (TP ₹{tp_target})")
                     return {
@@ -3055,21 +3126,29 @@ class RiskManager:
                     }
 
                 eff_tsl_trig = max(round(init_r_dist * 1.55, 2), round(tsl_trigger_pts * 1.25, 2) if ema9_hold_runner else tsl_trigger_pts)
-                if struct_idx_stop <= 0 and profit_pts >= eff_tsl_trig:
+                struct_runner_trig = max(round(eff_tsl_trig * 1.18, 2), round(avg_price * 0.18, 2))
+                run_tsl_active = (profit_pts >= eff_tsl_trig) if struct_idx_stop <= 0 else (profit_pts >= struct_runner_trig)
+                if pos.get("manual_override") and custom_sl > 0:
+                    run_tsl_active = False
+                if run_tsl_active:
                     base_trail = float(pos.get("custom_trailing_offset") or tsl_trail_pts)
-                    trail_dist = round(base_trail * 1.30, 2) if (ema9_hold_runner and not pos.get("custom_trailing_offset")) else base_trail
+                    if struct_idx_stop > 0 and not pos.get("custom_trailing_offset"):
+                        trail_dist = round(base_trail * 1.35, 2)
+                    else:
+                        trail_dist = round(base_trail * 1.30, 2) if (ema9_hold_runner and not pos.get("custom_trailing_offset")) else base_trail
                     if profit_pts >= init_r_dist * 2.2:
-                        lock_ratio = 0.56 if ema9_hold_runner else 0.62
-                        r_floor = avg_price + max(be_fee_pad, init_r_dist * 1.25)
+                        lock_ratio = 0.50 if struct_idx_stop > 0 else (0.56 if ema9_hold_runner else 0.62)
+                        r_floor = avg_price + max(be_fee_pad, init_r_dist * (1.05 if struct_idx_stop > 0 else 1.25))
                         trail_dist = min(trail_dist, max(6.0, round(0.85 * opt_delta * atr_5m, 2)))
                     else:
-                        lock_ratio = 0.42 if ema9_hold_runner else 0.48
-                        r_floor = avg_price + max(be_fee_pad, init_r_dist * 0.55)
+                        lock_ratio = 0.36 if struct_idx_stop > 0 else (0.42 if ema9_hold_runner else 0.48)
+                        r_floor = avg_price + max(be_fee_pad, init_r_dist * (0.42 if struct_idx_stop > 0 else 0.55))
                     pct_lock = round(avg_price + max(be_fee_pad, profit_pts * lock_ratio), 2)
                     trailing_sl = max(be_floor, r_floor, round(float(pos["highest_price"]) - trail_dist, 2), pct_lock)
                     prev_tsl = float(pos.get("trailing_sl") or 0.0)
                     if prev_tsl > 0 and not pos.get("manual_override"):
                         trailing_sl = max(prev_tsl, trailing_sl)
+                    pos["breakeven_locked"] = True
                     pos["trailing_sl"] = trailing_sl
                     pos["stop_loss"] = max(float(pos["stop_loss"]), trailing_sl)
                     if ltp <= trailing_sl:

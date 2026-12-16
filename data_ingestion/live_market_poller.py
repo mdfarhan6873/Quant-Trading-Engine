@@ -1121,6 +1121,103 @@ class LiveMarketPoller:
                 continue
         return hw_data
 
+    def _sanitize_bar(
+        self,
+        ts: int,
+        o: float,
+        h: float,
+        l: float,
+        c: float,
+        v: int,
+        time_fmt: str,
+        intraday: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """Validates OHLCV bounds and filters regular NSE cash session (09:15..15:29 IST) on intraday bars."""
+        if ts > 1_000_000_000_000:
+            ts //= 1000
+        if ts <= 0 or o <= 0 or c <= 0:
+            return None
+        dt_ist = datetime.datetime.fromtimestamp(ts, tz=self.tz)
+        if intraday:
+            hm = dt_ist.hour * 60 + dt_ist.minute
+            if hm < (9 * 60 + 15) or hm >= (15 * 60 + 30):
+                return None
+        o_r = round(float(o), 2)
+        c_r = round(float(c), 2)
+        h_raw = float(h or 0.0)
+        l_raw = float(l or 0.0)
+        h_r = round(max(o_r, c_r, h_raw if h_raw > 0 else o_r), 2)
+        l_r = round(min(o_r, c_r, l_raw if l_raw > 0 else o_r), 2)
+        return {
+            "timestamp": ts,
+            "time": dt_ist.strftime(time_fmt),
+            "open": o_r,
+            "high": h_r,
+            "low": l_r,
+            "close": c_r,
+            "volume": max(0, int(v or 0)),
+        }
+
+    def merge_live_tick_into_1m_candles(
+        self,
+        candles: List[Dict[str, Any]],
+        tick_doc: Optional[Dict[str, Any]],
+        today_iso: Optional[str] = None,
+        time_fmt: str = "%H:%M",
+    ) -> List[Dict[str, Any]]:
+        """
+        Overlays live WebSocket `live_1m` (`indexFF`/`marketFF` I1) or live LTP tick monotonically
+        onto the active 09:15..15:29 IST 1m bar so REST delays never flatten forming candles.
+        """
+        if not tick_doc:
+            return candles
+        t_date = today_iso or datetime.datetime.now(self.tz).date().isoformat()
+        live_1m = tick_doc.get("live_1m") if isinstance(tick_doc.get("live_1m"), dict) else None
+        raw_ltp = float(tick_doc.get("ltp") or 0.0)
+        raw_ts = int(float((live_1m or {}).get("timestamp") or tick_doc.get("timestamp") or 0.0))
+        if raw_ts > 1_000_000_000_000:
+            raw_ts //= 1000
+        if raw_ts <= 0 or raw_ltp <= 0:
+            return candles
+        bar_ts = (raw_ts // 60) * 60
+        dt_ist = datetime.datetime.fromtimestamp(bar_ts, tz=self.tz)
+        hm = dt_ist.hour * 60 + dt_ist.minute
+        if dt_ist.date().isoformat() != t_date or hm < (9 * 60 + 15) or hm >= (15 * 60 + 30):
+            return candles
+
+        out = [dict(b) for b in (candles or []) if b]
+        last_ts = int(out[-1].get("timestamp") or 0) if out else 0
+        if last_ts > bar_ts:
+            return out
+
+        live_o = float((live_1m or {}).get("open") or raw_ltp)
+        live_c = round(raw_ltp, 2)
+        live_h = round(max(live_o, live_c, float((live_1m or {}).get("high") or live_c)), 2)
+        live_l = round(min(live_o, live_c, float((live_1m or {}).get("low") or live_c)), 2)
+        live_v = max(0, int((live_1m or {}).get("volume") or 0))
+
+        if out and last_ts == bar_ts:
+            cur = out[-1]
+            # Keep the higher-fidelity open from REST if present, else live I1 open
+            cur_o = float(cur.get("open") or live_o)
+            cur["open"] = round(cur_o, 2)
+            cur["high"] = round(max(float(cur.get("high") or cur_o), live_h, live_c), 2)
+            cur["low"] = round(min(float(cur.get("low") or cur_o), live_l, live_c), 2)
+            cur["close"] = live_c
+            if live_v > int(cur.get("volume") or 0):
+                cur["volume"] = live_v
+        else:
+            out.append({
+                "timestamp": bar_ts,
+                "time": dt_ist.strftime(time_fmt),
+                "open": round(live_o, 2),
+                "high": live_h,
+                "low": live_l,
+                "close": live_c,
+                "volume": live_v,
+            })
+        return out
+
     def resample_ohlc_bars(
         self,
         candles_1m: List[Dict[str, Any]],
@@ -1133,18 +1230,23 @@ class LiveMarketPoller:
         buckets: Dict[int, Dict[str, Any]] = {}
         for bar in candles_1m:
             ts = int(bar.get("timestamp") or 0)
+            if ts > 1_000_000_000_000:
+                ts //= 1000
             o = float(bar.get("open") or 0.0)
             c = float(bar.get("close") or 0.0)
             if ts <= 0 or o <= 0 or c <= 0:
                 continue
-            h = float(bar.get("high") or max(o, c))
-            l = float(bar.get("low") or min(o, c))
-            v = int(bar.get("volume") or 0)
-
             dt_ist = datetime.datetime.fromtimestamp(ts, tz=self.tz)
+            hm = dt_ist.hour * 60 + dt_ist.minute
+            if hm < (9 * 60 + 15) or hm >= (15 * 60 + 30):
+                continue
+            h = max(o, c, float(bar.get("high") or max(o, c)))
+            l = min(o, c, float(bar.get("low") or min(o, c)))
+            v = max(0, int(bar.get("volume") or 0))
+
             day_open_dt = dt_ist.replace(hour=9, minute=15, second=0, microsecond=0)
             open_epoch = int(day_open_dt.timestamp())
-            mins_off = max(0, (ts - open_epoch) // 60)
+            mins_off = (ts - open_epoch) // 60
             bucket_idx = mins_off // interval_mins
             b_ts = open_epoch + (bucket_idx * interval_mins * 60)
 
@@ -1169,27 +1271,18 @@ class LiveMarketPoller:
                 existing["volume"] += v
         return [buckets[k] for k in sorted(buckets.keys())]
 
-    def _fetch_upstox_candles_sync(
+    def _fetch_upstox_candles_by_key_sync(
         self,
-        norm_key: str,
+        inst_key: str,
+        cache_tag: str,
         iv_lower: str,
         req_days: int,
         time_fmt: str,
         max_bars: int = 2500,
     ) -> List[Dict[str, Any]]:
-        """Fetches authoritative exchange OHLC candles via Upstox V3 with historical tail caching & 429 guard."""
+        """Fetches authoritative exchange OHLC candles for any Upstox V3 instrument_key (Spot Index or Option)."""
         token = getattr(settings, "UPSTOX_DATA_TOKEN", "")
-        if not token or time.time() < self._upstox_backoff_until:
-            return []
-
-        upstox_key_map = {
-            "NIFTY50": "NSE_INDEX|Nifty 50",
-            "BANKNIFTY": "NSE_INDEX|Nifty Bank",
-            "INDIAVIX": "NSE_INDEX|India VIX",
-            "NIFTYIT": "NSE_INDEX|Nifty IT",
-        }
-        inst_key = upstox_key_map.get(norm_key)
-        if not inst_key:
+        if not token or not inst_key or time.time() < self._upstox_backoff_until:
             return []
 
         spec_map = {
@@ -1205,6 +1298,7 @@ class LiveMarketPoller:
             "1w": ("weeks", 1, 7300),
         }
         unit, iv_num, max_chunk_days = spec_map.get(iv_lower, ("minutes", 1, 28))
+        is_intraday = unit in ("minutes", "hours")
         encoded_key = quote(inst_key, safe="")
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         now_ist = datetime.datetime.now(self.tz)
@@ -1213,14 +1307,14 @@ class LiveMarketPoller:
         today_iso = end_dt.isoformat()
 
         by_ts: Dict[int, Dict[str, Any]] = {}
-        cache_key = f"{norm_key}:{iv_lower}:{req_days}"
+        cache_key = f"{cache_tag}:{iv_lower}:{req_days}"
         hist_cached = self._hist_tail_cache.get(cache_key)
         reuse_hist = (
-            unit in ("minutes", "hours")
+            is_intraday
             and req_days <= 5
             and hist_cached is not None
             and hist_cached[0] == today_iso
-            and (time.time() - hist_cached[1]) < 3600.0
+            and (time.time() - hist_cached[1]) < 900.0
         )
 
         try:
@@ -1241,17 +1335,18 @@ class LiveMarketPoller:
                             for c in r.json().get("data", {}).get("candles", []):
                                 if len(c) >= 5 and c[4] is not None:
                                     dt_bar = datetime.datetime.fromisoformat(str(c[0]))
-                                    ts = int(dt_bar.timestamp())
-                                    dt_ist = dt_bar.astimezone(self.tz)
-                                    by_ts[ts] = {
-                                        "timestamp": ts,
-                                        "time": dt_ist.strftime(time_fmt),
-                                        "open": round(float(c[1]), 2),
-                                        "high": round(float(c[2]), 2),
-                                        "low": round(float(c[3]), 2),
-                                        "close": round(float(c[4]), 2),
-                                        "volume": int(c[5] or 0) if len(c) > 5 else 0,
-                                    }
+                                    bar = self._sanitize_bar(
+                                        int(dt_bar.timestamp()),
+                                        float(c[1]),
+                                        float(c[2]),
+                                        float(c[3]),
+                                        float(c[4]),
+                                        int(c[5] or 0) if len(c) > 5 else 0,
+                                        time_fmt,
+                                        intraday=is_intraday,
+                                    )
+                                    if bar:
+                                        by_ts[bar["timestamp"]] = bar
                         elif r.status_code == 429:
                             self._upstox_backoff_until = time.time() + 60.0
                             logger.warning("Upstox V3 rate limit (429): cooling candle requests for 60s.")
@@ -1260,32 +1355,33 @@ class LiveMarketPoller:
                             return []
                         cur_to = cur_from - datetime.timedelta(days=1)
                         chunks += 1
-                    if by_ts and unit in ("minutes", "hours") and req_days <= 5:
+                    if by_ts and is_intraday and req_days <= 5:
                         self._hist_tail_cache[cache_key] = (today_iso, time.time(), dict(by_ts))
 
                 # Merge today's live intraday bars cleanly (fast single HTTP call)
-                if unit in ("minutes", "hours") and time.time() >= self._upstox_backoff_until:
+                if is_intraday and time.time() >= self._upstox_backoff_until:
                     intra_url = f"https://api.upstox.com/v3/historical-candle/intraday/{encoded_key}/{unit}/{iv_num}"
                     ri = client.get(intra_url, headers=headers)
                     if ri.status_code == 200:
                         for c in ri.json().get("data", {}).get("candles", []):
                             if len(c) >= 5 and c[4] is not None:
                                 dt_bar = datetime.datetime.fromisoformat(str(c[0]))
-                                ts = int(dt_bar.timestamp())
-                                dt_ist = dt_bar.astimezone(self.tz)
-                                by_ts[ts] = {
-                                    "timestamp": ts,
-                                    "time": dt_ist.strftime(time_fmt),
-                                    "open": round(float(c[1]), 2),
-                                    "high": round(float(c[2]), 2),
-                                    "low": round(float(c[3]), 2),
-                                    "close": round(float(c[4]), 2),
-                                    "volume": int(c[5] or 0) if len(c) > 5 else 0,
-                                }
+                                bar = self._sanitize_bar(
+                                    int(dt_bar.timestamp()),
+                                    float(c[1]),
+                                    float(c[2]),
+                                    float(c[3]),
+                                    float(c[4]),
+                                    int(c[5] or 0) if len(c) > 5 else 0,
+                                    time_fmt,
+                                    intraday=True,
+                                )
+                                if bar:
+                                    by_ts[bar["timestamp"]] = bar
                     elif ri.status_code == 429:
                         self._upstox_backoff_until = time.time() + 60.0
         except Exception as e:
-            logger.debug(f"Upstox V3 candles failed for {norm_key} ({iv_lower}/{req_days}d): {e}")
+            logger.debug(f"Upstox V3 candles failed for {cache_tag} ({iv_lower}/{req_days}d): {e}")
             if not by_ts:
                 return []
 
@@ -1293,10 +1389,30 @@ class LiveMarketPoller:
             return []
         ordered = [by_ts[k] for k in sorted(by_ts.keys())]
         if req_days <= 5 and iv_lower == "1m":
-            return ordered[-380:]
+            return ordered[-760:]
         if max_bars > 0 and len(ordered) > max_bars:
             return ordered[-max_bars:]
         return ordered
+
+    def _fetch_upstox_candles_sync(
+        self,
+        norm_key: str,
+        iv_lower: str,
+        req_days: int,
+        time_fmt: str,
+        max_bars: int = 2500,
+    ) -> List[Dict[str, Any]]:
+        """Fetches authoritative exchange OHLC candles via Upstox V3 with historical tail caching & 429 guard."""
+        upstox_key_map = {
+            "NIFTY50": "NSE_INDEX|Nifty 50",
+            "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+            "INDIAVIX": "NSE_INDEX|India VIX",
+            "NIFTYIT": "NSE_INDEX|Nifty IT",
+        }
+        inst_key = upstox_key_map.get(norm_key)
+        if not inst_key:
+            return []
+        return self._fetch_upstox_candles_by_key_sync(inst_key, norm_key, iv_lower, req_days, time_fmt, max_bars=max_bars)
 
     def _fetch_real_candles_sync(
         self,
@@ -1358,15 +1474,21 @@ class LiveMarketPoller:
 
         # 1. Try Upstox V3 Historical/Intraday Candles first
         upstox_candles = self._fetch_upstox_candles_sync(norm_key, iv_lower, req_days, time_fmt, max_bars=max_bars)
-        if upstox_candles:
-            return upstox_candles
 
         candles: List[Dict[str, Any]] = []
 
-        # 2. Fallback: Groww Charting Service when range <= 1Y and interval supported by Groww
+        # 2. Fallback: Groww Charting Service when Upstox unavailable or when overnight EOD lag left Upstox on an older day
         groww_mins = groww_interval_mins.get(iv_lower)
         max_groww_days = 10 if (groww_mins or 999) <= 5 else (32 if (groww_mins or 999) <= 15 else (95 if (groww_mins or 999) <= 60 else 400))
-        if groww_sym and groww_mins and req_days <= max_groww_days:
+        need_groww = (not upstox_candles)
+        if upstox_candles and not is_daily_or_weekly and r_upper == "1D":
+            latest_u_dt = datetime.datetime.fromtimestamp(upstox_candles[-1]["timestamp"], tz=self.tz).date()
+            if latest_u_dt < (datetime.datetime.now(self.tz).date() - datetime.timedelta(days=1)) and (not upstox_candles or len(upstox_candles) > 0):
+                # e.g., overnight 00:00..08:30 IST after a weekday trading session before Upstox EOD settlement commits yesterday
+                if latest_u_dt.weekday() < 4 and datetime.datetime.now(self.tz).date().weekday() in (1, 2, 3, 4, 5):
+                    need_groww = True
+
+        if need_groww and groww_sym and groww_mins and req_days <= max_groww_days:
             try:
                 from curl_cffi import requests as creq
                 end_ms = int(time.time() * 1000)
@@ -1378,28 +1500,35 @@ class LiveMarketPoller:
                 r = creq.get(url, impersonate="chrome", timeout=8)
                 if r.status_code == 200:
                     raw = r.json().get("candles", [])
-                    # On 1D default view keep ~390 recent bars covering full 09:15-15:40 IST NSE F&O session
-                    if r_upper == "1D" and groww_mins == 1:
-                        raw = raw[-390:]
-                    elif len(raw) > 2500:
-                        raw = raw[-2500:]
+                    parsed_g: Dict[int, Dict[str, Any]] = {}
                     for c in raw:
                         if len(c) >= 5 and c[4] is not None:
-                            ts = int(c[0])
-                            dt_ist = datetime.datetime.fromtimestamp(ts, tz=self.tz)
-                            candles.append({
-                                "timestamp": ts,
-                                "time": dt_ist.strftime(time_fmt),
-                                "open": round(float(c[1]), 2),
-                                "high": round(float(c[2]), 2),
-                                "low": round(float(c[3]), 2),
-                                "close": round(float(c[4]), 2),
-                                "volume": int(c[5] or 0) if len(c) > 5 else 0,
-                            })
-                    if candles:
-                        return candles
+                            bar = self._sanitize_bar(
+                                int(c[0]),
+                                float(c[1]),
+                                float(c[2]),
+                                float(c[3]),
+                                float(c[4]),
+                                int(c[5] or 0) if len(c) > 5 else 0,
+                                time_fmt,
+                                intraday=(not is_daily_or_weekly),
+                            )
+                            if bar:
+                                parsed_g[bar["timestamp"]] = bar
+                    ordered_g = [parsed_g[k] for k in sorted(parsed_g.keys())]
+                    if r_upper == "1D" and groww_mins == 1:
+                        ordered_g = ordered_g[-760:]
+                    elif len(ordered_g) > 2500:
+                        ordered_g = ordered_g[-2500:]
+                    if ordered_g:
+                        if not upstox_candles or ordered_g[-1]["timestamp"] > upstox_candles[-1]["timestamp"]:
+                            return ordered_g
+                        return upstox_candles
             except Exception as e:
                 logger.debug(f"Groww candles failed for {norm_key} ({iv_lower}/{r_upper}): {e}")
+
+        if upstox_candles:
+            return upstox_candles
 
         # 2. Fallback & Long-Horizon Source: Yahoo Finance
         try:
@@ -1452,19 +1581,40 @@ class LiveMarketPoller:
 
                 for idx_ts, row in df.iterrows():
                     dt_ist = idx_ts.tz_convert(self.tz) if idx_ts.tzinfo else self.tz.localize(idx_ts)
-                    candles.append({
-                        "timestamp": int(dt_ist.timestamp()),
-                        "time": dt_ist.strftime(time_fmt),
-                        "open": round(float(row["Open"]), 2),
-                        "high": round(float(row["High"]), 2),
-                        "low": round(float(row["Low"]), 2),
-                        "close": round(float(row["Close"]), 2),
-                        "volume": int(row.get("Volume", 0) or 0),
-                    })
+                    bar = self._sanitize_bar(
+                        int(dt_ist.timestamp()),
+                        float(row["Open"]),
+                        float(row["High"]),
+                        float(row["Low"]),
+                        float(row["Close"]),
+                        int(row.get("Volume", 0) or 0),
+                        time_fmt,
+                        intraday=(not is_daily_or_weekly),
+                    )
+                    if bar:
+                        candles.append(bar)
         except Exception as e:
             logger.warning(f"Yahoo candles fallback failed for {norm_key} ({iv_lower}/{r_upper}): {e}")
 
         return candles
+
+    def fetch_option_candles_sync(
+        self,
+        opt_symbol: str,
+        inst_key: str,
+        interval: Any = "1m",
+        range_str: str = "1D",
+        max_bars: int = 1200,
+    ) -> List[Dict[str, Any]]:
+        """Fetches real Upstox V3 intraday/historical candles for an active F&O option contract."""
+        if not inst_key:
+            return []
+        iv = f"{interval}m" if isinstance(interval, int) else str(interval or "1m").strip().lower()
+        range_days_map = {"1D": 5, "5D": 7, "1M": 30}
+        req_days = range_days_map.get((range_str or "1D").upper(), 5)
+        time_fmt = "%H:%M"
+        bars = self._fetch_upstox_candles_by_key_sync(inst_key, opt_symbol.upper(), iv, req_days, time_fmt, max_bars=max_bars)
+        return bars or []
 
     def _record_live_fut_volume(self, metric_key: str, fut_vol: int, today_iso: str, tick_ts: float) -> None:
         """Accumulates per-1m futures bar volume in O(1) directly from live ticks (0 extra API calls)."""
@@ -1903,12 +2053,22 @@ class LiveMarketPoller:
                 asyncio.to_thread(self._fetch_real_candles_sync, "NIFTY50", 1),
                 asyncio.to_thread(self._fetch_real_candles_sync, "BANKNIFTY", 1),
             )
-            if n_candles:
-                await self._attach_futures_volume("NIFTY50", n_candles, is_active_win)
-                await redis_db.set_json("CHART:CANDLES:NIFTY50", {"candles": n_candles, "updated_at": time.time()})
-            if bn_candles:
-                await self._attach_futures_volume("BANKNIFTY", bn_candles, is_active_win)
-                await redis_db.set_json("CHART:CANDLES:BANKNIFTY", {"candles": bn_candles, "updated_at": time.time()})
+            for sym_k, tick_k, fresh_bars in (
+                ("NIFTY50", "INDEX:NIFTY50", n_candles),
+                ("BANKNIFTY", "INDEX:NIFTYBANK", bn_candles),
+            ):
+                redis_c_key = f"CHART:CANDLES:{sym_k}"
+                prev_doc = await redis_db.get_json(redis_c_key) or {}
+                prev_bars = prev_doc.get("candles") or []
+                bars_out = fresh_bars or prev_bars
+                # Never overwrite a newer completed session with an older session during overnight EOD delay
+                if fresh_bars and prev_bars and int(fresh_bars[-1].get("timestamp") or 0) < int(prev_bars[-1].get("timestamp") or 0):
+                    bars_out = prev_bars
+                if bars_out:
+                    live_tick = await redis_db.get_json(f"LTP:{tick_k}")
+                    bars_out = self.merge_live_tick_into_1m_candles(bars_out, live_tick, today_iso=today_iso)
+                    await self._attach_futures_volume(sym_k, bars_out, is_active_win)
+                    await redis_db.set_json(redis_c_key, {"candles": bars_out[-760:], "updated_at": time.time()})
             self._last_candles_ts = time.time()
 
         today_iso = datetime.datetime.now(self.tz).date().isoformat()

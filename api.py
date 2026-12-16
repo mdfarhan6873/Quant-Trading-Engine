@@ -4,7 +4,9 @@ import hmac
 import json
 import logging
 import os
+import re
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -47,6 +49,15 @@ class PaperFundsUpdate(BaseModel):
 
 class ClosePositionRequest(BaseModel):
     symbol: Optional[str] = None
+
+
+class PositionTargetsUpdate(BaseModel):
+    symbol: str = ""
+    stop_loss: Optional[float] = None
+    take_profit: Optional[float] = None
+    trailing_offset: Optional[float] = None
+    structural_index_stop: Optional[float] = None
+    reset_auto: bool = False
 
 
 configure_root_logging(logging.INFO)
@@ -314,7 +325,59 @@ async def get_market_candles(
     _auth: None = Depends(_require_api_auth),
 ):
     """Returns cached or live exchange intraday (1m..1h) and long-term (1d/1wk) OHLC candles quickly without API stampedes."""
-    sym_upper = symbol.upper()
+    sym_upper = symbol.strip().upper()
+    iv_clean = interval.strip()
+    iv_lower = iv_clean.lower()
+    range_clean = range.strip().upper()
+    resample_mins_map = {"3m": 3, "5m": 5, "15m": 15, "30m": 30}
+    today_iso = datetime.now(IST).date().isoformat()
+    server_now_ts = int(time.time())
+
+    # Option Contract OHLC Candles (e.g. OPT:NIFTY:26050PE) with live WS 1m tick merge
+    if sym_upper.startswith("OPT:"):
+        opt_keys_doc = await redis_db.get_json("SYSTEM:OPT_KEYS") or {}
+        inst_key = str(opt_keys_doc.get(sym_upper) or "")
+        if not inst_key:
+            m_opt = re.match(r"^OPT:([A-Z]+):(\d+)(CE|PE)$", sym_upper)
+            if m_opt:
+                inst_key = primary_node.token_manager.find_option_instrument_key(
+                    m_opt.group(1), float(m_opt.group(2)), m_opt.group(3)
+                )
+        cache_opt_key = f"OPT:{sym_upper}:1m:{range_clean}"
+        now_loop_ts = asyncio.get_running_loop().time()
+        mem_opt = _CANDLE_MEM_CACHE.get(cache_opt_key)
+        base_1m: list = []
+        if mem_opt and (now_loop_ts - mem_opt[0]) < 3.0 and mem_opt[1].get("candles"):
+            base_1m = list(mem_opt[1]["candles"])
+        elif inst_key:
+            fetch_iv = iv_lower if iv_lower in ("1h", "60m") else "1m"
+            base_1m = await asyncio.to_thread(
+                live_poller.fetch_option_candles_sync, sym_upper, inst_key, fetch_iv, range_clean
+            )
+            if base_1m:
+                if len(_CANDLE_MEM_CACHE) > 64:
+                    _CANDLE_MEM_CACHE.clear()
+                _CANDLE_MEM_CACHE[cache_opt_key] = (now_loop_ts, {"candles": base_1m})
+
+        live_opt_tick = await redis_db.get_json(f"LTP:{sym_upper}")
+        if iv_lower not in ("1h", "60m", "1d", "1wk", "1w"):
+            base_1m = live_poller.merge_live_tick_into_1m_candles(base_1m, live_opt_tick, today_iso=today_iso)
+            bars_opt = (
+                live_poller.resample_ohlc_bars(base_1m, resample_mins_map[iv_lower])
+                if iv_lower in resample_mins_map
+                else base_1m
+            )
+        else:
+            bars_opt = base_1m
+        return {
+            "symbol": sym_upper,
+            "interval": iv_clean,
+            "range": range_clean,
+            "candles": bars_opt,
+            "server_ts": server_now_ts,
+            "source": "option_live" if bars_opt else "unavailable",
+        }
+
     if "BANK" in sym_upper:
         norm_sym = "BANKNIFTY"
     elif "VIX" in sym_upper:
@@ -324,30 +387,32 @@ async def get_market_candles(
     else:
         norm_sym = "NIFTY50"
 
-    iv_clean = interval.strip()
-    iv_lower = iv_clean.lower()
-    range_clean = range.strip().upper()
-
     # Instant 0-external-API path for 1D intraday timeframes derived from live 1m Redis stream
-    resample_mins_map = {"3m": 3, "5m": 5, "15m": 15, "30m": 30}
     if norm_sym in ("NIFTY50", "BANKNIFTY") and range_clean == "1D" and iv_lower in ("1m", "3m", "5m", "15m", "30m"):
         cached = await redis_db.get_json(f"CHART:CANDLES:{norm_sym}")
         if cached and cached.get("candles"):
+            tick_key = "INDEX:NIFTYBANK" if norm_sym == "BANKNIFTY" else "INDEX:NIFTY50"
+            live_tick = await redis_db.get_json(f"LTP:{tick_key}")
+            fresh_1m = live_poller.merge_live_tick_into_1m_candles(
+                cached["candles"], live_tick, today_iso=today_iso
+            )
             if iv_lower == "1m":
                 return {
                     "symbol": norm_sym,
                     "interval": "1m",
                     "range": "1D",
-                    "candles": cached["candles"],
+                    "candles": fresh_1m,
+                    "server_ts": server_now_ts,
                     "source": "live_cache",
                 }
-            resampled = live_poller.resample_ohlc_bars(cached["candles"], resample_mins_map[iv_lower])
+            resampled = live_poller.resample_ohlc_bars(fresh_1m, resample_mins_map[iv_lower])
             if resampled:
                 return {
                     "symbol": norm_sym,
                     "interval": iv_clean,
                     "range": "1D",
                     "candles": resampled,
+                    "server_ts": server_now_ts,
                     "source": "live_cache_resampled",
                 }
 
@@ -357,13 +422,13 @@ async def get_market_candles(
 
     mem_hit = _CANDLE_MEM_CACHE.get(cache_key)
     if mem_hit and (now_ts - mem_hit[0]) < ttl and mem_hit[1].get("candles"):
-        return {**mem_hit[1], "source": f"{mem_hit[1].get('source', 'cache')}_fast"}
+        return {**mem_hit[1], "server_ts": server_now_ts, "source": f"{mem_hit[1].get('source', 'cache')}_fast"}
 
     redis_key = f"CHART:CACHE:{cache_key}"
     redis_hit = await redis_db.get_json(redis_key)
     if redis_hit and redis_hit.get("candles"):
         _CANDLE_MEM_CACHE[cache_key] = (now_ts, redis_hit)
-        return {**redis_hit, "source": "redis_cache"}
+        return {**redis_hit, "server_ts": server_now_ts, "source": "redis_cache"}
 
     task = _CANDLE_INFLIGHT.get(cache_key)
     if task is None or task.done():
@@ -374,6 +439,7 @@ async def get_market_candles(
                 "interval": iv_clean,
                 "range": range_clean,
                 "candles": bars,
+                "server_ts": int(time.time()),
                 "source": "exchange_direct",
             }
             if bars:
@@ -387,7 +453,8 @@ async def get_market_candles(
         _CANDLE_INFLIGHT[cache_key] = task
 
     try:
-        return await task
+        res_doc = await task
+        return {**res_doc, "server_ts": int(time.time())}
     finally:
         if _CANDLE_INFLIGHT.get(cache_key) is task and task.done():
             _CANDLE_INFLIGHT.pop(cache_key, None)
@@ -470,6 +537,23 @@ async def close_single_position(payload: ClosePositionRequest, _auth: None = Dep
             else "Position already flat."
         ),
     }
+
+
+@app.post("/api/position/targets")
+async def update_open_position_targets(payload: PositionTargetsUpdate, _auth: None = Depends(_require_api_auth)):
+    """Updates Stop Loss, Take Profit, Structural Spot Stop, or Trailing Offset on an open position and syncs Groww."""
+    rm = ai_brain.risk_manager
+    res = await rm.update_position_targets(
+        symbol=payload.symbol,
+        stop_loss=payload.stop_loss,
+        take_profit=payload.take_profit,
+        trailing_offset=payload.trailing_offset,
+        structural_index_stop=payload.structural_index_stop,
+        reset_auto=payload.reset_auto,
+    )
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("message") or "Failed to update position targets.")
+    return res
 
 
 @app.post("/api/set_mode")

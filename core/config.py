@@ -77,6 +77,9 @@ class Config:
     AI_FACTOR_VETO = (os.getenv("AI_FACTOR_VETO", "false") or "").strip().lower() in ("1", "true", "yes", "on")
     # An open trade closes when the AI's HOLD confidence in it falls below this (0 disables); gated by MIN_HOLD_SECONDS
     AI_HOLD_MIN_CONFIDENCE = max(0, min(100, int(os.getenv("AI_HOLD_MIN_CONFIDENCE", "55") or 55)))
+    # false (recommended): deterministic 1s RiskManager engine (Hard SL, +1.1R BE, Dynamic TSL, Chandelier, Theta, EOD) manages all exits;
+    # ignores noisy LLM panic EXITs. true: allows discretionary LLM EXITs (still gated by MIN_HOLD_SECONDS & Chandelier Guard).
+    AI_EXIT_ENABLED = (os.getenv("AI_EXIT_ENABLED", "false") or "").strip().lower() in ("1", "true", "yes", "on")
     # Institutional risk discipline: minimum hold window before noisy confidence exits, +1.1R BE gate, per-trade cap & chop cooldown
     MIN_HOLD_SECONDS = max(0, int(os.getenv("MIN_HOLD_SECONDS", "180") or 180))
     BREAKEVEN_LOCK_R = max(0.5, float(os.getenv("BREAKEVEN_LOCK_R", "1.1") or 1.1))

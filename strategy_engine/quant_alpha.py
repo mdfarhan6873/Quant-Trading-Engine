@@ -616,6 +616,15 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     validated_playbook = False
     exit_plan = None
 
+    rev_0dte_ok = dte_trend_ok or (
+        adx_f >= 24.0
+        and (not has_cvd or abs(eff_cvd) >= 3000)
+        and (reversal_score >= 95 or smt_div != "NONE" or rsi_div != "NONE" or l2_abs_str >= 70)
+    )
+    squeeze_0dte_ok = dte_trend_ok or extreme_momentum_override or (
+        adx_f >= 22.0 and (not has_cvd or abs(eff_cvd) >= 5000) and abs(mom5) >= 20.0 * sc
+    )
+
     in_opening_hour = mins_since_open is not None and int(mins_since_open) < 75
     if not is_open or not new_entries_allowed or in_pre_embargo_tail or macro_embargo_active:
         playbook = "MACRO_EVENT_EMBARGO" if macro_embargo_active else "SESSION_LOCKED"
@@ -632,13 +641,13 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             f"ORB15_NARROW(w={orb_doc.get('or_width')}<=p40 {orb_doc.get('width_threshold')}, "
             f"break {orb_doc.get('breakout_time')}, stop {orb_doc.get('index_stop')})"
         )
-    elif reversal_detected == "BEARISH_TOP_REVERSAL" and bear_trend_lock_ok and (bn_aligned_bear or prem_exhaust == "CALL_EXHAUSTION_TOP") and not_chasing_put and not in_opening_hour and (not in_lunch_chop or (reversal_score >= 95 and adx_f >= 25.0)):
+    elif reversal_detected == "BEARISH_TOP_REVERSAL" and bear_trend_lock_ok and rev_0dte_ok and (bn_aligned_bear or prem_exhaust == "CALL_EXHAUSTION_TOP") and not_chasing_put and not in_opening_hour and (not in_lunch_chop or (reversal_score >= 95 and adx_f >= 25.0)):
         playbook = "FAILED_AUCTION_REVERSAL"
         rec_action = "ENTER_PUT"
         rec_dir = "BEARISH"
         sig_conf = min(96, max(90, int(74 + reversal_score * 0.22)))
         is_reversal_play = True
-    elif reversal_detected == "BULLISH_BOTTOM_REVERSAL" and bull_trend_lock_ok and (bn_aligned_bull or prem_exhaust == "PUT_EXHAUSTION_BOTTOM") and not_chasing_call and not in_opening_hour and (not in_lunch_chop or (reversal_score >= 95 and adx_f >= 25.0)):
+    elif reversal_detected == "BULLISH_BOTTOM_REVERSAL" and bull_trend_lock_ok and rev_0dte_ok and (bn_aligned_bull or prem_exhaust == "PUT_EXHAUSTION_BOTTOM") and not_chasing_call and not in_opening_hour and (not in_lunch_chop or (reversal_score >= 95 and adx_f >= 25.0)):
         playbook = "FAILED_AUCTION_REVERSAL"
         rec_action = "ENTER_CALL"
         rec_dir = "BULLISH"
@@ -653,7 +662,10 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and 9.0 * sc <= mom5 < 52.0 * sc
             and mom15 >= 15.0 * sc
             and bull_flow_ok
+            and (not has_cvd or eff_cvd >= 1800)
+            and (adx_f >= 16.5 or (not has_cvd or eff_cvd >= 5000))
             and (not in_lunch_chop or adx_f >= 21.0)
+            and squeeze_0dte_ok
             and not late_call_chase
             and seller_trap in ("LOW", "NONE", "")
         ):
@@ -668,7 +680,10 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and -52.0 * sc < mom5 <= -9.0 * sc
             and mom15 <= -15.0 * sc
             and bear_flow_ok
+            and (not has_cvd or eff_cvd <= -1800)
+            and (adx_f >= 16.5 or (not has_cvd or eff_cvd <= -5000))
             and (not in_lunch_chop or adx_f >= 21.0)
+            and squeeze_0dte_ok
             and not late_put_chase
             and seller_trap in ("LOW", "NONE", "")
         ):

@@ -525,10 +525,7 @@ class StrategyBrain:
                         if int(fast_cand.get("confidence") or 0) >= 92 or self.fasttrack_llm_timeout_s <= 0.0:
                             should_call_llm = False
                             decision = fast_cand
-                            logger.info(
-                                f"Fast-Track QuantAlpha Zero-Drift Execution: {fast_cand['action']} {fast_cand['symbol']} "
-                                f"({fast_cand['confidence']}%) without LLM timeout wait."
-                            )
+                            decision["_log_fasttrack_exec"] = True
                         else:
                             should_call_llm = True
                             llm_fast: Optional[Dict[str, Any]] = None
@@ -600,13 +597,20 @@ class StrategyBrain:
                         if exp_ctx_doc.get(exp_dte_key) is not None:
                             decision["_dte"] = float(exp_ctx_doc[exp_dte_key])
                         await self.risk_manager.process_decision(decision)
+                        log_ft_exec = bool(decision.pop("_log_fasttrack_exec", False))
                         for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_vix_ltp", "_vix_chg_pct", "_dte"):
                             decision.pop(tmp_k, None)
+                        if log_ft_exec and (decision.get("risk_controls") or {}).get("execution_authorized"):
+                            logger.info(
+                                f"Fast-Track QuantAlpha Zero-Drift Execution: {orig_action} {decision.get('symbol')} "
+                                f"({decision.get('confidence')}%) executed cleanly."
+                            )
                         if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not (decision.get("risk_controls") or {}).get("execution_authorized"):
                             decision["blocked_action"] = orig_action
                             decision["action"] = "OBSERVE"
                             decision["lots"] = 0
                             decision["qty"] = 0
+                            decision["confidence"] = 0
                             decision["entry_confidence"] = 0
                             decision["symbol"] = ""
 

@@ -18,7 +18,7 @@ import {
 import { useTheme } from "@/hooks/useTheme";
 import { Loader2, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from "lucide-react";
 
-const subscribeNoop = () => () => {};
+const subscribeNoop = () => () => { };
 
 function defaultPanelWidths() {
   const vw = typeof window === "undefined" ? 1920 : window.innerWidth;
@@ -47,6 +47,7 @@ export default function QuantTerminalDashboard() {
   const [showLeftPanel, setShowLeftPanel] = useState(true);
   const [showRightPanel, setShowRightPanel] = useState(true);
   const [chartMaximized, setChartMaximized] = useState(false);
+  const [chartFocusReq, setChartFocusReq] = useState<{ symbol: string; nonce: number } | null>(null);
 
   const mainRef = useRef<HTMLElement | null>(null);
   const centerRef = useRef<HTMLElement | null>(null);
@@ -102,7 +103,7 @@ export default function QuantTerminalDashboard() {
       .then((d) => {
         if (d.funds) setPaperFunds(d.funds);
       })
-      .catch(() => {});
+      .catch(() => { });
 
     let ws: WebSocket;
     let timer: ReturnType<typeof setTimeout>;
@@ -270,6 +271,44 @@ export default function QuantTerminalDashboard() {
     });
   };
 
+  const handleUpdateTargets = useCallback(async (payload: {
+    symbol: string;
+    stop_loss?: number | null;
+    take_profit?: number | null;
+    trailing_offset?: number | null;
+    structural_index_stop?: number | null;
+    reset_auto?: boolean;
+  }): Promise<boolean> => {
+    try {
+      const resp = await fetch(`${API_CONFIG.BASE_URL}/api/position/targets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...API_CONFIG.authHeaders() },
+        body: JSON.stringify(payload),
+      });
+      if (resp.status === 401) {
+        showToast("error", "Unauthorized", "API token mismatch (check NEXT_PUBLIC_API_TOKEN vs API_AUTH_TOKEN).");
+        return false;
+      }
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok || res.status === "error") {
+        showToast("error", "Target Update Failed", res.detail || res.message || "Could not update position targets.");
+        return false;
+      }
+      const parts: string[] = [];
+      if (payload.reset_auto) parts.push("Auto SL/BE/TP/TSL restored");
+      if (typeof payload.stop_loss === "number" && payload.stop_loss > 0) parts.push(`SL ₹${payload.stop_loss.toFixed(2)}`);
+      if (typeof payload.take_profit === "number" && payload.take_profit > 0) parts.push(`TP ₹${payload.take_profit.toFixed(2)}`);
+      if (typeof payload.structural_index_stop === "number" && payload.structural_index_stop > 0) {
+        parts.push(`Spot Stop ${payload.structural_index_stop.toFixed(1)}`);
+      }
+      showToast("success", "Position Targets Updated", parts.length ? `${payload.symbol} · ${parts.join(" · ")}` : `Updated ${payload.symbol}`);
+      return true;
+    } catch {
+      showToast("error", "Connection Error", "Failed to reach backend to update SL/TP.");
+      return false;
+    }
+  }, [showToast]);
+
   const handleSquareOffPosition = async (symbol: string) => {
     const modeNow = data?.trading_mode || "PAPER";
     setConfirmModal({
@@ -348,10 +387,10 @@ export default function QuantTerminalDashboard() {
         <div className="animate-pop-in w-full max-w-sm overflow-hidden rounded-xl border border-line bg-surface shadow-2xl shadow-black/30">
           <div className="flex items-center gap-3 border-b border-line px-5 py-4">
             <div className="flex size-9 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-400 to-blue-600 shadow-sm">
-              <span className="text-[15px] font-bold text-white">J</span>
+
             </div>
             <div className="leading-tight">
-              <div className="text-[14px] font-semibold text-fg">JINI Quant Terminal</div>
+              <div className="text-[14px] font-semibold text-fg">Quant Terminal</div>
               <div className="text-[11.5px] text-muted">Connecting to the market engine…</div>
             </div>
           </div>
@@ -431,10 +470,14 @@ export default function QuantTerminalDashboard() {
           >
             <CenterChart
               marketState={ms}
+              positions={positions}
               lastDecision={lastDecision}
+              tradingMode={tradingMode}
               theme={theme}
               isMaximized={chartMaximized}
+              focusSymbolReq={chartFocusReq}
               onToggleMaximize={() => setChartMaximized(!chartMaximized)}
+              onUpdateTargets={handleUpdateTargets}
             />
           </div>
 
@@ -459,6 +502,8 @@ export default function QuantTerminalDashboard() {
                   executionState={data?.execution_state}
                   tradingMode={tradingMode}
                   onSquareOffPosition={handleSquareOffPosition}
+                  onUpdateTargets={handleUpdateTargets}
+                  onFocusChart={(sym) => setChartFocusReq({ symbol: sym, nonce: Date.now() })}
                 />
               </div>
             </>
