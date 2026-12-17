@@ -154,6 +154,15 @@ app.add_middleware(
 )
 
 
+def _has_groww_credentials() -> bool:
+    """Checks whether any supported Groww Trade API credential set is configured."""
+    return bool(
+        getattr(settings, "GROWW_API_KEY", "")
+        or getattr(settings, "GROWW_ACCESS_TOKEN", "")
+        or (getattr(settings, "GROWW_TOTP_TOKEN", "") and getattr(settings, "GROWW_TOTP_SECRET", ""))
+    )
+
+
 async def _require_api_auth(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> None:
     """Enforces optional X-API-Key protection on mutating routes when API_AUTH_TOKEN is configured."""
     expected = str(getattr(settings, "API_AUTH_TOKEN", "") or "").strip()
@@ -567,12 +576,7 @@ async def set_trading_mode(payload: ModeUpdate, _auth: None = Depends(_require_a
     if target_mode == "LIVE":
         if hasattr(settings, "reload_groww_env"):
             settings.reload_groww_env()
-        has_groww = bool(
-            getattr(settings, "GROWW_API_KEY", "")
-            or getattr(settings, "GROWW_ACCESS_TOKEN", "")
-            or (getattr(settings, "GROWW_TOTP_TOKEN", "") and getattr(settings, "GROWW_TOTP_SECRET", ""))
-        )
-        if not has_groww:
+        if not _has_groww_credentials():
             return {"status": "error", "message": "MISSING_CREDENTIALS"}
         try:
             from execution_engine.groww_router import GrowwRouter
@@ -982,7 +986,7 @@ async def get_system_health(_auth: None = Depends(_require_api_auth)):
     if hasattr(settings, "reload_groww_env"):
         settings.reload_groww_env()
     active_mode = getattr(ai_brain.risk_manager, "mode", settings.TRADING_MODE)
-    has_groww = bool(getattr(settings, "GROWW_API_KEY", "") or getattr(settings, "GROWW_ACCESS_TOKEN", ""))
+    has_groww = _has_groww_credentials()
     health["live_broker"] = "GROWW"
     health["analytics_data_source"] = "UPSTOX_ANALYTICS"
     health["groww_session_active"] = bool(
@@ -991,7 +995,9 @@ async def get_system_health(_auth: None = Depends(_require_api_auth)):
     if has_groww:
         health["broker_configured"] = True
     elif str(active_mode).upper() == "LIVE":
-        health["errors"].append("Groww LIVE credentials missing (configure GROWW_API_KEY + GROWW_API_SECRET or GROWW_ACCESS_TOKEN).")
+        health["errors"].append(
+            "Groww LIVE credentials missing (configure GROWW_TOTP_TOKEN + GROWW_TOTP_SECRET, GROWW_API_KEY + GROWW_API_SECRET, or GROWW_ACCESS_TOKEN)."
+        )
 
     session_ctx = get_market_session_context()
     health["active_mode"] = active_mode

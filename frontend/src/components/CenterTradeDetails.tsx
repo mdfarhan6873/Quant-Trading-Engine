@@ -348,9 +348,9 @@ export function CenterTradeDetails({
                             Chart SL/TP
                           </button>
                         )}
-                        {onUpdateTargets && !validated && ltp > entry + (isBankPos ? 6.5 : 4.5) && !pos.breakeven_locked && (
+                        {onUpdateTargets && !validated && ltp > entry + (isBankPos ? 6.5 : 6.0) && !pos.breakeven_locked && (
                           <button
-                            onClick={() => void onUpdateTargets({ symbol, stop_loss: Number((entry + (isBankPos ? 6.5 : 4.5)).toFixed(2)) })}
+                            onClick={() => void onUpdateTargets({ symbol, stop_loss: Number((entry + (isBankPos ? 6.5 : 6.0)).toFixed(2)) })}
                             className="inline-flex h-7 items-center gap-1 rounded-md border border-up/30 bg-up/10 px-2.5 text-[11.5px] font-medium text-up transition-colors hover:bg-up/20"
                             title="Move Stop Loss to Breakeven + brokerage cushion"
                           >

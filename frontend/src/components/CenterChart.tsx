@@ -909,7 +909,7 @@ export function CenterChart({
     const effSpotStop = pos.index_stop || pos.structural_index_stop || 0;
     const spotRef = (isBank ? bank?.ltp : nifty?.ltp) ?? 0;
     const spotEntry = pos.entry_spot ?? 0;
-    const beFloor = Number((avg + (isBank ? 6.5 : 4.5)).toFixed(2));
+    const beFloor = Number((avg + (isBank ? 6.5 : 6.0)).toFixed(2));
     const spotOptSl =
       !isOptionChart && effSl > 0 && spotRef > 0 && optLtp > 0
         ? Number((spotRef + (isPut ? 1 : -1) * ((optLtp - effSl) / optDelta)).toFixed(1))
