@@ -48,6 +48,30 @@ class StrategyBrain:
         self.llm_client = LLMClient()
         self.risk_manager = RiskManager(mode=self.mode)
 
+    @staticmethod
+    def _normalize_blocked_entry_decision(
+        decision: Dict[str, Any],
+        orig_action: str,
+        block_reasons: Optional[List[str]] = None,
+    ) -> bool:
+        """
+        Normalizes a risk-blocked entry into OBSERVE while zeroing only entry_confidence
+        and preserving directional confidence so subsequent LLM cycles do not anchor at 0%.
+        Returns True if persistence should be skipped because an open position already exists.
+        """
+        blk = list(block_reasons if block_reasons is not None else ((decision.get("risk_controls") or {}).get("block_reasons") or []))
+        skip_dup = "OPEN_POSITION_ACTIVE" in blk
+        decision["blocked_action"] = orig_action
+        decision["action"] = "OBSERVE"
+        decision["lots"] = 0
+        decision["qty"] = 0
+        decision["confidence"] = int(
+            round(max(0.0, min(100.0, float(decision.get("direction_confidence") or decision.get("confidence") or 0))))
+        )
+        decision["entry_confidence"] = 0
+        decision["symbol"] = ""
+        return skip_dup
+
     def _build_quant_fasttrack_decision(
         self,
         state_dict: Dict[str, Any],
@@ -625,15 +649,9 @@ class StrategyBrain:
                                 f"({decision.get('confidence')}%) executed cleanly."
                             )
                         if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not exec_auth:
-                            if "OPEN_POSITION_ACTIVE" in blk_after:
-                                skip_persist_duplicate_open = True
-                            decision["blocked_action"] = orig_action
-                            decision["action"] = "OBSERVE"
-                            decision["lots"] = 0
-                            decision["qty"] = 0
-                            decision["confidence"] = 0
-                            decision["entry_confidence"] = 0
-                            decision["symbol"] = ""
+                            skip_persist_duplicate_open = self._normalize_blocked_entry_decision(
+                                decision, orig_action, blk_after
+                            )
 
                     # Never allow a slow in-flight LLM HOLD response to overwrite flat post-SL state
                     if str(decision.get("action") or "").upper() == "HOLD":

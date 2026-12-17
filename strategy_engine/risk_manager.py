@@ -475,6 +475,7 @@ class RiskManager:
         qi_d = qi if isinstance(qi, dict) else {}
         ema_cross = str(st_d.get("ema_cross_5m") or "").upper()
         ema9_dist = st_d.get("ema9_dist_pts")
+        ema21_dist = st_d.get("ema21_dist_pts")
         runway = float(st_d.get("runway_to_vwap_pts") or 0.0)
         ce_shift_15m = int(qi_d.get("ce_oi_shift_15m") or 0)
         pe_shift_15m = int(qi_d.get("pe_oi_shift_15m") or 0)
@@ -499,12 +500,36 @@ class RiskManager:
             if is_put and e9_atr <= -2.15 and runway > (20.0 * idx_scale_v) and drop_day_hi >= (90.0 * idx_scale_v):
                 return "OVEREXTENDED_EMA9_CHASE:WAIT_PULLBACK"
 
-        # 1. Counter-5m-EMA Structure Guard (waived for verified top/bottom mean-reversion fades)
-        if not mean_rev_fade_ok:
-            if is_call and ema_cross == "BEARISH":
+        # 1. Counter-5m-EMA Structure Guard (waived for verified reversals, writer-unwind squeezes, or when spot has already crossed EMA21 cleanly)
+        if not mean_rev_fade_ok and not squeeze_unwind_ok:
+            spot_above_ema21 = (
+                ema21_dist is not None
+                and float(ema21_dist) >= (2.0 * idx_scale_v)
+                and (ema9_dist is None or float(ema9_dist) >= (3.0 * idx_scale_v))
+            )
+            spot_below_ema21 = (
+                ema21_dist is not None
+                and float(ema21_dist) <= (-2.0 * idx_scale_v)
+                and (ema9_dist is None or float(ema9_dist) <= (-3.0 * idx_scale_v))
+            )
+            vrev_call_ok = (
+                ema9_dist is not None
+                and float(ema9_dist) >= (8.0 * idx_scale_v)
+                and mom_5m_signed >= (18.0 * idx_scale_v)
+                and mom_15m_signed >= (18.0 * idx_scale_v)
+                and (dcvd >= 3000 or not has_cvd)
+            )
+            vrev_put_ok = (
+                ema9_dist is not None
+                and float(ema9_dist) <= (-8.0 * idx_scale_v)
+                and mom_5m_signed <= (-18.0 * idx_scale_v)
+                and mom_15m_signed <= (-18.0 * idx_scale_v)
+                and (dcvd <= -3000 or not has_cvd)
+            )
+            if is_call and ema_cross == "BEARISH" and not spot_above_ema21 and not vrev_call_ok:
                 if not (mom_5m_signed >= (18.0 * idx_scale_v) and mom_15m_signed >= (26.0 * idx_scale_v) and (dcvd >= 3000 or not has_cvd)):
                     return "COUNTER_EMA_STRUCTURE:CALL_BELOW_EMA21"
-            if is_put and ema_cross == "BULLISH":
+            if is_put and ema_cross == "BULLISH" and not spot_below_ema21 and not vrev_put_ok:
                 if not (mom_5m_signed <= (-18.0 * idx_scale_v) and mom_15m_signed <= (-26.0 * idx_scale_v) and (dcvd <= -3000 or not has_cvd)):
                     return "COUNTER_EMA_STRUCTURE:PUT_ABOVE_EMA21"
 
@@ -2426,9 +2451,21 @@ class RiskManager:
         if isinstance(macro_emb_d, dict) and bool(macro_emb_d.get("embargo_active")):
             return str(macro_emb_d.get("reason") or "MACRO_EVENT_EMBARGO")
 
-        if is_put and bool(st.get("late_put_chase")):
+        # Server-verified NARROW_ORB_TREND_DAY signal (when ORB_AUTO_EXECUTE=false leaves execution to LLM)
+        setup_tag_raw = str(decision.get("setup") or "").upper()
+        qsig_plan = qsig.get("exit_plan") if isinstance(qsig, dict) and isinstance(qsig.get("exit_plan"), dict) else {}
+        validated_orb_llm_ok = (
+            setup_tag_raw in VALIDATED_PLAYBOOKS
+            and isinstance(qsig, dict)
+            and bool(qsig.get("validated_playbook"))
+            and str(qsig.get("playbook") or "").upper() == setup_tag_raw
+            and str(qsig.get("recommended_action") or "").upper() == act_u
+            and float(qsig_plan.get("index_stop") or 0.0) > 0
+        )
+
+        if is_put and bool(st.get("late_put_chase")) and not validated_orb_llm_ok:
             return "ANTI_LATE_CHASE:PUT_AT_EXHAUSTION"
-        if is_call and bool(st.get("late_call_chase")):
+        if is_call and bool(st.get("late_call_chase")) and not validated_orb_llm_ok:
             return "ANTI_LATE_CHASE:CALL_AT_EXHAUSTION"
 
         mom_5m_signed = float(st.get("momentum_5m_pts") or 0.0)
@@ -2506,8 +2543,8 @@ class RiskManager:
             if is_put and (mom_5m_signed > (-5.0 * idx_scale_v) or mom_15m_signed > (-15.0 * idx_scale_v)):
                 return "SNIPER_WEAK_MOMENTUM:PUT_UNCONFIRMED"
 
-        # Institutional Orderflow (1m/3m Futures CVD) confirmation when telemetry present
-        if has_cvd:
+        # Institutional Orderflow (1m/3m Futures CVD) confirmation when telemetry present (waived for freshly triggered narrow ORB breakouts)
+        if has_cvd and not validated_orb_llm_ok:
             if is_call and dcvd < 1500:
                 return "SNIPER_CVD_UNCONFIRMED:CALL_NEGATIVE_TAPE"
             if is_put and dcvd > -1500:
@@ -2614,8 +2651,8 @@ class RiskManager:
             if not strong_inside_impulse:
                 return "ORB_INSIDE_CHOP_GUARD:WAIT_RANGE_BREAK"
 
-        # Anti-Climax-Spike Chase: block chasing vertical >=55-pt 5m climax spikes (wait for pullback)
-        if abs(mom_5m_signed) >= (55.0 * idx_scale_v):
+        # Anti-Climax-Spike Chase: block chasing vertical >=55-pt 5m climax spikes (wait for pullback; waived for narrow ORB breakouts)
+        if abs(mom_5m_signed) >= (55.0 * idx_scale_v) and not validated_orb_llm_ok:
             return "SNIPER_SPIKE_CHASE:WAIT_PULLBACK"
 
         # Block option buying into Seller Pin/Wall Defense traps unless ADX >= 24 + explosive impulse or verified reversal confirms
@@ -2691,6 +2728,8 @@ class RiskManager:
         )
         if shield_veto:
             return shield_veto
+        if validated_orb_llm_ok:
+            return None
 
         return self.evaluate_extended_trend_and_flow_guards(
             is_call=is_call,
@@ -3097,7 +3136,7 @@ class RiskManager:
 
                 custom_sl = float(pos.get("custom_stop_loss") or 0.0)
                 hard_sl = round(custom_sl, 2) if custom_sl > 0 else round(max(1.0, avg_price - sl_dist), 2)
-                be_fee_pad = 6.5 if is_bank else 4.5
+                be_fee_pad = 6.5 if is_bank else 6.0
                 be_floor = round(avg_price + be_fee_pad, 2)
                 if pos.get("partial_tp_taken") and custom_sl <= 0:
                     hard_sl = max(hard_sl, be_floor)

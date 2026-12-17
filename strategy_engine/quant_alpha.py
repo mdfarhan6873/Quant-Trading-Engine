@@ -119,6 +119,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         gamma_reg = str(qi.get("gamma_regime") or "NEUTRAL_GAMMA").upper()
         pin_risk = str(qi.get("pin_risk") or "LOW").upper()
         seller_trap = str(qi.get("seller_trap_risk") or "LOW").upper()
+    brk_ovr = str(qi.get("breakout_momentum_override") or "NONE").upper() if not is_bn else "NONE"
     atm_ce_trend = str(qi.get("atm_ce_trend") or "NEUTRAL").upper() if not is_bn else "NEUTRAL"
     atm_pe_trend = str(qi.get("atm_pe_trend") or "NEUTRAL").upper() if not is_bn else "NEUTRAL"
     vol_surge_ratio = float(qi.get("strike_vol_surge_ratio") or 1.0) if not is_bn else 1.0
@@ -464,7 +465,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         rev_notes = bull_rev_reasons
     else:
         reversal_detected = "NONE"
-        reversal_score = max(bear_rev_score, bull_rev_score)
+        reversal_score = min(100, max(bear_rev_score, bull_rev_score))
         rev_notes = []
 
     # ------------------------------------------------------------------
@@ -658,39 +659,41 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         if (
             oi_unwind == "CALL_WRITERS_UNWINDING"
             and (orb_state == "ABOVE_ORB_HIGH" or dist_vwap >= 18.0 * sc)
-            and (-1.20 <= dist_ema9_atr <= 1.25)
+            and (-1.20 <= dist_ema9_atr <= 1.65)
             and 9.0 * sc <= mom5 < 52.0 * sc
             and mom15 >= 15.0 * sc
             and bull_flow_ok
             and (not has_cvd or eff_cvd >= 1800)
-            and (adx_f >= 16.5 or (not has_cvd or eff_cvd >= 5000))
+            and (adx_f >= 16.5 or brk_ovr == "CALL_BREAKOUT_ADX_WAIVED" or (not has_cvd or eff_cvd >= 5000))
             and (not in_lunch_chop or adx_f >= 21.0)
             and squeeze_0dte_ok
-            and not late_call_chase
+            and ((not late_call_chase) or (orb_state == "ABOVE_ORB_HIGH" and (not has_cvd or eff_cvd >= 4000) and dist_ema9_atr <= 1.65))
             and seller_trap in ("LOW", "NONE", "")
         ):
             playbook = "SQUEEZE_WRITER_UNWIND"
             rec_action = "ENTER_CALL"
             rec_dir = "BULLISH"
             sig_conf = 95
+            evidence.append("SQUEEZE_UNWIND_CALL")
         elif (
             oi_unwind == "PUT_WRITERS_UNWINDING"
             and (orb_state == "BELOW_ORB_LOW" or dist_vwap <= -18.0 * sc)
-            and (-1.25 <= dist_ema9_atr <= 1.20)
+            and (-1.65 <= dist_ema9_atr <= 1.20)
             and -52.0 * sc < mom5 <= -9.0 * sc
             and mom15 <= -15.0 * sc
             and bear_flow_ok
             and (not has_cvd or eff_cvd <= -1800)
-            and (adx_f >= 16.5 or (not has_cvd or eff_cvd <= -5000))
+            and (adx_f >= 16.5 or brk_ovr == "PUT_BREAKOUT_ADX_WAIVED" or (not has_cvd or eff_cvd <= -5000))
             and (not in_lunch_chop or adx_f >= 21.0)
             and squeeze_0dte_ok
-            and not late_put_chase
+            and ((not late_put_chase) or (orb_state == "BELOW_ORB_LOW" and (not has_cvd or eff_cvd <= -4000) and dist_ema9_atr >= -1.65))
             and seller_trap in ("LOW", "NONE", "")
         ):
             playbook = "SQUEEZE_WRITER_UNWIND"
             rec_action = "ENTER_PUT"
             rec_dir = "BEARISH"
             sig_conf = 95
+            evidence.append("SQUEEZE_UNWIND_PUT")
 
         # Playbook 2: Trend Pullback to Value (High R:R 5m EMA9 pullback curl -> reclaim prior 5m swing bar)
         # Keep Nifty liquidity pullbacks at [-0.45..+1.30 ATR] while clamping illiquid BankNifty spikes to <= 0.92 ATR
@@ -816,15 +819,15 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             rec_dir = "BEARISH"
             sig_conf = min(96, max(91, int(78 + abs(micro_score) * 0.20)))
 
-        # Playbook 4: VWAP Acceptance Trend Drive (requires strong ADX>=21 + EMA cross + clean ORB/broad confirmation)
+        # Playbook 4: VWAP Acceptance Trend Drive (requires ADX>=21 or verified breakout ADX waiver + EMA cross + clean ORB/broad confirmation)
         elif (
             not in_initial_balance
-            and adx_f >= 21.0
+            and (adx_f >= 21.0 or brk_ovr == "CALL_BREAKOUT_ADX_WAIVED" or (not in_lunch_chop and adx_f >= 19.5 and mom15 >= 35.0 * sc))
             and micro_bias == "BULLISH"
             and micro_alignment_pct >= 78.0
             and micro_score >= 54.0
             and ema_cross == "BULLISH" and mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH")
-            and 10.0 * sc <= dist_vwap <= 70.0 * sc
+            and 10.0 * sc <= dist_vwap <= (125.0 * sc if (brk_ovr == "CALL_BREAKOUT_ADX_WAIVED" or (not late_call_chase and dist_ema9_atr <= 1.65)) else 70.0 * sc)
             and ema9 is not None and ema9_dist_f >= 3.0 * sc
             and 10.0 * sc <= mom5 < 42.0 * sc
             and mom15 >= 22.0 * sc
@@ -841,14 +844,16 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             rec_action = "ENTER_CALL"
             rec_dir = "BULLISH"
             sig_conf = min(95, max(91, int(78 + micro_score * 0.20)))
+            if brk_ovr == "CALL_BREAKOUT_ADX_WAIVED":
+                evidence.append(brk_ovr)
         elif (
             not in_initial_balance
-            and adx_f >= 21.0
+            and (adx_f >= 21.0 or brk_ovr == "PUT_BREAKOUT_ADX_WAIVED" or (not in_lunch_chop and adx_f >= 19.5 and mom15 <= -35.0 * sc))
             and micro_bias == "BEARISH"
             and micro_alignment_pct >= 78.0
             and micro_score <= -54.0
             and ema_cross == "BEARISH" and mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH")
-            and -70.0 * sc <= dist_vwap <= -10.0 * sc
+            and -(125.0 * sc if (brk_ovr == "PUT_BREAKOUT_ADX_WAIVED" or (not late_put_chase and dist_ema9_atr >= -1.65)) else 70.0 * sc) <= dist_vwap <= -10.0 * sc
             and ema9 is not None and ema9_dist_f <= -3.0 * sc
             and -42.0 * sc < mom5 <= -10.0 * sc
             and mom15 <= -22.0 * sc
@@ -865,6 +870,8 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             rec_action = "ENTER_PUT"
             rec_dir = "BEARISH"
             sig_conf = min(95, max(91, int(78 + abs(micro_score) * 0.20)))
+            if brk_ovr == "PUT_BREAKOUT_ADX_WAIVED":
+                evidence.append(brk_ovr)
 
     # Validated playbooks keep their tested rule unchanged; bonuses and VIX vetoes apply to the rest
     if not validated_playbook:
