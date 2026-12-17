@@ -5,6 +5,7 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytz
 
 from core.config import settings
@@ -440,6 +441,120 @@ class TestDec17Regressions(unittest.TestCase):
             self.assertIn("late_call_chase==false", rule)
         finally:
             settings.AI_EXIT_ENABLED = prev_ai_exit
+
+    def test_tokenrouter_dual_deepseek_and_freemodel_grok_failover(self):
+        async def _run():
+            lc = LLMClient()
+            lc.tokenrouter_keys = ["tr-k1", "tr-k2"]
+            lc.tokenrouter_key = "tr-k1"
+            lc.tokenrouter_model = "deepseek/deepseek-v4.1-flash-1017-free"
+            lc.tokenrouter_fallback_model = "deepseek/deepseek-v4.1-flash-1214-free"
+            lc.freemodel_key = "fm-paid-key"
+            lc.freemodel_model = "deepseek-v4.1-flash-1017"
+            lc.freemodel_fallback_models = ["grok-4.7", "grok-4.5"]
+            lc.groq_key = ""
+            lc.gemini_key = ""
+            lc.openrouter_key = ""
+            lc.cerebras_key = ""
+            lc.anthropic_key = ""
+            lc.ollama_base_url = ""
+
+            seen_requests = []
+            scenario = {"mode": "tr_1017_model_429"}
+
+            def _handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                auth = request.headers.get("authorization", "")
+                key = auth.replace("Bearer ", "")
+                model = body.get("model")
+                host = request.url.host
+                seen_requests.append((host, key, model, body))
+
+                mode = scenario["mode"]
+                if host == "api.tokenrouter.com":
+                    if mode == "tr_1017_model_429" and model == "deepseek/deepseek-v4.1-flash-1017-free":
+                        return httpx.Response(429, json={"error": {"message": "free model capacity reached"}}, headers={"Retry-After": "60"})
+                    if mode == "tr_1017_timeout":
+                        if model == "deepseek/deepseek-v4.1-flash-1017-free":
+                            raise httpx.ReadTimeout("slow model", request=request)
+                        return httpx.Response(
+                            200,
+                            json={"choices": [{"message": {"content": json.dumps({"action": "OBSERVE", "direction": "NEUTRAL", "setup": "TR_FB_OK", "confidence": 65, "reason": "1214-free ok"})}}]},
+                        )
+                    if mode == "tr_all_down_use_fm_grok":
+                        return httpx.Response(503, text="upstream overloaded")
+                    return httpx.Response(
+                        200,
+                        json={"choices": [{"message": {"content": json.dumps({"action": "OBSERVE", "direction": "NEUTRAL", "setup": "TR_FB_429_OK", "confidence": 66, "reason": "1214-free rescued 429"})}}]},
+                    )
+
+                # FreeModel host (freemodel.in)
+                if model == "deepseek-v4.1-flash-1017":
+                    return httpx.Response(503, text="deepseek busy on freemodel")
+                if model == "grok-4.7":
+                    if "response_format" in body:
+                        # Ensure HTTP 422 response_format stripping retries cleanly on grok-4.7
+                        return httpx.Response(422, text="Unsupported parameter: response_format")
+                    return httpx.Response(
+                        200,
+                        json={"choices": [{"message": {"content": json.dumps({"action": "OBSERVE", "direction": "NEUTRAL", "setup": "FM_GROK_OK", "confidence": 70, "reason": "grok-4.7 backup ok"})}}]},
+                    )
+                return httpx.Response(500, text="unexpected model")
+
+            lc._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+            try:
+                # 1) Model-level 429 on 1017-free across both keys -> shifts to free 1214-free without hitting FreeModel
+                r1 = await lc._call_tokenrouter("sys", "usr")
+                self.assertEqual(r1["setup"], "TR_FB_429_OK")
+                self.assertEqual([(h, k, m) for h, k, m, _ in seen_requests], [
+                    ("api.tokenrouter.com", "tr-k1", "deepseek/deepseek-v4.1-flash-1017-free"),
+                    ("api.tokenrouter.com", "tr-k2", "deepseek/deepseek-v4.1-flash-1017-free"),
+                    ("api.tokenrouter.com", "tr-k1", "deepseek/deepseek-v4.1-flash-1214-free"),
+                ])
+                # 1017-free is now on model cooldown, so next cycle goes straight to 1214-free in 1 request!
+                seen_requests.clear()
+                r1b = await lc._call_tokenrouter("sys", "usr")
+                self.assertEqual(r1b["setup"], "TR_FB_429_OK")
+                self.assertEqual([(h, m) for h, _, m, _ in seen_requests], [
+                    ("api.tokenrouter.com", "deepseek/deepseek-v4.1-flash-1214-free"),
+                ])
+
+                # 2) ReadTimeout on 1017-free shifts immediately to 1214-free on same active key (no duplicate timeout on k2)
+                lc._tokenrouter_model_cooldowns.clear()
+                seen_requests.clear()
+                scenario["mode"] = "tr_1017_timeout"
+                r2 = await lc._call_tokenrouter("sys", "usr")
+                self.assertEqual(r2["setup"], "TR_FB_OK")
+                self.assertEqual([(h, k, m) for h, k, m, _ in seen_requests], [
+                    ("api.tokenrouter.com", "tr-k1", "deepseek/deepseek-v4.1-flash-1017-free"),
+                    ("api.tokenrouter.com", "tr-k1", "deepseek/deepseek-v4.1-flash-1214-free"),
+                ])
+                # Assert thinking=disabled WAS sent for DeepSeek TokenRouter
+                self.assertEqual(seen_requests[1][3].get("thinking"), {"type": "disabled"})
+
+                # 3) All TokenRouter models fail 503 -> get_decision fails over to FreeModel (deepseek 503 -> grok-4.7 200)
+                lc._tokenrouter_model_cooldowns.clear()
+                lc._rate_limit_until.clear()
+                seen_requests.clear()
+                scenario["mode"] = "tr_all_down_use_fm_grok"
+                payload = json.dumps({"part_b_current_market_state": {}})
+                dec = await lc.get_decision("sys", payload, session_ctx=_open_ctx(10, 30), has_open_position=False)
+                self.assertIsNotNone(dec)
+                self.assertEqual(dec["provider"], "freemodel")
+                self.assertEqual(lc.provider_status["freemodel"]["model"], "grok-4.7")
+                fm_reqs = [req for req in seen_requests if req[0] == "freemodel.in"]
+                # deepseek-v4.1-flash-1017 receives thinking=disabled; grok-4.7 does NOT receive thinking and retries 422
+                self.assertEqual(fm_reqs[0][2], "deepseek-v4.1-flash-1017")
+                self.assertEqual(fm_reqs[0][3].get("thinking"), {"type": "disabled"})
+                self.assertEqual(fm_reqs[1][2], "grok-4.7")
+                self.assertNotIn("thinking", fm_reqs[1][3])
+                self.assertEqual(fm_reqs[1][3].get("max_tokens"), 3200)
+                self.assertEqual(fm_reqs[2][2], "grok-4.7")
+                self.assertNotIn("response_format", fm_reqs[2][3])
+            finally:
+                await lc.shutdown()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

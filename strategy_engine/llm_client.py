@@ -44,8 +44,10 @@ class LLMClient:
             or "deepseek/deepseek-v4.1-flash-1017-free"
         ).strip()
         self.tokenrouter_fallback_model = (
-            getattr(settings, "TOKENROUTER_FALLBACK_MODEL", "") or ""
+            getattr(settings, "TOKENROUTER_FALLBACK_MODEL", "deepseek/deepseek-v4.1-flash-1214-free")
+            or ""
         ).strip()
+        self._tokenrouter_model_cooldowns: Dict[str, float] = {}
         self.freemodel_key = (getattr(settings, "FREEMODEL_API_KEY", "") or "").strip()
         self.freemodel_base_url = (
             getattr(settings, "FREEMODEL_BASE_URL", "https://freemodel.in/v1") or "https://freemodel.in/v1"
@@ -54,12 +56,14 @@ class LLMClient:
             getattr(settings, "FREEMODEL_MODEL", "deepseek-v4.1-flash-1017") or "deepseek-v4.1-flash-1017"
         ).strip()
         raw_fm_fallbacks = (
-            getattr(settings, "FREEMODEL_FALLBACK_MODELS", "deepseek-v4-pro,kimi-k3,claude-haiku-5.5,glm-5.3-flash")
+            getattr(
+                settings,
+                "FREEMODEL_FALLBACK_MODELS",
+                "grok-4.7,grok-4.5,deepseek-v4-pro,kimi-k3,glm-5.3-flash",
+            )
             or ""
         )
-        self.freemodel_fallback_models: List[str] = [
-            m.strip() for m in str(raw_fm_fallbacks).split(",") if m.strip() and m.strip() != self.freemodel_model
-        ]
+        self.freemodel_fallback_models: List[str] = self._parse_model_list(raw_fm_fallbacks, self.freemodel_model)
         self._freemodel_model_cooldowns: Dict[str, float] = {}
         self.gemini_key = (settings.GEMINI_API_KEY or "").strip()
         self.anthropic_key = (settings.ANTHROPIC_API_KEY or "").strip()
@@ -73,6 +77,24 @@ class LLMClient:
         self._client: Optional[httpx.AsyncClient] = None
         self._rate_limit_until: Dict[str, float] = {}
         self.provider_status: Dict[str, Dict[str, Any]] = self._init_provider_status()
+
+    @staticmethod
+    def _parse_model_list(raw_models: Any, primary_model: str = "") -> List[str]:
+        """Parses comma-separated fallback model names while deduplicating against the primary model."""
+        models: List[str] = []
+        for item in str(raw_models or "").split(","):
+            name = item.strip()
+            if name and name != primary_model and name not in models:
+                models.append(name)
+        return models
+
+    def _get_tokenrouter_models(self) -> List[str]:
+        """Returns ordered, deduplicated primary + fallback TokenRouter models."""
+        primary = (self.tokenrouter_model or "").strip() or "deepseek/deepseek-v4.1-flash-1017-free"
+        models = [primary]
+        for fb in self._parse_model_list(self.tokenrouter_fallback_model, primary):
+            models.append(fb)
+        return models
 
     @staticmethod
     def _collect_tokenrouter_keys() -> List[str]:
@@ -824,25 +846,36 @@ class LLMClient:
             return None
 
         url = f"{self.tokenrouter_base_url}/chat/completions"
-        models = [self.tokenrouter_model]
-        if self.tokenrouter_fallback_model and self.tokenrouter_fallback_model not in models:
-            models.append(self.tokenrouter_fallback_model)
+        models = self._get_tokenrouter_models()
 
         now_ts = time.time()
         n_keys = len(keys)
         slot_order = [(self._tokenrouter_active_slot + offset) % n_keys for offset in range(n_keys)]
-        active_slots = [idx for idx in slot_order if now_ts >= float(self._tokenrouter_key_cooldowns.get(idx, 0.0) or 0.0)]
-        if not active_slots:
-            active_slots = slot_order
+        active_models = [m for m in models if now_ts >= float(self._tokenrouter_model_cooldowns.get(m, 0.0) or 0.0)]
+        if not active_models:
+            active_models = list(models)
 
         all_rate_limited = True
         earliest_resume = float("inf")
-        provider_outage = False
+        auth_failed_slots: set[int] = set()
+        key_429_hits: Dict[int, float] = {}
 
-        for slot_idx in active_slots:
-            api_key = keys[slot_idx]
-            slot_outage = False
-            for model_name in models:
+        for m_idx, model_name in enumerate(active_models):
+            check_ts = time.time()
+            candidate_slots = [
+                idx
+                for idx in slot_order
+                if idx not in auth_failed_slots
+                and check_ts >= float(self._tokenrouter_key_cooldowns.get(idx, 0.0) or 0.0)
+            ]
+            if not candidate_slots:
+                candidate_slots = [idx for idx in slot_order if idx not in auth_failed_slots]
+            if not candidate_slots:
+                break
+
+            slots_429_on_model: List[tuple[int, float]] = []
+            for s_pos, slot_idx in enumerate(candidate_slots):
+                api_key = keys[slot_idx]
                 self.provider_status["tokenrouter"]["model"] = model_name
                 self.provider_status["tokenrouter"]["active_key_slot"] = f"{slot_idx + 1}/{n_keys}"
                 res = await self._call_openai_compatible(
@@ -855,7 +888,15 @@ class LLMClient:
                     defer_error_status=True,
                 )
                 if isinstance(res, dict):
+                    now_ok = time.time()
+                    for bad_slot, wait_s in slots_429_on_model:
+                        self._tokenrouter_key_cooldowns[bad_slot] = now_ok + wait_s
+                    self._tokenrouter_key_cooldowns.pop(slot_idx, None)
                     self._tokenrouter_active_slot = slot_idx
+                    if m_idx > 0:
+                        logger.info(
+                            f"TOKENROUTER failover model {model_name} succeeded (key#{slot_idx + 1}/{n_keys})."
+                        )
                     return res
 
                 meta = self._last_http_meta.get("tokenrouter") or {}
@@ -863,36 +904,54 @@ class LLMClient:
                 if code == 429:
                     wait_sec = float(meta.get("wait_sec") or 90.0)
                     cd_until = time.time() + wait_sec
-                    self._tokenrouter_key_cooldowns[slot_idx] = cd_until
+                    slots_429_on_model.append((slot_idx, wait_sec))
+                    key_429_hits[slot_idx] = max(key_429_hits.get(slot_idx, 0.0), wait_sec)
                     earliest_resume = min(earliest_resume, cd_until)
-                    if n_keys > 1 and slot_idx != active_slots[-1]:
+                    if s_pos < len(candidate_slots) - 1:
                         logger.warning(
-                            f"TOKENROUTER key#{slot_idx + 1}/{n_keys} rate/limit reached (429): automatically shifting to next backup key..."
+                            f"TOKENROUTER key#{slot_idx + 1}/{n_keys} rate/limit reached (429) on {model_name}: automatically shifting to next backup key..."
                         )
-                    break  # Move immediately to next backup key for this cycle
+                    continue
                 elif code in (401, 403):
                     all_rate_limited = False
                     cd_until = time.time() + 300.0
                     self._tokenrouter_key_cooldowns[slot_idx] = cd_until
+                    auth_failed_slots.add(slot_idx)
                     earliest_resume = min(earliest_resume, cd_until)
                     logger.warning(
                         f"TOKENROUTER key#{slot_idx + 1}/{n_keys} auth rejected ({code}): shifting to next backup key..."
                     )
-                    break
+                    continue
                 else:
+                    # Model/worker outage (ReadTimeout/5xx/404/parse): cool this model and pivot immediately to fallback model
                     all_rate_limited = False
+                    model_cd = 300.0 if code in (400, 404) else 120.0
+                    self._tokenrouter_model_cooldowns[model_name] = time.time() + model_cd
                     earliest_resume = min(earliest_resume, time.time() + 60.0)
-                    if code in (0, 500, 502, 503, 504):
-                        slot_outage = True
-            if slot_outage:
-                provider_outage = True
-                break  # Server/worker outage (5xx/timeout) affects all keys; fail over to FreeModel immediately
+                    if m_idx < len(active_models) - 1:
+                        err_lbl = code or meta.get("err_txt") or "ERR"
+                        logger.warning(
+                            f"TOKENROUTER model {model_name} unavailable ({err_lbl}): shifting to failover model {active_models[m_idx + 1]}..."
+                        )
+                    break
 
-        # All available keys exhausted or failed this cycle -> apply cooldown cleanly so FreeModel/backup activates
-        if all_rate_limited and n_keys > 0 and not provider_outage:
-            cd_target = earliest_resume if earliest_resume < float("inf") else (time.time() + 90.0)
-            wait_secs = max(15.0, cd_target - time.time())
-            self._rate_limit_until["tokenrouter"] = time.time() + wait_secs
+            if slots_429_on_model and len(slots_429_on_model) >= len(candidate_slots):
+                model_wait = max(w for _, w in slots_429_on_model)
+                self._tokenrouter_model_cooldowns[model_name] = time.time() + model_wait
+                if m_idx < len(active_models) - 1:
+                    logger.warning(
+                        f"TOKENROUTER model {model_name} rate-limited (429) across active keys: shifting to failover model {active_models[m_idx + 1]}..."
+                    )
+
+        # All available keys/models exhausted or failed this cycle -> apply cooldown cleanly so FreeModel/backup activates
+        if all_rate_limited and n_keys > 0:
+            now_rl = time.time()
+            for slot_idx, wait_s in key_429_hits.items():
+                self._tokenrouter_key_cooldowns[slot_idx] = now_rl + wait_s
+            self._tokenrouter_model_cooldowns.clear()
+            cd_target = earliest_resume if earliest_resume < float("inf") else (now_rl + 90.0)
+            wait_secs = max(15.0, cd_target - now_rl)
+            self._rate_limit_until["tokenrouter"] = now_rl + wait_secs
             self.provider_status["tokenrouter"].update({
                 "status": "RATE_LIMITED",
                 "last_error": f"HTTP 429 rate/token limit reached across all {n_keys} TokenRouter keys (cooling down {int(wait_secs)}s)",
@@ -1006,10 +1065,14 @@ class LLMClient:
         if extra_headers:
             headers.update(extra_headers)
 
+        model_lower = str(model or "").lower()
+        supports_thinking_toggle = provider_name in ("tokenrouter", "freemodel") and (
+            "deepseek" in model_lower or "glm" in model_lower
+        )
         base_payload: Dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 2400,
+            "max_tokens": 2400 if supports_thinking_toggle or provider_name in ("tokenrouter", "groq", "cerebras") else 3200,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -1019,25 +1082,36 @@ class LLMClient:
             **base_payload,
             "response_format": {"type": "json_object"},
         }
-        if provider_name in ("tokenrouter", "freemodel"):
-            # Disable extended <think> chains on DeepSeek V4.1 Flash for fast latency & zero wasted reasoning tokens
+        if supports_thinking_toggle:
+            # Disable extended <think> chains on DeepSeek / GLM models for fast latency & zero wasted reasoning tokens
             payload["thinking"] = {"type": "disabled"}
+
+        post_kwargs: Dict[str, Any] = {"headers": headers, "json": payload}
+        if provider_name == "tokenrouter":
+            # Prevent a stalled free self-hosted worker from burning the 45s timeout before failing over
+            post_kwargs["timeout"] = 20.0
 
         t0 = time.time()
         try:
-            response = await self.client.post(url, headers=headers, json=payload)
-            if response.status_code == 400:
+            response = await self.client.post(url, **post_kwargs)
+            if response.status_code in (400, 422):
                 err_lower = response.text.lower()
                 fallback_payload = dict(payload)
                 changed = False
-                if "thinking" in err_lower or "reasoning" in err_lower or "unknown" in err_lower or "unrecognized" in err_lower:
+                if "thinking" in fallback_payload and any(
+                    tok in err_lower
+                    for tok in ("thinking", "reasoning", "unknown", "unrecognized", "unsupported", "extra", "invalid", "not permitted")
+                ):
                     fallback_payload.pop("thinking", None)
                     changed = True
-                if "response_format" in err_lower:
+                if "response_format" in fallback_payload and (
+                    "response_format" in err_lower or (response.status_code == 400 and not changed and "json" in err_lower)
+                ):
                     fallback_payload.pop("response_format", None)
                     changed = True
                 if changed:
-                    response = await self.client.post(url, headers=headers, json=fallback_payload)
+                    fallback_kwargs = dict(post_kwargs, json=fallback_payload)
+                    response = await self.client.post(url, **fallback_kwargs)
 
             latency_ms = round((time.time() - t0) * 1000, 1)
             rem_tok_raw = response.headers.get("x-ratelimit-remaining-tokens")

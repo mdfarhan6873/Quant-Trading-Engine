@@ -44,11 +44,14 @@ class Config:
     TOKENROUTER_API_KEYS = os.getenv("TOKENROUTER_API_KEYS", "")
     TOKENROUTER_BASE_URL = os.getenv("TOKENROUTER_BASE_URL", "https://api.tokenrouter.com/v1")
     TOKENROUTER_MODEL = os.getenv("TOKENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017-free")
-    TOKENROUTER_FALLBACK_MODEL = os.getenv("TOKENROUTER_FALLBACK_MODEL", "")
+    TOKENROUTER_FALLBACK_MODEL = os.getenv("TOKENROUTER_FALLBACK_MODEL", "deepseek/deepseek-v4.1-flash-1214-free")
     FREEMODEL_API_KEY = os.getenv("FREEMODEL_API_KEY", "")
     FREEMODEL_BASE_URL = os.getenv("FREEMODEL_BASE_URL", "https://freemodel.in/v1")
     FREEMODEL_MODEL = os.getenv("FREEMODEL_MODEL", "deepseek-v4.1-flash-1017")
-    FREEMODEL_FALLBACK_MODELS = os.getenv("FREEMODEL_FALLBACK_MODELS", "deepseek-v4-pro,kimi-k3,claude-haiku-5.5,glm-5.3-flash")
+    FREEMODEL_FALLBACK_MODELS = os.getenv(
+        "FREEMODEL_FALLBACK_MODELS",
+        "grok-4.7,grok-4.5,deepseek-v4-pro,kimi-k3,glm-5.3-flash",
+    )
     ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
     GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
