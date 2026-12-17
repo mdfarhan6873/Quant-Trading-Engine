@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import json
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -9,8 +10,10 @@ import pytz
 from core.config import settings
 from core.redis_client import redis_db
 from strategy_engine.brain import StrategyBrain
+from strategy_engine.llm_client import LLMClient
 from strategy_engine.quant_alpha import evaluate_quant_alpha
 from strategy_engine.risk_manager import RiskManager
+from strategy_engine.state_builder import StateBuilder, build_ai_trading_policy
 
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -105,6 +108,59 @@ def _base_dec17_state(*, hour: int = 10, minute: int = 49, spot: float = 25614.3
         },
         "macro_embargo": {"embargo_active": False},
     }
+
+
+def _attach_nifty_chain(state: dict, spot: float) -> dict:
+    chain = {}
+    atm_base = int(round(spot / 50.0) * 50)
+    for strike in (atm_base - 150, atm_base - 100, atm_base - 50, atm_base, atm_base + 50):
+        ce_ltp = round(max(35.0, spot - strike + 90.0), 2)
+        pe_ltp = round(max(35.0, strike - spot + 90.0), 2)
+        ce_delta = 0.72 if strike <= atm_base - 100 else (0.58 if strike <= atm_base else 0.45)
+        pe_delta = -0.28 if strike <= atm_base - 100 else (-0.42 if strike <= atm_base else -0.58)
+        chain[f"{strike}CE"] = {
+            "ltp": ce_ltp, "bid": ce_ltp - 0.5, "ask": ce_ltp + 0.5,
+            "delta": ce_delta, "oi": 2000000, "volume": 500000,
+        }
+        chain[f"{strike}PE"] = {
+            "ltp": pe_ltp, "bid": pe_ltp - 0.5, "ask": pe_ltp + 0.5,
+            "delta": pe_delta, "oi": 2000000, "volume": 500000,
+        }
+    state.setdefault("options_data", {}).setdefault("chain", {})["NIFTY"] = chain
+    return state
+
+
+async def _eval_through_fasttrack_and_risk(state: dict, *, expected_playbook: str, expected_action: str = "ENTER_CALL"):
+    spot = float(state["indices"]["NIFTY50"]["ltp"])
+    _attach_nifty_chain(state, spot)
+    qa = evaluate_quant_alpha(state, "NIFTY50")
+    assert qa["playbook"] == expected_playbook, f"Expected playbook {expected_playbook}, got {qa}"
+    assert qa["recommended_action"] == expected_action, f"Expected action {expected_action}, got {qa}"
+    state["quant_signal"] = qa
+    factor_audit = {
+        "summary_metrics": {
+            "available_count": 32,
+            "critical_failures": 0,
+            "net_alignment_pct": 82.0,
+            "quant_conviction_score": 94.0,
+            "dominant_bias": "BULLISH" if expected_action == "ENTER_CALL" else "BEARISH",
+            "active_playbook": qa["playbook"],
+            "recommended_action": qa["recommended_action"],
+        }
+    }
+    sb = StrategyBrain(mode="PAPER")
+    dec = sb._build_quant_fasttrack_decision(state, state["session_context"], factor_audit, avail_capital=50000.0)
+    assert dec is not None and dec["action"] == expected_action, f"Fast-track failed to build {expected_action}: {dec}"
+    await redis_db.set_json("LTP:INDEX:INDIAVIX", state["indices"]["INDIAVIX"])
+    rm = RiskManager(mode="PAPER")
+    rm.enforce_market_hours = True
+    dec["_short_term"] = state["indices"]["NIFTY50"]["short_term"]
+    dec["_quant_intel"] = state["quant_intel"]
+    dec["_orderflow"] = state["orderflow"]
+    dec["_session_ctx"] = state["session_context"]
+    dec["_quant_signal"] = qa
+    veto = await rm._check_anti_late_chase(dec["action"], dec["symbol"], dec)
+    return qa, dec, veto
 
 
 class TestDec17Regressions(unittest.TestCase):
@@ -282,6 +338,108 @@ class TestDec17Regressions(unittest.TestCase):
         self.assertEqual(decision["lots"], 0)
         self.assertEqual(decision["symbol"], "")
         self.assertEqual(decision["confidence"], 92)
+
+    def test_end_to_end_quant_alpha_brain_risk_manager_synchronization(self):
+        async def _run():
+            prev_auto = settings.ORB_AUTO_EXECUTE
+            prev_ft = settings.QUANT_FASTTRACK_ENABLED
+            settings.ORB_AUTO_EXECUTE = False
+            settings.QUANT_FASTTRACK_ENABLED = True
+            try:
+                # 1) Dec 17 10:49:29 SQUEEZE_WRITER_UNWIND with late_call_chase=True must pass all 3 layers
+                st_1049 = _base_dec17_state(
+                    hour=10, minute=49, spot=25614.35, vwap=25523.2,
+                    st_extra={"late_call_chase": True, "atr_5m_pts": 34.4, "dist_from_ema9_atr": 1.34, "bounce_from_day_low_pts": 158.45},
+                    qi_extra={"oi_unwind_signal": "CALL_WRITERS_UNWINDING", "ce_oi_shift_15m": -2310000},
+                    of_extra={"delta_nifty_cvd_1m": 31454, "delta_nifty_cvd_3m": 54000},
+                )
+                _, dec_1049, veto_1049 = await _eval_through_fasttrack_and_risk(st_1049, expected_playbook="SQUEEZE_WRITER_UNWIND")
+                self.assertIsNone(veto_1049, f"10:49 SQUEEZE_WRITER_UNWIND blocked: {veto_1049}")
+                self.assertEqual(dec_1049["setup"], "SQUEEZE_WRITER_UNWIND")
+
+                # 2) Dec 17 14:15:14 CALL_BREAKOUT_ADX_WAIVED -> VWAP_ACCEPTANCE_TREND_DRIVE must pass all 3 layers
+                st_1415 = _base_dec17_state(
+                    hour=14, minute=15, spot=25657.50, vwap=25547.5,
+                    st_extra={
+                        "ema9_5m": 25632.68, "ema21_5m": 25624.06, "ema9_dist_pts": 24.82, "ema21_dist_pts": 33.44,
+                        "adx14_5m": 13.0, "dist_from_ema9_atr": 1.03, "momentum_5m_pts": 37.45, "momentum_15m_pts": 56.7,
+                        "late_call_chase": False, "rsi14_5m": 61.2, "rsi_divergence": "NONE",
+                    },
+                    qi_extra={"oi_unwind_signal": "NONE", "breakout_momentum_override": "CALL_BREAKOUT_ADX_WAIVED"},
+                    of_extra={"delta_nifty_cvd_1m": 4325, "delta_nifty_cvd_3m": 10890},
+                )
+                _, dec_1415, veto_1415 = await _eval_through_fasttrack_and_risk(st_1415, expected_playbook="VWAP_ACCEPTANCE_TREND_DRIVE")
+                self.assertIsNone(veto_1415, f"14:15 VWAP_ACCEPTANCE_TREND_DRIVE blocked: {veto_1415}")
+
+                # 3) 17.5 ADX (eff_cvd=2500, late_call_chase=False) SQUEEZE_WRITER_UNWIND must pass LOW_TREND_ADX:CHOP_GUARD
+                st_sqz_low_adx = _base_dec17_state(
+                    hour=10, minute=35, spot=25614.35, vwap=25523.2,
+                    st_extra={"adx14_5m": 17.5, "late_call_chase": False, "atr_5m_pts": 34.4, "dist_from_ema9_atr": 1.15},
+                    qi_extra={"oi_unwind_signal": "CALL_WRITERS_UNWINDING", "ce_oi_shift_15m": -1500000},
+                    of_extra={"delta_nifty_cvd_1m": 2500, "delta_nifty_cvd_3m": 5000},
+                )
+                _, _, veto_sqz_low_adx = await _eval_through_fasttrack_and_risk(st_sqz_low_adx, expected_playbook="SQUEEZE_WRITER_UNWIND")
+                self.assertIsNone(veto_sqz_low_adx, f"17.5 ADX SQUEEZE_WRITER_UNWIND blocked: {veto_sqz_low_adx}")
+
+                # 4) 19.6 ADX (mom15=36.0, brk_ovr=NONE) VWAP_ACCEPTANCE_TREND_DRIVE must pass LOW_TREND_ADX:CHOP_GUARD
+                st_vwap_196 = _base_dec17_state(
+                    hour=14, minute=10, spot=25635.0, vwap=25545.0,
+                    st_extra={
+                        "ema9_5m": 25615.0, "ema21_5m": 25602.0, "ema9_dist_pts": 20.0, "ema21_dist_pts": 33.0,
+                        "adx14_5m": 19.6, "dist_from_ema9_atr": 0.90, "momentum_5m_pts": 24.0, "momentum_15m_pts": 36.0,
+                        "late_call_chase": False, "rsi14_5m": 60.5,
+                    },
+                    qi_extra={"oi_unwind_signal": "NONE", "breakout_momentum_override": "NONE"},
+                    of_extra={"delta_nifty_cvd_1m": 3000, "delta_nifty_cvd_3m": 6000},
+                )
+                _, _, veto_vwap_196 = await _eval_through_fasttrack_and_risk(st_vwap_196, expected_playbook="VWAP_ACCEPTANCE_TREND_DRIVE")
+                self.assertIsNone(veto_vwap_196, f"19.6 ADX VWAP_ACCEPTANCE_TREND_DRIVE blocked: {veto_vwap_196}")
+
+                # 5) Negative control: plain late_call_chase=True without writer unwind must still be blocked
+                rm = RiskManager(mode="PAPER")
+                rm.enforce_market_hours = True
+                plain_late = {
+                    "action": "ENTER_CALL", "direction": "BULLISH", "symbol": "OPT:NIFTY:25500CE",
+                    "setup": "TREND_PULLBACK_TO_VALUE", "confidence": 94, "entry_confidence": 94, "lots": 1,
+                    "_session_ctx": _open_ctx(11, 30),
+                    "_short_term": {
+                        "late_call_chase": True, "orb_state": "ABOVE_ORB_HIGH", "ema_cross_5m": "BULLISH",
+                        "momentum_5m_pts": 22.0, "momentum_15m_pts": 32.0, "adx14_5m": 28.0, "dist_from_ema9_atr": 1.2,
+                    },
+                    "_quant_intel": {"oi_unwind_signal": "NONE", "seller_trap_risk": "LOW", "gamma_regime": "SHORT_GAMMA_ACCELERATOR"},
+                    "_orderflow": {"delta_nifty_cvd_1m": 6000},
+                }
+                plain_veto = await rm._check_anti_late_chase("ENTER_CALL", "OPT:NIFTY:25500CE", plain_late)
+                self.assertEqual(plain_veto, "ANTI_LATE_CHASE:CALL_AT_EXHAUSTION")
+            finally:
+                settings.ORB_AUTO_EXECUTE = prev_auto
+                settings.QUANT_FASTTRACK_ENABLED = prev_ft
+
+        asyncio.run(_run())
+
+    def test_ai_exit_policy_and_prompt_rule_synchronization(self):
+        prev_ai_exit = settings.AI_EXIT_ENABLED
+        settings.AI_EXIT_ENABLED = False
+        try:
+            policy = build_ai_trading_policy("PAPER")
+            self.assertFalse(policy["ai_exit_enabled"])
+
+            client = LLMClient()
+            exit_dec = {
+                "action": "EXIT", "direction": "BULLISH", "symbol": "OPT:NIFTY:25500CE",
+                "setup": "THESIS_DECAY", "confidence": 72, "direction_confidence": 72,
+                "setup_confidence": 72, "entry_confidence": 0, "lots": 1, "reason": "test exit",
+            }
+            enforced = client._enforce_contract1(exit_dec, has_open_position=True, position_age_seconds=120.0)
+            self.assertEqual(enforced["action"], "HOLD")
+            self.assertIn("AI_EXIT_DISABLED:SYSTEM_SL_TP_ACTIVE", enforced["risk_controls"]["block_reasons"])
+
+            payload = json.loads(StateBuilder().build_tripartite_llm_payload(_base_dec17_state()))
+            rule = payload["part_d_cognitive_instructions"]["anti_late_chase_rule"]
+            self.assertIn("SQUEEZE_WRITER_UNWIND", rule)
+            self.assertIn("late_call_chase==false", rule)
+        finally:
+            settings.AI_EXIT_ENABLED = prev_ai_exit
 
 
 if __name__ == "__main__":

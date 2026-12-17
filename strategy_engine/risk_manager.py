@@ -2463,11 +2463,6 @@ class RiskManager:
             and float(qsig_plan.get("index_stop") or 0.0) > 0
         )
 
-        if is_put and bool(st.get("late_put_chase")) and not validated_orb_llm_ok:
-            return "ANTI_LATE_CHASE:PUT_AT_EXHAUSTION"
-        if is_call and bool(st.get("late_call_chase")) and not validated_orb_llm_ok:
-            return "ANTI_LATE_CHASE:CALL_AT_EXHAUSTION"
-
         mom_5m_signed = float(st.get("momentum_5m_pts") or 0.0)
         mom_15m_signed = float(st.get("momentum_15m_pts") or 0.0)
         mom_5m = abs(mom_5m_signed)
@@ -2493,7 +2488,7 @@ class RiskManager:
         dcvd = int(round(0.55 * dcvd_1m + 0.45 * (float(dcvd_3m) / 3.0))) if dcvd_3m is not None else dcvd_1m
 
         # Pre-evaluate verified Squeeze & Reversal-Fade flags BEFORE day-anchored scorecard/ORB/EMA gates
-        # so confirmed top/bottom reversals are NEVER dead-code-blocked by stale morning bias!
+        # so confirmed top/bottom reversals & writer-unwind breakouts are NEVER dead-code-blocked!
         squeeze_unwind_ok = self.is_verified_squeeze_breakout(
             is_call=is_call,
             is_put=is_put,
@@ -2508,6 +2503,44 @@ class RiskManager:
             total_eval=total_eval,
             idx_scale_v=idx_scale_v,
         )
+        oi_unwind_chk = str((qi_opt or {}).get("oi_unwind_signal") or "").upper()
+        seller_trap_chk = str((qi_opt or {}).get("seller_trap_risk") or "LOW").upper()
+        atr_st_chk = max(8.0 * idx_scale_v, float(st.get("atr_5m_pts") or (20.0 * idx_scale_v)))
+        dist_e9_atr_chk = st.get("dist_from_ema9_atr")
+        if dist_e9_atr_chk is None and st.get("ema9_dist_pts") is not None:
+            dist_e9_atr_chk = float(st["ema9_dist_pts"]) / atr_st_chk
+        squeeze_orb_late_ok = (
+            not is_bn
+            and not factor_veto
+            and seller_trap_chk in ("", "LOW", "NONE")
+            and entry_conf >= 92.0
+            and dist_e9_atr_chk is not None
+            and (
+                (
+                    is_call
+                    and orb_state == "ABOVE_ORB_HIGH"
+                    and oi_unwind_chk == "CALL_WRITERS_UNWINDING"
+                    and 9.0 <= mom_5m_signed < 52.0
+                    and mom_15m_signed >= 15.0
+                    and (not has_cvd or dcvd >= 4000)
+                    and float(dist_e9_atr_chk) <= 1.65
+                )
+                or (
+                    is_put
+                    and orb_state == "BELOW_ORB_LOW"
+                    and oi_unwind_chk == "PUT_WRITERS_UNWINDING"
+                    and -52.0 < mom_5m_signed <= -9.0
+                    and mom_15m_signed <= -15.0
+                    and (not has_cvd or dcvd <= -4000)
+                    and float(dist_e9_atr_chk) >= -1.65
+                )
+            )
+        )
+
+        if is_put and bool(st.get("late_put_chase")) and not validated_orb_llm_ok and not squeeze_unwind_ok and not squeeze_orb_late_ok:
+            return "ANTI_LATE_CHASE:PUT_AT_EXHAUSTION"
+        if is_call and bool(st.get("late_call_chase")) and not validated_orb_llm_ok and not squeeze_unwind_ok and not squeeze_orb_late_ok:
+            return "ANTI_LATE_CHASE:CALL_AT_EXHAUSTION"
         mean_rev_fade_ok = self.is_verified_mean_reversion_fade(
             is_call=is_call,
             is_put=is_put,
@@ -2620,7 +2653,42 @@ class RiskManager:
                 (is_call and brk_ovr_adx == "CALL_BREAKOUT_ADX_WAIVED" and orb_state == "ABOVE_ORB_HIGH")
                 or (is_put and brk_ovr_adx == "PUT_BREAKOUT_ADX_WAIVED" and orb_state == "BELOW_ORB_LOW")
             )
-            if not (strong_orb or v_rev_call or v_rev_put or orb_trend_breakout or brk_override_ok):
+            squeeze_adx_std_ok = (
+                setup_tag_raw == "SQUEEZE_WRITER_UNWIND"
+                and not is_bn
+                and not factor_veto
+                and seller_trap_chk in ("", "LOW", "NONE")
+                and entry_conf >= 92.0
+                and (
+                    (
+                        is_call
+                        and orb_state != "BELOW_ORB_LOW"
+                        and oi_unwind_chk == "CALL_WRITERS_UNWINDING"
+                        and 9.0 <= mom_5m_signed < 52.0
+                        and mom_15m_signed >= 15.0
+                        and (not has_cvd or dcvd >= 1800)
+                    )
+                    or (
+                        is_put
+                        and orb_state != "ABOVE_ORB_HIGH"
+                        and oi_unwind_chk == "PUT_WRITERS_UNWINDING"
+                        and -52.0 < mom_5m_signed <= -9.0
+                        and mom_15m_signed <= -15.0
+                        and (not has_cvd or dcvd <= -1800)
+                    )
+                )
+            )
+            squeeze_adx_ok = (squeeze_unwind_ok or squeeze_orb_late_ok or squeeze_adx_std_ok) and adx_f_val >= 16.5
+            vwap_trend_adx_ok = (
+                setup_tag_raw == "VWAP_ACCEPTANCE_TREND_DRIVE"
+                and adx_f_val >= 19.5
+                and entry_conf >= 91.0
+                and (
+                    (is_call and orb_state == "ABOVE_ORB_HIGH" and ema_c_adx == "BULLISH" and mom_15m_signed >= (35.0 * idx_scale_v) and (not has_cvd or dcvd >= 1500))
+                    or (is_put and orb_state == "BELOW_ORB_LOW" and ema_c_adx == "BEARISH" and mom_15m_signed <= (-35.0 * idx_scale_v) and (not has_cvd or dcvd <= -1500))
+                )
+            )
+            if not (strong_orb or v_rev_call or v_rev_put or orb_trend_breakout or brk_override_ok or squeeze_adx_ok or vwap_trend_adx_ok):
                 return "LOW_TREND_ADX:CHOP_GUARD"
 
         # Sniper Institutional ORB Gate: block entries inside stale morning Opening Range chop

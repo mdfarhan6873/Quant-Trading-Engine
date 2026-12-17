@@ -108,10 +108,12 @@ export function PlaybookPanel({ marketState, positions }: PlaybookPanelProps) {
         aiTrades
           ? `Entries execute at ${aiMinConf}%+ confidence via AI or Quant Fast-Track (${fastTrack ? "ON" : "OFF"}): ${aiRule}.`
           : "AI trading is off, so no trades are placed.",
-        "Active 4-State Playbooks: Trend Pullback to Value, Consolidation Box Breakout, Squeeze Writer Unwind & Failed Auction Reversal.",
-        ...(aiTrades && (ai?.hold_min_confidence ?? 0) > 0
+        "Active 4-State Playbooks: Trend Pullback to Value, VWAP Acceptance Trend Drive, Consolidation Box Breakout, Squeeze Writer Unwind & Failed Auction Reversal.",
+        ...(aiTrades && ai?.ai_exit_enabled && (ai?.hold_min_confidence ?? 0) > 0
           ? [`Non-structural trades exit on Theta Protection (>15m flat / >20m bleed) or when AI HOLD drops below ${ai?.hold_min_confidence}%.`]
-          : []),
+          : aiTrades && !ai?.ai_exit_enabled
+            ? ["All exits are managed deterministically by the server 1s risk engine (Hard SL, BE Cost-Lock, Dynamic TSL/TP & Spot Chandelier; AI exits disabled)."]
+            : []),
         "Paper and live follow the same rules (Long Deep ITM only while OPTION_SELLING_ENABLED=false).",
       ];
 
