@@ -6,14 +6,18 @@ import io
 import json
 import logging
 import math
+import socket
+import ssl
 import threading
 import time
 import urllib.request
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 import pytz
 import upstox_client
+import websocket
+from upstox_client.feeder.market_data_feeder_v3 import MarketDataFeederV3
 from upstox_client.feeder.market_data_streamer_v3 import MarketDataStreamerV3
 
 from core.config import settings
@@ -224,11 +228,170 @@ class TokenManager:
         return ""
 
 
+def _build_tcp_keepalive_sockopt() -> List[Tuple[int, int, int]]:
+    """Builds OS-supported TCP keepalive socket options without failing on constrained kernels."""
+    opts: List[Tuple[int, int, int]] = []
+    candidates: List[Tuple[int, int, int]] = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    if hasattr(socket, "TCP_KEEPIDLE"):
+        candidates.append((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 20))
+    if hasattr(socket, "TCP_KEEPINTVL"):
+        candidates.append((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10))
+    if hasattr(socket, "TCP_KEEPCNT"):
+        candidates.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3))
+    probe = None
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        for opt in candidates:
+            try:
+                probe.setsockopt(*opt)
+                opts.append(opt)
+            except OSError:
+                continue
+    except OSError:
+        return [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    finally:
+        if probe is not None:
+            try:
+                probe.close()
+            except Exception:
+                pass
+    return opts
+
+
+class _ManagedMarketDataFeederV3(MarketDataFeederV3):
+    """MarketDataFeederV3 with pre-authorized URL support, verified TLS, TCP keepalive, and tracked daemon thread."""
+
+    def __init__(
+        self,
+        api_client=None,
+        instrumentKeys=None,
+        mode="full",
+        on_open=None,
+        on_message=None,
+        on_error=None,
+        on_close=None,
+        on_ping=None,
+        authorized_url: str = "",
+    ):
+        super().__init__(
+            api_client=api_client,
+            instrumentKeys=list(instrumentKeys or []),
+            mode=mode,
+            on_open=on_open,
+            on_message=on_message,
+            on_error=on_error,
+            on_close=on_close,
+        )
+        self.on_ping = on_ping
+        self.authorized_url = (authorized_url or "").strip()
+        self.ws_thread: Optional[threading.Thread] = None
+
+    def connect(self):
+        if self.ws and getattr(self.ws, "sock", None):
+            return
+
+        ws_url = self.authorized_url or "wss://api.upstox.com/v3/feed/market-data-feed"
+        headers: Optional[Dict[str, str]] = None
+        if not self.authorized_url:
+            oauth = (self.api_client.configuration.auth_settings().get("OAUTH2") or {})
+            if oauth.get("value"):
+                headers = {"Authorization": oauth["value"]}
+
+        sslopt: Dict[str, Any] = {"cert_reqs": ssl.CERT_REQUIRED}
+        try:
+            import certifi
+
+            sslopt["ca_certs"] = certifi.where()
+        except Exception:
+            pass
+
+        self.ws = websocket.WebSocketApp(
+            ws_url,
+            header=headers,
+            on_open=self.on_open,
+            on_message=self.on_message,
+            on_error=self.on_error,
+            on_close=self.on_close,
+            on_ping=self.on_ping,
+        )
+        sockopt = _build_tcp_keepalive_sockopt()
+        self.ws_thread = threading.Thread(
+            target=self.ws.run_forever,
+            kwargs={"sslopt": sslopt, "sockopt": sockopt},
+            daemon=True,
+            name="upstox-ws-v3",
+        )
+        self.ws_thread.start()
+
+    def disconnect(self):
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            ws.keep_running = False
+        except Exception:
+            pass
+        try:
+            ws.close(status=1000)
+        except Exception:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+
+class _ManagedMarketDataStreamerV3(MarketDataStreamerV3):
+    """MarketDataStreamerV3 with SDK auto-reconnect disabled and deterministic single-socket teardown."""
+
+    def __init__(self, api_client=None, instrumentKeys=None, mode="full", authorized_url: str = "", on_ping=None):
+        super().__init__(api_client=api_client, instrumentKeys=list(instrumentKeys or []), mode=mode)
+        self.authorized_url = (authorized_url or "").strip()
+        self._on_ping_cb = on_ping
+        # Enforce single coordinator in PrimaryDataNode (SDK default retries 5x at 1s and ignores 403/503).
+        self.enable_auto_reconnect = False
+        self.retry_count = 0
+
+    def connect(self):
+        self.feeder = _ManagedMarketDataFeederV3(
+            api_client=self.api_client,
+            instrumentKeys=self.instrumentKeys,
+            mode=self.mode,
+            on_open=self.handle_open,
+            on_message=self.handle_message,
+            on_error=self.handle_error,
+            on_close=self.handle_close,
+            on_ping=self.handle_ping,
+            authorized_url=self.authorized_url,
+        )
+        self.feeder.connect()
+
+    def handle_ping(self, ws, data=None):
+        if callable(self._on_ping_cb):
+            self._on_ping_cb(data)
+
+    def force_close(self, join_timeout: float = 1.0):
+        """Stops auto-reconnect, detaches callbacks, closes WebSocket with status 1000, and joins worker thread."""
+        self.enable_auto_reconnect = False
+        self.disconnect_valid = True
+        self.listeners = {event_name: [] for event_name in self.Event.values()}
+        feeder = self.feeder
+        if feeder is not None:
+            try:
+                feeder.disconnect()
+            except Exception:
+                pass
+            ws_thread = getattr(feeder, "ws_thread", None)
+            if ws_thread and ws_thread.is_alive() and ws_thread is not threading.current_thread():
+                ws_thread.join(timeout=join_timeout)
+
+
 class PrimaryDataNode:
     """
     Connects to the primary broker (Upstox) via WebSocket V3 (`MarketDataStreamerV3`) & REST.
     Streams live tick data (Indices, VIX, Futures, Equities, Option Chain + Greeks) into Redis.
     """
+
+    _IST = pytz.timezone("Asia/Kolkata")
 
     def __init__(self):
         self.is_running = False
@@ -238,11 +401,22 @@ class PrimaryDataNode:
         self.ws_error = ""
         self.token_manager = TokenManager()
         self.token_manager.nearest_expiries = {}
-        self.streamer = None
+        self.streamer: Optional[MarketDataStreamerV3] = None
         self.greeks = GreeksEngine()
         self._opt_prev_oi: Dict[str, int] = {}
         self._opt_meta_cache: Dict[str, Dict[str, Any]] = {}
-        self._reconnecting = False
+        self._ws_lock = threading.RLock()
+        self._connection_gen = 0
+        self._connect_in_progress = False
+        self._next_ws_attempt_ts = 0.0
+        self._consecutive_ws_failures = 0
+        self._consecutive_403 = 0
+        self._attempt_failure_kind = ""
+        self._last_failure_kind = ""
+        self._last_ws_open_ts = 0.0
+        self._last_ws_msg_ts = 0.0
+        self._subscribed_count = 0
+        self._token_kind = "analytics" if (getattr(settings, "UPSTOX_ANALYTICS_TOKEN", "") or "").strip() else "oauth"
         self._last_chain_hydrate_ts = 0.0
         self._last_ws_attempt_ts = 0.0
 
@@ -356,14 +530,26 @@ class PrimaryDataNode:
         logger.info(f"Dynamically generated {len(ordered)} Upstox instrument keys.")
         return ordered
 
-    def on_market_data(self, message):
+    def on_market_data(self, message, gen_id: Optional[int] = None):
         """Callback from Upstox Streamer containing decoded protobuf dictionary."""
         try:
             if not message:
                 return
-            asyncio.run_coroutine_threadsafe(self.process_tick(message), self.loop)
+            if gen_id is not None and gen_id != self._connection_gen:
+                return
+            self._last_ws_msg_ts = time.time()
+            self._consecutive_ws_failures = 0
+            self._consecutive_403 = 0
+            if hasattr(self, "loop") and self.loop.is_running():
+                asyncio.run_coroutine_threadsafe(self.process_tick(message), self.loop)
         except Exception as e:
             logger.error(f"Error handling Upstox market data: {e}")
+
+    def on_ping(self, _data=None, gen_id: Optional[int] = None):
+        """Tracks server heartbeat frames so idle connections do not trip stale-tick detection."""
+        if gen_id is not None and gen_id != self._connection_gen:
+            return
+        self._last_ws_msg_ts = time.time()
 
     @staticmethod
     def _num(val, default=0.0) -> float:
@@ -593,55 +779,218 @@ class PrimaryDataNode:
         except Exception as e:
             logger.error(f"Tick processing error: {e}")
 
-    def on_open(self):
-        logger.info("Upstox WebSocket V3 CONNECTED.")
-        self.is_connected = True
-        self.token_valid = True
-        self.ws_error = ""
+    @staticmethod
+    def _classify_ws_error(error_text: str) -> str:
+        """Maps WebSocket/authorize errors into deterministic recovery buckets."""
+        low = str(error_text or "").lower()
+        if "udapi100058" in low or "segment" in low:
+            return "SEGMENT_BLOCKED"
+        if "401" in low or "unauthorized" in low or "udapi100050" in low:
+            return "AUTH_401"
+        if "503" in low or "502" in low or "maintenance" in low or "service unavailable" in low or "bad gateway" in low:
+            return "MAINTENANCE_503"
+        if "429" in low or "too many" in low or "udapi10005" in low:
+            return "RATE_LIMIT_429"
+        if "403" in low or "forbidden" in low:
+            return "FORBIDDEN_403"
+        return "TRANSIENT_DROP"
 
-    def on_close(self, code, reason):
-        logger.warning(f"Upstox WebSocket CLOSED: {code} - {reason}")
-        self.is_connected = False
+    @classmethod
+    def _seconds_until_maintenance_clear(cls, now_ist: Optional[datetime.datetime] = None) -> float:
+        """Returns remaining wait (seconds) during Upstox's daily ~05:00-05:05 IST WS maintenance window."""
+        cur = datetime.datetime.now(cls._IST) if now_ist is None else (
+            cls._IST.localize(now_ist) if now_ist.tzinfo is None else now_ist.astimezone(cls._IST)
+        )
+        secs = cur.hour * 3600 + cur.minute * 60 + cur.second
+        start_secs = 4 * 3600 + 59 * 60 + 30
+        clear_secs = 5 * 3600 + 5 * 60 + 35
+        if start_secs <= secs < clear_secs:
+            return float(clear_secs - secs)
+        return 0.0
 
-        if self._reconnecting:
-            return
-        self._reconnecting = True
+    @classmethod
+    def _compute_reconnect_delay_s(
+        cls,
+        failure_kind: str,
+        consecutive_failures: int,
+        consecutive_403: int,
+        is_active_win: bool,
+        secs_to_active: float,
+        now_ist: Optional[datetime.datetime] = None,
+    ) -> float:
+        """Computes non-overlapping backoff intervals aligned with Upstox's 2-connection and rate limits."""
+        maint_wait = cls._seconds_until_maintenance_clear(now_ist)
+        if failure_kind == "AUTH_401":
+            return 300.0 if is_active_win else min(900.0, max(300.0, float(secs_to_active or 300.0)))
+        if failure_kind == "SEGMENT_BLOCKED":
+            return 600.0 if is_active_win else min(900.0, max(600.0, float(secs_to_active or 600.0)))
+        if failure_kind == "MAINTENANCE_503":
+            return max(330.0, maint_wait)
+        if failure_kind in ("FORBIDDEN_403", "RATE_LIMIT_429"):
+            if maint_wait > 0:
+                return maint_wait
+            lvl = max(0, int(consecutive_403) - 1)
+            if is_active_win:
+                return float(min(300.0, 60.0 * (2 ** min(3, lvl))))
+            off_delay = float(min(900.0, 300.0 * (2 ** min(2, lvl))))
+            if secs_to_active > 0:
+                return max(60.0, min(off_delay, float(secs_to_active) + 1.0))
+            return off_delay
+        # TRANSIENT_DROP: always allow >=5s before re-handshaking so Upstox closes the dropped socket slot.
+        if maint_wait > 0:
+            return maint_wait
+        step = max(0, int(consecutive_failures) - 1)
+        if is_active_win:
+            return float(min(60.0, 5.0 * (2 ** min(4, step))))
+        off_delay = float(min(300.0, 30.0 * (2 ** min(4, step))))
+        if secs_to_active > 0:
+            return max(5.0, min(off_delay, float(secs_to_active) + 1.0))
+        return off_delay
 
-        async def reconnect_task():
-            try:
-                from strategy_engine.state_builder import get_active_market_window_status
-
-                is_active_win, secs_to_active = get_active_market_window_status()
-                seg_blocked = "UDAPI100058" in self.ws_error or "segment" in self.ws_error.lower()
-                base_delay = 300.0 if seg_blocked else 10.0
-                delay_s = base_delay if is_active_win else min(300.0, max(base_delay, secs_to_active))
-                await asyncio.sleep(delay_s)
-                if not self.is_connected and self.token_valid:
-                    keys = await self.get_dynamic_subscription_list()
-                    if keys:
-                        t = threading.Thread(target=self.start_streamer_thread, args=(keys,), daemon=True)
-                        t.start()
-            finally:
-                self._reconnecting = False
-
+    def _schedule_status_sync(self):
+        """Triggers non-blocking Redis status sync from either WS callbacks or asyncio tasks."""
         if hasattr(self, "loop") and self.loop.is_running():
-            asyncio.run_coroutine_threadsafe(reconnect_task(), self.loop)
-        else:
-            self._reconnecting = False
+            asyncio.run_coroutine_threadsafe(self._sync_status_to_redis(), self.loop)
 
-    def on_error(self, error):
-        err_str = str(error)
-        self.ws_error = err_str[:180]
-        if "UDAPI100058" in err_str or "segments" in err_str.lower():
+    async def _sync_status_to_redis(self):
+        """Writes accurate Upstox WS & REST state into SYSTEM:UPSTOX_STATUS."""
+        now_ts = time.time()
+        retry_in_s = round(max(0.0, self._next_ws_attempt_ts - now_ts), 1) if not self.is_connected else 0.0
+        await redis_db.set_json(
+            "SYSTEM:UPSTOX_STATUS",
+            {
+                "connected": self.is_connected,
+                "token_valid": bool(self.token_valid or self.rest_valid),
+                "rest_valid": self.rest_valid,
+                "ws_error": self.ws_error or None,
+                "failure_kind": (self._last_failure_kind or None) if not self.is_connected else None,
+                "retry_in_s": retry_in_s,
+                "token_type": self._token_kind,
+                "instruments": self._subscribed_count,
+            },
+        )
+
+    def _record_failure_and_backoff(self, error_text: str, failure_kind: str, from_close: bool = False):
+        """Updates error counters and computes the single unified next retry timestamp."""
+        now_ts = time.time()
+        prev_open_ts = self._last_ws_open_ts
+        with self._ws_lock:
             self.is_connected = False
+            self._connect_in_progress = False
+            if error_text:
+                self.ws_error = str(error_text)[:220]
+            if failure_kind == "AUTH_401":
+                self.token_valid = False
+            self._last_failure_kind = failure_kind
+
+            if from_close and failure_kind == "TRANSIENT_DROP" and prev_open_ts > 0 and (now_ts - prev_open_ts) >= 30.0:
+                self._consecutive_ws_failures = 1
+                self._consecutive_403 = 0
+            else:
+                self._consecutive_ws_failures += 1
+                if failure_kind in ("FORBIDDEN_403", "RATE_LIMIT_429"):
+                    self._consecutive_403 += 1
+
+            from strategy_engine.state_builder import get_active_market_window_status
+
+            is_active_win, secs_to_active = get_active_market_window_status()
+            delay_s = self._compute_reconnect_delay_s(
+                failure_kind=failure_kind,
+                consecutive_failures=self._consecutive_ws_failures,
+                consecutive_403=self._consecutive_403,
+                is_active_win=is_active_win,
+                secs_to_active=secs_to_active,
+            )
+            self._next_ws_attempt_ts = max(self._next_ws_attempt_ts, now_ts + delay_s)
+        return delay_s
+
+    def _teardown_streamer(self):
+        """Stops any active MarketDataStreamerV3 cleanly so Upstox does not retain zombie connections."""
+        with self._ws_lock:
+            self._connection_gen += 1
+            streamer = self.streamer
+            self.streamer = None
+        if streamer is None:
+            return
+        force_fn = getattr(streamer, "force_close", None)
+        if callable(force_fn):
+            try:
+                force_fn(join_timeout=1.0)
+                return
+            except Exception:
+                pass
+        try:
+            streamer.enable_auto_reconnect = False
+            streamer.disconnect_valid = True
+            if hasattr(streamer, "listeners") and isinstance(streamer.listeners, dict):
+                streamer.listeners = {k: [] for k in streamer.listeners}
+            streamer.disconnect()
+        except Exception:
+            pass
+
+    def on_open(self, gen_id: Optional[int] = None):
+        with self._ws_lock:
+            if gen_id is not None and gen_id != self._connection_gen:
+                return
+            now_ts = time.time()
+            self.is_connected = True
+            self.token_valid = True
+            self.ws_error = ""
+            self._attempt_failure_kind = ""
+            self._last_failure_kind = ""
+            self._connect_in_progress = False
+            self._next_ws_attempt_ts = 0.0
+            self._last_ws_open_ts = now_ts
+            self._last_ws_msg_ts = now_ts
+        logger.info("Upstox WebSocket V3 CONNECTED.")
+        self._schedule_status_sync()
+
+    def on_close(self, code, reason, gen_id: Optional[int] = None):
+        with self._ws_lock:
+            if gen_id is not None and gen_id != self._connection_gen:
+                return
+            if not self.is_running:
+                self.is_connected = False
+                self._connect_in_progress = False
+                return
+            failure_kind = self._attempt_failure_kind or self._classify_ws_error(self.ws_error)
+            self._attempt_failure_kind = ""
+        delay_s = self._record_failure_and_backoff("", failure_kind, from_close=True)
+        logger.warning(
+            f"Upstox WebSocket CLOSED: {code} - {reason} (kind={failure_kind}, next_retry={round(delay_s, 1)}s)"
+        )
+        self._schedule_status_sync()
+
+    def on_error(self, error, gen_id: Optional[int] = None):
+        err_str = str(error)
+        failure_kind = self._classify_ws_error(err_str)
+        with self._ws_lock:
+            if gen_id is not None and gen_id != self._connection_gen:
+                return
+            self.ws_error = err_str[:220]
+            self._attempt_failure_kind = failure_kind
+            if failure_kind == "AUTH_401":
+                self.token_valid = False
+                self.is_connected = False
+            elif failure_kind == "SEGMENT_BLOCKED":
+                self.is_connected = False
+
+        if failure_kind == "SEGMENT_BLOCKED":
             logger.warning(
                 "Upstox WebSocket blocked (UDAPI100058: no active segment on Upstox account); Upstox REST + Groww real-time polling remains active."
             )
-        elif "401" in err_str or "Unauthorized" in err_str:
-            self.token_valid = False
+        elif failure_kind == "AUTH_401":
             logger.warning("Upstox WebSocket rejected token (401 Unauthorized). Run upstox_auth.py to refresh daily token.")
+        elif failure_kind in ("FORBIDDEN_403", "RATE_LIMIT_429"):
+            logger.warning(
+                f"Upstox WebSocket handshake rejected ({failure_kind}: {err_str[:160]}). "
+                "Backing off cleanly to respect Upstox's 2-connection limit and clear gateway cooldown."
+            )
+        elif failure_kind == "MAINTENANCE_503":
+            logger.info(f"Upstox WebSocket in maintenance window ({err_str[:140]}). Pausing until maintenance completes.")
         else:
             logger.error(f"Upstox WebSocket ERROR: {error}")
+        self._schedule_status_sync()
 
     async def listen_for_subscriptions(self):
         """Listens on Redis for dynamic subscription updates with automatic Pub/Sub reconnect."""
@@ -660,8 +1009,11 @@ class PrimaryDataNode:
                         try:
                             data = json.loads(message["data"])
                             new_tokens = data.get("tokens", [])
-                            if new_tokens and self.streamer and self.is_connected:
-                                self.streamer.subscribe(new_tokens, mode="full")
+                            with self._ws_lock:
+                                active_streamer = self.streamer
+                                connected = self.is_connected
+                            if new_tokens and active_streamer and connected:
+                                await asyncio.to_thread(active_streamer.subscribe, new_tokens, "full")
                         except Exception as e:
                             logger.error(f"Error parsing subscription update: {e}")
             except asyncio.CancelledError:
@@ -680,24 +1032,112 @@ class PrimaryDataNode:
                     except Exception:
                         pass
 
-    def start_streamer_thread(self, instrument_keys: List[str]):
-        """Runs the Upstox websocket in a daemon thread."""
-        self._last_ws_attempt_ts = time.time()
+    async def _authorize_ws_url(self, token: str) -> Tuple[str, str, str]:
+        """Requests a single-use authorized WSS URL via Upstox V3 /authorize, surfacing explicit API errors."""
+        if not token:
+            return "AUTH_401", "", "Missing UPSTOX_DATA_TOKEN"
         try:
-            self.streamer = MarketDataStreamerV3(
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(
+                    "https://api.upstox.com/v3/feed/market-data-feed/authorize",
+                    headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+                )
+            if resp.status_code == 200:
+                payload = resp.json() if resp.content else {}
+                uri = ((payload.get("data") or {}).get("authorized_redirect_uri") or "").strip()
+                if uri:
+                    return "OK", uri, ""
+                return "TRANSIENT_DROP", "", "Authorize HTTP 200 missing authorized_redirect_uri"
+
+            err_msg = f"Authorize HTTP {resp.status_code}"
+            try:
+                err_json = resp.json()
+                errs = err_json.get("errors") if isinstance(err_json, dict) else None
+                if isinstance(errs, list) and errs:
+                    code = errs[0].get("errorCode") or errs[0].get("error_code") or ""
+                    msg = errs[0].get("message") or ""
+                    err_msg = f"Authorize HTTP {resp.status_code} ({code}): {msg}".strip()
+            except Exception:
+                body = (resp.text or "").strip()[:140]
+                if body:
+                    err_msg = f"Authorize HTTP {resp.status_code}: {body}"
+            return self._classify_ws_error(err_msg), "", err_msg
+        except Exception as e:
+            return "TRANSIENT_DROP", "", f"Authorize network error: {e}"
+
+    def start_streamer_thread(self, instrument_keys: List[str], authorized_url: str = ""):
+        """Tears down any prior streamer and starts exactly one MarketDataStreamerV3 connection."""
+        with self._ws_lock:
+            self._last_ws_attempt_ts = time.time()
+            self._attempt_failure_kind = ""
+            old_streamer = self.streamer
+            self.streamer = None
+            self._connection_gen += 1
+            gen_id = self._connection_gen
+
+        if old_streamer is not None:
+            force_fn = getattr(old_streamer, "force_close", None)
+            if callable(force_fn):
+                try:
+                    force_fn(join_timeout=1.0)
+                except Exception:
+                    pass
+            else:
+                try:
+                    old_streamer.enable_auto_reconnect = False
+                    old_streamer.disconnect_valid = True
+                    old_streamer.disconnect()
+                except Exception:
+                    pass
+
+        try:
+            streamer = _ManagedMarketDataStreamerV3(
                 api_client=self.api_client,
                 instrumentKeys=instrument_keys,
                 mode="full",
+                authorized_url=authorized_url,
+                on_ping=lambda data=None, g=gen_id: self.on_ping(data, gen_id=g),
             )
-            self.streamer.on("open", self.on_open)
-            self.streamer.on("message", self.on_market_data)
-            self.streamer.on("error", self.on_error)
-            self.streamer.on("close", self.on_close)
-            self.streamer.connect()
+            streamer.auto_reconnect(False)
+            streamer.on("open", lambda g=gen_id: self.on_open(gen_id=g))
+            streamer.on("message", lambda msg, g=gen_id: self.on_market_data(msg, gen_id=g))
+            streamer.on("error", lambda err, g=gen_id: self.on_error(err, gen_id=g))
+            streamer.on("close", lambda code, reason, g=gen_id: self.on_close(code, reason, gen_id=g))
+            with self._ws_lock:
+                if gen_id != self._connection_gen or not self.is_running:
+                    streamer.force_close(join_timeout=0.5)
+                    return
+                self.streamer = streamer
+            streamer.connect()
         except Exception as e:
-            self.is_connected = False
-            self.ws_error = str(e)[:180]
+            kind = self._classify_ws_error(str(e))
+            self._record_failure_and_backoff(str(e), kind, from_close=False)
             logger.error(f"Failed to start Upstox Streamer: {e}")
+            self._schedule_status_sync()
+
+    async def _connect_ws_once(self, instrument_keys: List[str]):
+        """Acquires a fresh pre-authorized WSS URI and starts one clean WebSocket connection."""
+        if not instrument_keys or not self.is_running:
+            return
+        with self._ws_lock:
+            if self.is_connected or self._connect_in_progress:
+                return
+            self._connect_in_progress = True
+            self._last_ws_attempt_ts = time.time()
+
+        token = settings.UPSTOX_DATA_TOKEN
+        self.configuration.access_token = token
+        self._token_kind = "analytics" if (getattr(settings, "UPSTOX_ANALYTICS_TOKEN", "") or "").strip() else "oauth"
+        self._subscribed_count = len(instrument_keys)
+
+        status_kind, ws_url, err_detail = await self._authorize_ws_url(token)
+        if status_kind != "OK" or not ws_url:
+            delay_s = self._record_failure_and_backoff(err_detail, status_kind, from_close=False)
+            logger.warning(f"Upstox WS authorize deferred ({status_kind}): {err_detail} — next retry in {round(delay_s, 1)}s")
+            await self._sync_status_to_redis()
+            return
+
+        await asyncio.to_thread(self.start_streamer_thread, instrument_keys, ws_url)
 
     def _fetch_upstox_option_chain_sync(self, token: str, idx_name: str, inst_key: str) -> Dict[str, Any]:
         """Fetches Upstox /v2/option/contract + /v2/option/chain for nearest active expiry."""
@@ -868,11 +1308,9 @@ class PrimaryDataNode:
                 )
                 return
 
-            token_kind = "analytics" if (getattr(settings, "UPSTOX_ANALYTICS_TOKEN", "") or "").strip() else "oauth"
-            await redis_db.set_json(
-                "SYSTEM:UPSTOX_STATUS",
-                {"connected": True, "token_valid": True, "token_type": token_kind, "instruments": len(instrument_keys)},
-            )
+            self._token_kind = "analytics" if (getattr(settings, "UPSTOX_ANALYTICS_TOKEN", "") or "").strip() else "oauth"
+            self._subscribed_count = len(instrument_keys)
+            await self._sync_status_to_redis()
 
             # Hydrate full Option Chain prev_oi, delta_oi & Greeks natively from Upstox
             await self._hydrate_upstox_option_chain()
@@ -945,53 +1383,69 @@ class PrimaryDataNode:
 
             asyncio.create_task(self.listen_for_subscriptions())
 
-            streamer_thread = threading.Thread(target=self.start_streamer_thread, args=(instrument_keys,), daemon=True)
-            streamer_thread.start()
+            await self._connect_ws_once(instrument_keys)
 
-            from strategy_engine.state_builder import get_active_market_window_status
+            from strategy_engine.state_builder import get_active_market_window_status, is_market_open
 
             while self.is_running:
                 is_active_win, secs_to_active = get_active_market_window_status()
                 sleep_s = 5.0 if is_active_win else min(30.0, max(5.0, secs_to_active))
+                if not self.is_connected and self._next_ws_attempt_ts > 0:
+                    until_retry = self._next_ws_attempt_ts - time.time()
+                    if 0.0 < until_retry < sleep_s:
+                        sleep_s = max(1.0, until_retry + 0.1)
                 await asyncio.sleep(sleep_s)
                 if not self.is_running:
                     break
+
+                now_ts = time.time()
                 chain_interval = 300.0 if is_active_win else 1800.0
-                if (time.time() - self._last_chain_hydrate_ts) >= chain_interval:
+                if (now_ts - self._last_chain_hydrate_ts) >= chain_interval:
                     try:
                         await self._hydrate_upstox_option_chain()
                     except Exception as he:
                         logger.debug(f"Periodic option chain refresh notice: {he}")
-                # Watchdog: recover Upstox WebSocket automatically even if initial connect() raised without firing on_close
-                if not self.is_connected and not self._reconnecting and (self.token_valid or self.rest_valid):
-                    slow_retry = (
-                        "UDAPI100058" in self.ws_error
-                        or "segment" in self.ws_error.lower()
-                        or "401" in self.ws_error
-                        or "unauthorized" in self.ws_error.lower()
-                    )
-                    ws_retry_gap = 300.0 if (slow_retry or not is_active_win) else 30.0
-                    if (time.time() - self._last_ws_attempt_ts) >= ws_retry_gap:
-                        try:
-                            fresh_keys = await self.get_dynamic_subscription_list()
-                            if fresh_keys and (self.token_valid or self.rest_valid):
-                                logger.info("Watchdog reconnecting Upstox WebSocket V3...")
-                                self._last_ws_attempt_ts = time.time()
-                                t = threading.Thread(target=self.start_streamer_thread, args=(fresh_keys,), daemon=True)
-                                t.start()
-                        except Exception as we:
-                            logger.debug(f"Upstox WebSocket watchdog retry skipped: {we}")
-                await redis_db.set_json(
-                    "SYSTEM:UPSTOX_STATUS",
-                    {
-                        "connected": self.is_connected,
-                        "token_valid": bool(self.token_valid or self.rest_valid),
-                        "rest_valid": self.rest_valid,
-                        "ws_error": self.ws_error or None,
-                        "token_type": token_kind,
-                        "instruments": len(instrument_keys),
-                    },
-                )
+
+                # Guard against a hung TLS/WS handshake leaving _connect_in_progress stuck True
+                if (
+                    not self.is_connected
+                    and self._connect_in_progress
+                    and (now_ts - self._last_ws_attempt_ts) > 25.0
+                ):
+                    logger.warning("Upstox WebSocket handshake stalled (>25s); resetting connection attempt cleanly.")
+                    await asyncio.to_thread(self._teardown_streamer)
+                    self._record_failure_and_backoff("Handshake timed out (>25s)", "TRANSIENT_DROP", from_close=False)
+                    await self._sync_status_to_redis()
+
+                # Silent tick-stall recovery during live continuous trading (half-open TCP without Close frame)
+                if (
+                    self.is_connected
+                    and is_market_open()
+                    and (now_ts - self._last_ws_open_ts) > 45.0
+                    and (now_ts - self._last_ws_msg_ts) > 45.0
+                ):
+                    logger.warning("Upstox WebSocket silent for >45s during live market; resetting socket cleanly.")
+                    await asyncio.to_thread(self._teardown_streamer)
+                    self._record_failure_and_backoff("Silent tick stall (>45s)", "TRANSIENT_DROP", from_close=True)
+                    await self._sync_status_to_redis()
+
+                # Single unified reconnect coordinator (no duplicate on_close/SDK timers)
+                if (
+                    not self.is_connected
+                    and not self._connect_in_progress
+                    and now_ts >= self._next_ws_attempt_ts
+                ):
+                    try:
+                        fresh_keys = await self.get_dynamic_subscription_list()
+                        if fresh_keys and (self.token_valid or self.rest_valid):
+                            logger.info("Reconnecting Upstox WebSocket V3...")
+                            await self._connect_ws_once(fresh_keys)
+                        elif not (self.token_valid or self.rest_valid):
+                            self._record_failure_and_backoff("Token unauthorized (401)", "AUTH_401", from_close=False)
+                    except Exception as we:
+                        logger.debug(f"Upstox WebSocket reconnect skipped: {we}")
+
+                await self._sync_status_to_redis()
 
         except Exception as e:
             logger.error(f"Primary Data Node error: {e}")
@@ -1003,10 +1457,13 @@ class PrimaryDataNode:
 
     async def stop(self):
         self.is_running = False
-        self.is_connected = False
-        if self.streamer:
-            try:
-                self.streamer.disconnect()
-            except Exception:
-                pass
+        with self._ws_lock:
+            self.is_connected = False
+            self._connect_in_progress = False
+            self._connection_gen += 1
+        await asyncio.to_thread(self._teardown_streamer)
+        try:
+            await self._sync_status_to_redis()
+        except Exception:
+            pass
         logger.info("Primary Data Node stopped.")

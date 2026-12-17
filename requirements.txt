@@ -17,5 +17,5 @@ beautifulsoup4
 curl-cffi
 nsepython
 pyotp
-upstox-python-sdk
+upstox-python-sdk>=2.32.0
 growwapi
