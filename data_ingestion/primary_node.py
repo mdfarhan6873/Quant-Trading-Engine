@@ -2,6 +2,7 @@ import asyncio
 import csv
 import datetime
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -419,6 +420,9 @@ class PrimaryDataNode:
         self._token_kind = "analytics" if (getattr(settings, "UPSTOX_ANALYTICS_TOKEN", "") or "").strip() else "oauth"
         self._last_chain_hydrate_ts = 0.0
         self._last_ws_attempt_ts = 0.0
+        self._ws_session_date: str = ""
+        self._offhours_standby_logged: bool = False
+        self._fallback_alert_ts: float = 0.0
 
         self.configuration = upstox_client.Configuration()
         self.configuration.access_token = settings.UPSTOX_DATA_TOKEN
@@ -537,10 +541,15 @@ class PrimaryDataNode:
                 return
             if gen_id is not None and gen_id != self._connection_gen:
                 return
+            was_penalized = bool(self._consecutive_403 or self._consecutive_ws_failures or self._last_failure_kind)
             self._last_ws_msg_ts = time.time()
             self._consecutive_ws_failures = 0
             self._consecutive_403 = 0
+            self._last_failure_kind = ""
+            self.ws_error = ""
             if hasattr(self, "loop") and self.loop.is_running():
+                if was_penalized:
+                    asyncio.run_coroutine_threadsafe(self._clear_ws_cooldown(), self.loop)
                 asyncio.run_coroutine_threadsafe(self.process_tick(message), self.loop)
         except Exception as e:
             logger.error(f"Error handling Upstox market data: {e}")
@@ -808,6 +817,21 @@ class PrimaryDataNode:
             return float(clear_secs - secs)
         return 0.0
 
+    # Escalating active-market backoff on HTTP 403/429 (2m -> 5m -> 10m -> 15m -> 30m) so repeated
+    # probes do not reset Upstox's gateway 403 timeout while REST/NSE/Groww fallbacks keep streaming.
+    _FORBIDDEN_403_ACTIVE_SCHEDULE = (120.0, 300.0, 600.0, 900.0, 1800.0)
+
+    @classmethod
+    def _today_ist_iso(cls, now_ist: Optional[datetime.datetime] = None) -> str:
+        cur = datetime.datetime.now(cls._IST) if now_ist is None else (
+            cls._IST.localize(now_ist) if now_ist.tzinfo is None else now_ist.astimezone(cls._IST)
+        )
+        return cur.date().isoformat()
+
+    @staticmethod
+    def _token_fingerprint(token: str) -> str:
+        return hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:12]
+
     @classmethod
     def _compute_reconnect_delay_s(
         cls,
@@ -818,39 +842,120 @@ class PrimaryDataNode:
         secs_to_active: float,
         now_ist: Optional[datetime.datetime] = None,
     ) -> float:
-        """Computes non-overlapping backoff intervals aligned with Upstox's 2-connection and rate limits."""
+        """
+        Computes non-overlapping backoff intervals aligned with Upstox's 2-connection,
+        403 cooldown, and trading-hours boundaries (active requests ONLY 08:30-15:45 IST).
+        """
+        if not is_active_win:
+            if secs_to_active > 0:
+                if failure_kind == "MAINTENANCE_503":
+                    return max(330.0, float(secs_to_active))
+                return float(secs_to_active)
+            return 1800.0
+
         maint_wait = cls._seconds_until_maintenance_clear(now_ist)
         if failure_kind == "AUTH_401":
-            return 300.0 if is_active_win else min(900.0, max(300.0, float(secs_to_active or 300.0)))
+            return 300.0
         if failure_kind == "SEGMENT_BLOCKED":
-            return 600.0 if is_active_win else min(900.0, max(600.0, float(secs_to_active or 600.0)))
+            return 600.0
         if failure_kind == "MAINTENANCE_503":
             return max(330.0, maint_wait)
         if failure_kind in ("FORBIDDEN_403", "RATE_LIMIT_429"):
             if maint_wait > 0:
                 return maint_wait
-            lvl = max(0, int(consecutive_403) - 1)
-            if is_active_win:
-                return float(min(300.0, 60.0 * (2 ** min(3, lvl))))
-            off_delay = float(min(900.0, 300.0 * (2 ** min(2, lvl))))
-            if secs_to_active > 0:
-                return max(60.0, min(off_delay, float(secs_to_active) + 1.0))
-            return off_delay
+            lvl = max(0, min(len(cls._FORBIDDEN_403_ACTIVE_SCHEDULE) - 1, int(consecutive_403) - 1))
+            return float(cls._FORBIDDEN_403_ACTIVE_SCHEDULE[lvl])
         # TRANSIENT_DROP: always allow >=5s before re-handshaking so Upstox closes the dropped socket slot.
         if maint_wait > 0:
             return maint_wait
         step = max(0, int(consecutive_failures) - 1)
-        if is_active_win:
-            return float(min(60.0, 5.0 * (2 ** min(4, step))))
-        off_delay = float(min(300.0, 30.0 * (2 ** min(4, step))))
-        if secs_to_active > 0:
-            return max(5.0, min(off_delay, float(secs_to_active) + 1.0))
-        return off_delay
+        return float(min(60.0, 5.0 * (2 ** min(4, step))))
 
     def _schedule_status_sync(self):
         """Triggers non-blocking Redis status sync from either WS callbacks or asyncio tasks."""
         if hasattr(self, "loop") and self.loop.is_running():
             asyncio.run_coroutine_threadsafe(self._sync_status_to_redis(), self.loop)
+
+    async def _persist_ws_cooldown(self):
+        """Persists active 403/backoff state in Redis so container restarts respect Upstox's timeout."""
+        try:
+            now_ts = time.time()
+            if (
+                not self.is_connected
+                and self._last_failure_kind not in ("", "OFF_HOURS_STANDBY")
+                and (self._consecutive_403 > 0 or self._next_ws_attempt_ts > now_ts)
+            ):
+                await redis_db.set_json(
+                    "SYSTEM:UPSTOX_WS_COOLDOWN",
+                    {
+                        "date": self._today_ist_iso(),
+                        "token_hash": self._token_fingerprint(settings.UPSTOX_DATA_TOKEN),
+                        "consecutive_403": self._consecutive_403,
+                        "consecutive_ws_failures": self._consecutive_ws_failures,
+                        "next_attempt_ts": self._next_ws_attempt_ts,
+                        "failure_kind": self._last_failure_kind,
+                        "ws_error": self.ws_error,
+                    },
+                    expire=86400,
+                )
+        except Exception:
+            pass
+
+    async def _clear_ws_cooldown(self):
+        """Clears persisted WS cooldown once live ticks arrive or at new-day reset."""
+        try:
+            await redis_db.set_json("SYSTEM:UPSTOX_WS_COOLDOWN", {}, expire=60)
+        except Exception:
+            pass
+
+    async def _restore_ws_cooldown(self):
+        """Restores today's active 403/rate-limit cooldown on restart for the same token."""
+        try:
+            doc = await redis_db.get_json("SYSTEM:UPSTOX_WS_COOLDOWN")
+            if not isinstance(doc, dict) or not doc:
+                return
+            today_iso = self._today_ist_iso()
+            cur_hash = self._token_fingerprint(settings.UPSTOX_DATA_TOKEN)
+            if doc.get("date") != today_iso or doc.get("token_hash") != cur_hash:
+                await self._clear_ws_cooldown()
+                return
+            next_ts = float(doc.get("next_attempt_ts") or 0.0)
+            now_ts = time.time()
+            if next_ts > now_ts:
+                with self._ws_lock:
+                    self._consecutive_403 = max(self._consecutive_403, int(doc.get("consecutive_403") or 0))
+                    self._consecutive_ws_failures = max(
+                        self._consecutive_ws_failures, int(doc.get("consecutive_ws_failures") or 0)
+                    )
+                    self._next_ws_attempt_ts = max(self._next_ws_attempt_ts, next_ts)
+                    self._last_failure_kind = str(doc.get("failure_kind") or self._last_failure_kind)
+                    if doc.get("ws_error"):
+                        self.ws_error = str(doc["ws_error"])[:220]
+                logger.info(
+                    f"Restored active Upstox WS cooldown ({self._last_failure_kind}, "
+                    f"next retry in {round(next_ts - now_ts, 1)}s); Upstox REST + Groww + NSE feeds remain active."
+                )
+        except Exception:
+            pass
+
+    def _enter_offhours_standby(self, secs_to_active: float) -> float:
+        """Parks Upstox WS cleanly outside 08:30-15:45 IST without triggering /authorize or 403 churn."""
+        now_ts = time.time()
+        wait_s = max(1.0, float(secs_to_active)) if float(secs_to_active or 0.0) > 0 else 60.0
+        with self._ws_lock:
+            self.is_connected = False
+            self._connect_in_progress = False
+            self._attempt_failure_kind = ""
+            self._last_failure_kind = "OFF_HOURS_STANDBY"
+            self.ws_error = "Standby outside 08:30-15:45 IST (next WS attempt 08:30 IST)"
+            self._next_ws_attempt_ts = max(self._next_ws_attempt_ts, now_ts + wait_s)
+        if not self._offhours_standby_logged:
+            self._offhours_standby_logged = True
+            logger.info(
+                f"Upstox WebSocket in off-hours standby (requests only 08:30-15:45 IST; "
+                f"next session check in {round(wait_s / 60.0, 1)}m). Existing REST/Groww/NSE feeds remain active."
+            )
+        return wait_s
 
     async def _sync_status_to_redis(self):
         """Writes accurate Upstox WS & REST state into SYSTEM:UPSTOX_STATUS."""
@@ -865,10 +970,12 @@ class PrimaryDataNode:
                 "ws_error": self.ws_error or None,
                 "failure_kind": (self._last_failure_kind or None) if not self.is_connected else None,
                 "retry_in_s": retry_in_s,
+                "fallback_feed": "UPSTOX_WS" if self.is_connected else "UPSTOX_REST + GROWW + NSE",
                 "token_type": self._token_kind,
                 "instruments": self._subscribed_count,
             },
         )
+        await self._persist_ws_cooldown()
 
     def _record_failure_and_backoff(self, error_text: str, failure_kind: str, from_close: bool = False):
         """Updates error counters and computes the single unified next retry timestamp."""
@@ -1116,14 +1223,23 @@ class PrimaryDataNode:
             self._schedule_status_sync()
 
     async def _connect_ws_once(self, instrument_keys: List[str]):
-        """Acquires a fresh pre-authorized WSS URI and starts one clean WebSocket connection."""
+        """Acquires a fresh pre-authorized WSS URI and starts one clean WebSocket connection (08:30-15:45 IST only)."""
         if not instrument_keys or not self.is_running:
             return
+        from strategy_engine.state_builder import get_active_market_window_status
+
+        is_active_win, secs_to_active = get_active_market_window_status()
+        if not is_active_win:
+            self._enter_offhours_standby(secs_to_active)
+            await self._sync_status_to_redis()
+            return
+
         with self._ws_lock:
             if self.is_connected or self._connect_in_progress:
                 return
             self._connect_in_progress = True
             self._last_ws_attempt_ts = time.time()
+            self._offhours_standby_logged = False
 
         token = settings.UPSTOX_DATA_TOKEN
         self.configuration.access_token = token
@@ -1133,8 +1249,12 @@ class PrimaryDataNode:
         status_kind, ws_url, err_detail = await self._authorize_ws_url(token)
         if status_kind != "OK" or not ws_url:
             delay_s = self._record_failure_and_backoff(err_detail, status_kind, from_close=False)
-            logger.warning(f"Upstox WS authorize deferred ({status_kind}): {err_detail} — next retry in {round(delay_s, 1)}s")
+            logger.warning(
+                f"Upstox WS authorize deferred ({status_kind}): {err_detail} — "
+                f"next retry in {round(delay_s, 1)}s (using Upstox REST + Groww + NSE fallback)."
+            )
             await self._sync_status_to_redis()
+            await self.trigger_fallback()
             return
 
         await asyncio.to_thread(self.start_streamer_thread, instrument_keys, ws_url)
@@ -1383,11 +1503,29 @@ class PrimaryDataNode:
 
             asyncio.create_task(self.listen_for_subscriptions())
 
-            await self._connect_ws_once(instrument_keys)
+            from strategy_engine.state_builder import (
+                ensure_nse_holidays_loaded,
+                get_active_market_window_status,
+                is_market_open,
+            )
 
-            from strategy_engine.state_builder import get_active_market_window_status, is_market_open
+            await ensure_nse_holidays_loaded()
+            is_active_win, secs_to_active = get_active_market_window_status()
+            today_iso = self._today_ist_iso()
+            self._ws_session_date = today_iso
+            await self._restore_ws_cooldown()
+
+            if is_active_win:
+                if time.time() >= self._next_ws_attempt_ts:
+                    await self._connect_ws_once(instrument_keys)
+                else:
+                    await self._sync_status_to_redis()
+            else:
+                self._enter_offhours_standby(secs_to_active)
+                await self._sync_status_to_redis()
 
             while self.is_running:
+                await ensure_nse_holidays_loaded()
                 is_active_win, secs_to_active = get_active_market_window_status()
                 sleep_s = 5.0 if is_active_win else min(30.0, max(5.0, secs_to_active))
                 if not self.is_connected and self._next_ws_attempt_ts > 0:
@@ -1399,12 +1537,45 @@ class PrimaryDataNode:
                     break
 
                 now_ts = time.time()
+                await ensure_nse_holidays_loaded()
+                is_active_win, secs_to_active = get_active_market_window_status()
+                today_iso = self._today_ist_iso()
+
                 chain_interval = 300.0 if is_active_win else 1800.0
                 if (now_ts - self._last_chain_hydrate_ts) >= chain_interval:
                     try:
                         await self._hydrate_upstox_option_chain()
                     except Exception as he:
                         logger.debug(f"Periodic option chain refresh notice: {he}")
+
+                if not is_active_win:
+                    if self.is_connected or self._connect_in_progress or self.streamer is not None:
+                        logger.info(
+                            "Upstox WebSocket closing cleanly after market hours; resting until 08:30 IST "
+                            "next trading session to respect Upstox WS cooldowns."
+                        )
+                        await asyncio.to_thread(self._teardown_streamer)
+                    self._enter_offhours_standby(secs_to_active)
+                    await self._sync_status_to_redis()
+                    continue
+
+                # Daily 08:30 IST rollover inside active session resets prior-day error streaks once
+                if self._ws_session_date != today_iso:
+                    self._ws_session_date = today_iso
+                    self._offhours_standby_logged = False
+                    with self._ws_lock:
+                        self._consecutive_403 = 0
+                        self._consecutive_ws_failures = 0
+                        self._attempt_failure_kind = ""
+                        self._last_failure_kind = ""
+                        self.ws_error = ""
+                        self._next_ws_attempt_ts = 0.0
+                    await self._clear_ws_cooldown()
+                elif self._last_failure_kind == "OFF_HOURS_STANDBY":
+                    self._offhours_standby_logged = False
+                    with self._ws_lock:
+                        self._last_failure_kind = ""
+                        self.ws_error = ""
 
                 # Guard against a hung TLS/WS handshake leaving _connect_in_progress stuck True
                 if (
@@ -1429,7 +1600,7 @@ class PrimaryDataNode:
                     self._record_failure_and_backoff("Silent tick stall (>45s)", "TRANSIENT_DROP", from_close=True)
                     await self._sync_status_to_redis()
 
-                # Single unified reconnect coordinator (no duplicate on_close/SDK timers)
+                # Single unified reconnect coordinator (active window 08:30-15:45 IST ONLY)
                 if (
                     not self.is_connected
                     and not self._connect_in_progress
@@ -1452,8 +1623,15 @@ class PrimaryDataNode:
             await self.trigger_fallback()
 
     async def trigger_fallback(self):
-        logger.warning("Primary Upstox feed offline; relying on NSE/Groww/Yahoo Live Poller.")
-        await redis_db.publish_message("SYSTEM_ALERT", {"type": "UPSTOX_OFFLINE", "source": "Primary"})
+        now_ts = time.time()
+        if (now_ts - self._fallback_alert_ts) < 300.0:
+            return
+        self._fallback_alert_ts = now_ts
+        logger.warning("Primary Upstox WebSocket offline/standby; using existing Upstox REST + Groww + NSE Live Poller.")
+        await redis_db.publish_message(
+            "SYSTEM_ALERT",
+            {"type": "UPSTOX_OFFLINE", "source": "Primary", "fallback": "UPSTOX_REST + GROWW + NSE"},
+        )
 
     async def stop(self):
         self.is_running = False

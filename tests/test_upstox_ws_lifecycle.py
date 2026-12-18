@@ -34,22 +34,31 @@ class TestUpstoxWsLifecycle(unittest.IsolatedAsyncioTestCase):
         midday = ist.localize(datetime.datetime(2026, 12, 17, 11, 30, 0))
         maint = ist.localize(datetime.datetime(2026, 12, 17, 5, 0, 5))
 
-        # Active market 403 cooldown escalates cleanly: 60 -> 120 -> 240 -> 300
+        # Active market (08:30-15:45 IST) 403 cooldown escalates gently: 120 -> 300 -> 600 -> 900 -> 1800
         self.assertEqual(
             PrimaryDataNode._compute_reconnect_delay_s("FORBIDDEN_403", 1, 1, True, 0.0, midday),
-            60.0,
-        )
-        self.assertEqual(
-            PrimaryDataNode._compute_reconnect_delay_s("FORBIDDEN_403", 2, 2, True, 0.0, midday),
             120.0,
         )
         self.assertEqual(
+            PrimaryDataNode._compute_reconnect_delay_s("FORBIDDEN_403", 2, 2, True, 0.0, midday),
+            300.0,
+        )
+        self.assertEqual(
             PrimaryDataNode._compute_reconnect_delay_s("FORBIDDEN_403", 3, 3, True, 0.0, midday),
-            240.0,
+            600.0,
         )
         self.assertEqual(
             PrimaryDataNode._compute_reconnect_delay_s("FORBIDDEN_403", 4, 4, True, 0.0, midday),
-            300.0,
+            900.0,
+        )
+        self.assertEqual(
+            PrimaryDataNode._compute_reconnect_delay_s("FORBIDDEN_403", 5, 5, True, 0.0, midday),
+            1800.0,
+        )
+        # Off-hours (before 08:30 AM or after 15:45 IST / weekends / holidays): wait until next 08:30 AM IST
+        self.assertEqual(
+            PrimaryDataNode._compute_reconnect_delay_s("FORBIDDEN_403", 1, 1, False, 52200.0, midday),
+            52200.0,
         )
 
         # Transient drops always enforce >= 5s grace window so Upstox closes dropped slot
@@ -62,9 +71,13 @@ class TestUpstoxWsLifecycle(unittest.IsolatedAsyncioTestCase):
             10.0,
         )
 
-        # 503 Maintenance always waits >= 330s (clears 05:00-05:05 IST window)
+        # 503 Maintenance off-hours waits until 08:30 AM (>= 330s); during active window waits >= 330s
         self.assertEqual(
             PrimaryDataNode._compute_reconnect_delay_s("MAINTENANCE_503", 1, 0, False, 12600.0, maint),
+            12600.0,
+        )
+        self.assertEqual(
+            PrimaryDataNode._compute_reconnect_delay_s("MAINTENANCE_503", 1, 0, True, 0.0, maint),
             330.0,
         )
         self.assertEqual(
@@ -241,6 +254,100 @@ class TestUpstoxWsLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.node.is_running)
         self.assertFalse(self.node.is_connected)
         self.assertFalse(saved["SYSTEM:UPSTOX_STATUS"]["connected"])
+
+    async def test_offhours_gate_blocks_ws_before_0830_and_after_market_hours(self):
+        saved = {}
+
+        async def fake_set_json(key, val, expire=None):
+            saved[key] = val
+
+        with (
+            patch.object(primary_mod.redis_db, "set_json", side_effect=fake_set_json),
+            patch.object(self.node, "_authorize_ws_url", new=AsyncMock()) as mock_auth,
+            patch.object(self.node, "start_streamer_thread") as mock_start,
+            patch(
+                "strategy_engine.state_builder.get_active_market_window_status",
+                return_value=(False, 51300.0),
+            ),
+        ):
+            self.node.rest_valid = True
+            self.node.token_valid = True
+            await self.node._connect_ws_once(["NSE_INDEX|Nifty 50"])
+
+        mock_auth.assert_not_awaited()
+        mock_start.assert_not_called()
+        self.assertFalse(self.node.is_connected)
+        st = saved.get("SYSTEM:UPSTOX_STATUS")
+        self.assertIsNotNone(st)
+        self.assertEqual(st["failure_kind"], "OFF_HOURS_STANDBY")
+        self.assertEqual(st["fallback_feed"], "UPSTOX_REST + GROWW + NSE")
+        self.assertGreaterEqual(st["retry_in_s"], 51000.0)
+        self.assertNotIn("SYSTEM:UPSTOX_WS_COOLDOWN", saved)
+
+    async def test_cooldown_persistence_across_restarts_and_token_change_reset(self):
+        store = {}
+
+        async def fake_set_json(key, val, expire=None):
+            store[key] = val
+
+        async def fake_get_json(key):
+            return store.get(key)
+
+        with (
+            patch.object(primary_mod.redis_db, "set_json", side_effect=fake_set_json),
+            patch.object(primary_mod.redis_db, "get_json", side_effect=fake_get_json),
+            patch.object(self.node, "_authorize_ws_url", new=AsyncMock(return_value=("FORBIDDEN_403", "", "Authorize HTTP 403"))),
+            patch.object(self.node, "start_streamer_thread"),
+            patch("strategy_engine.state_builder.get_active_market_window_status", return_value=(True, 0.0)),
+            patch.object(primary_mod.settings, "UPSTOX_ANALYTICS_TOKEN", "tok_A"),
+        ):
+            self.node.rest_valid = True
+            await self.node._connect_ws_once(["NSE_INDEX|Nifty 50"])
+            self.assertIn("SYSTEM:UPSTOX_WS_COOLDOWN", store)
+            saved_next_ts = self.node._next_ws_attempt_ts
+
+            # New PrimaryDataNode instance (restart) with SAME token restores active cooldown
+            node2 = PrimaryDataNode()
+            node2.is_running = True
+            await node2._restore_ws_cooldown()
+            self.assertEqual(node2._consecutive_403, 1)
+            self.assertAlmostEqual(node2._next_ws_attempt_ts, saved_next_ts, places=1)
+
+        # Restart with a BRAND-NEW token clears stale 403 cooldown immediately
+        with (
+            patch.object(primary_mod.redis_db, "set_json", side_effect=fake_set_json),
+            patch.object(primary_mod.redis_db, "get_json", side_effect=fake_get_json),
+            patch.object(primary_mod.settings, "UPSTOX_ANALYTICS_TOKEN", "tok_B_fresh"),
+        ):
+            node3 = PrimaryDataNode()
+            await node3._restore_ws_cooldown()
+            self.assertEqual(node3._consecutive_403, 0)
+            self.assertEqual(node3._next_ws_attempt_ts, 0.0)
+            self.assertEqual(store["SYSTEM:UPSTOX_WS_COOLDOWN"], {})
+
+    async def test_market_window_boundary_at_0830_and_1545(self):
+        from strategy_engine.state_builder import get_active_market_window_status
+
+        ist = pytz.timezone("Asia/Kolkata")
+        before_0830 = ist.localize(datetime.datetime(2026, 12, 18, 8, 29, 0))
+        at_0830 = ist.localize(datetime.datetime(2026, 12, 18, 8, 30, 0))
+        in_market = ist.localize(datetime.datetime(2026, 12, 18, 15, 44, 59))
+        after_close = ist.localize(datetime.datetime(2026, 12, 18, 15, 45, 1))
+
+        ok1, wait1 = get_active_market_window_status(before_0830)
+        ok2, wait2 = get_active_market_window_status(at_0830)
+        ok3, wait3 = get_active_market_window_status(in_market)
+        ok4, wait4 = get_active_market_window_status(after_close)
+
+        self.assertFalse(ok1)
+        self.assertAlmostEqual(wait1, 60.0, places=1)
+        self.assertTrue(ok2)
+        self.assertEqual(wait2, 0.0)
+        self.assertTrue(ok3)
+        self.assertEqual(wait3, 0.0)
+        self.assertFalse(ok4)
+        # Friday 15:45:01 -> Monday 08:30:00 (~64.75h)
+        self.assertGreater(wait4, 200000.0)
 
 
 if __name__ == "__main__":
