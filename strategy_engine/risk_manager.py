@@ -335,15 +335,18 @@ class RiskManager:
         net_align: float = 80.0,
         total_eval: int = 0,
         idx_scale_v: float = 1.0,
+        runway: float = 0.0,
+        factor_veto: bool = False,
     ) -> bool:
         """
-        True when an ORB breakout is backed by verified multi-strike 15m option-writer
-        capitulation (CALL_WRITERS_UNWINDING / PUT_WRITERS_UNWINDING <= -500k 15m OI shift),
-        clean >=5000 CVD impulse, non-climax 5m tape, >=90 confidence, and LOW seller-trap risk.
+        True when an ORB breakout (or wide-OR VWAP-separated breakout with >=25pt 15m
+        impulse) is backed by verified multi-strike 15m option-writer capitulation
+        (CALL_WRITERS_UNWINDING / PUT_WRITERS_UNWINDING), clean >=5000 CVD impulse,
+        non-climax 5m tape, >=90 confidence, and LOW seller-trap risk.
         """
         if not (is_call or is_put) or entry_conf < 90.0:
             return False
-        if total_eval >= 16 and net_align < 76.0:
+        if factor_veto and total_eval >= 16 and net_align < 76.0:
             return False
 
         qi_d = qi if isinstance(qi, dict) else {}
@@ -352,20 +355,110 @@ class RiskManager:
 
         oi_unwind = str(qi_d.get("oi_unwind_signal") or "").upper()
         if is_call:
-            return (
+            orb_ok = (
                 orb_state == "ABOVE_ORB_HIGH"
+                or (
+                    orb_state == "INSIDE_ORB"
+                    and runway <= (-18.0 * idx_scale_v)
+                    and mom_15m_signed >= (25.0 * idx_scale_v)
+                )
+            )
+            return (
+                orb_ok
                 and oi_unwind == "CALL_WRITERS_UNWINDING"
                 and (12.0 * idx_scale_v) <= mom_5m_signed < (55.0 * idx_scale_v)
                 and mom_15m_signed >= (15.0 * idx_scale_v)
                 and (not has_cvd or dcvd >= 5000)
             )
-        return (
+        orb_ok = (
             orb_state == "BELOW_ORB_LOW"
+            or (
+                orb_state == "INSIDE_ORB"
+                and runway >= (18.0 * idx_scale_v)
+                and mom_15m_signed <= (-25.0 * idx_scale_v)
+            )
+        )
+        return (
+            orb_ok
             and oi_unwind == "PUT_WRITERS_UNWINDING"
             and (-55.0 * idx_scale_v) < mom_5m_signed <= (-12.0 * idx_scale_v)
             and mom_15m_signed <= (-15.0 * idx_scale_v)
             and (not has_cvd or dcvd <= -5000)
         )
+
+    @staticmethod
+    def is_verified_directional_flow(
+        is_call: bool,
+        is_put: bool,
+        is_bn: bool,
+        has_cvd: bool,
+        dcvd: int,
+        of: Optional[Dict[str, Any]],
+        qi: Optional[Dict[str, Any]],
+        bn_st: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Synchronizes RiskManager CVD orderflow confirmation with QuantAlpha's
+        multi-pillar bull_flow_ok / bear_flow_ok logic: accepts >=1200 blended CVD,
+        or non-negative CVD (>=0) backed by CVD z-score >=0.20, heavyweight 15m
+        momentum >=0.10%, and either BankNifty momentum or option OI confirmation
+        (mirrored for PUT).
+        """
+        if not has_cvd:
+            return True
+        if is_call and dcvd >= 1200:
+            return True
+        if is_put and dcvd <= -1200:
+            return True
+
+        of_d = of if isinstance(of, dict) else {}
+        qi_d = qi if isinstance(qi, dict) else {}
+        cvd_z_key = "banknifty_cvd_zscore" if is_bn else "nifty_cvd_zscore"
+        raw_cvd_z = of_d.get(cvd_z_key)
+        cvd_z = float(raw_cvd_z) if (cvd_z_key in of_d and raw_cvd_z is not None) else None
+        hw_mom_15m = float(qi_d.get("hw_momentum_15m_pct") or 0.0) if not is_bn else 0.0
+
+        oi_dir = 0
+        if not is_bn:
+            oi_unwind = str(qi_d.get("oi_unwind_signal") or "NONE").upper()
+            ce_shift_15m = int(qi_d.get("ce_oi_shift_15m") or 0)
+            pe_shift_15m = int(qi_d.get("pe_oi_shift_15m") or 0)
+            ce_shift_5m = int(qi_d.get("ce_oi_shift_5m") or 0)
+            pe_shift_5m = int(qi_d.get("pe_oi_shift_5m") or 0)
+            if oi_unwind == "CALL_WRITERS_UNWINDING" or (
+                pe_shift_15m >= 1_200_000 and pe_shift_15m >= max(ce_shift_15m * 1.6, ce_shift_15m + 800_000)
+            ):
+                oi_dir = 1
+            elif oi_unwind == "PUT_WRITERS_UNWINDING" or (
+                ce_shift_15m >= 1_200_000 and ce_shift_15m >= max(pe_shift_15m * 1.6, pe_shift_15m + 800_000)
+            ):
+                oi_dir = -1
+            elif ce_shift_5m <= -350_000 and pe_shift_5m >= 0:
+                oi_dir = 1
+            elif pe_shift_5m <= -350_000 and ce_shift_5m >= 0:
+                oi_dir = -1
+
+        bn_d = bn_st if isinstance(bn_st, dict) else {}
+        bn_m5 = float(bn_d.get("momentum_5m_pts") or 0.0) if bn_d else 0.0
+        bn_m15 = float(bn_d.get("momentum_15m_pts") or 0.0) if bn_d else 0.0
+        bn_aligned_bull = is_bn or (not bn_d) or (bn_m5 >= 8.0 and bn_m15 >= 15.0)
+        bn_aligned_bear = is_bn or (not bn_d) or (bn_m5 <= -8.0 and bn_m15 <= -15.0)
+
+        if is_call:
+            return (
+                dcvd >= 0
+                and (cvd_z is None or cvd_z >= 0.20)
+                and hw_mom_15m >= 0.10
+                and (bn_aligned_bull or oi_dir > 0)
+            )
+        if is_put:
+            return (
+                dcvd <= 0
+                and (cvd_z is None or cvd_z <= -0.20)
+                and hw_mom_15m <= -0.10
+                and (bn_aligned_bear or oi_dir < 0)
+            )
+        return False
 
     @staticmethod
     def is_verified_mean_reversion_fade(
@@ -2422,9 +2515,11 @@ class RiskManager:
         gap-fill fades without consensus, or LONG_GAMMA_PIN MaxPain headwinds.
         """
         st = decision.get("_short_term")
+        bn_st = decision.get("_bn_short_term")
         qi = decision.get("_quant_intel")
         qsig = decision.get("_quant_signal")
         of = decision.get("_orderflow")
+        state_doc = None
         if not isinstance(st, dict) or not st or not isinstance(qi, dict):
             state_doc = await redis_db.get_json("FULL_MARKET_STATE") or {}
             idx_key = "BANKNIFTY" if "BANK" in (symbol + str(decision.get("instrument") or "")).upper() else "NIFTY50"
@@ -2480,12 +2575,25 @@ class RiskManager:
         is_bn = "BANK" in (symbol + str(decision.get("instrument") or "")).upper()
         idx_scale_v = 2.5 if is_bn else 1.0
         qi_opt = {} if is_bn else qi
+        if not isinstance(bn_st, dict) or not bn_st:
+            bn_st = (((state_doc or {}).get("indices") or {}).get("BANKNIFTY") or {}).get("short_term") or {} if not is_bn else {}
+        runway = float(st.get("runway_to_vwap_pts") or 0.0)
         cvd_key = "delta_banknifty_cvd_1m" if is_bn else "delta_nifty_cvd_1m"
         cvd_3m_key = "delta_banknifty_cvd_3m" if is_bn else "delta_nifty_cvd_3m"
         has_cvd = isinstance(of, dict) and (cvd_key in of)
         dcvd_1m = int((of or {}).get(cvd_key) or 0)
         dcvd_3m = (of or {}).get(cvd_3m_key)
         dcvd = int(round(0.55 * dcvd_1m + 0.45 * (float(dcvd_3m) / 3.0))) if dcvd_3m is not None else dcvd_1m
+        dir_flow_ok = self.is_verified_directional_flow(
+            is_call=is_call,
+            is_put=is_put,
+            is_bn=is_bn,
+            has_cvd=has_cvd,
+            dcvd=dcvd,
+            of=of,
+            qi=qi_opt,
+            bn_st=bn_st,
+        )
 
         # Pre-evaluate verified Squeeze & Reversal-Fade flags BEFORE day-anchored scorecard/ORB/EMA gates
         # so confirmed top/bottom reversals & writer-unwind breakouts are NEVER dead-code-blocked!
@@ -2502,6 +2610,8 @@ class RiskManager:
             net_align=net_align,
             total_eval=total_eval,
             idx_scale_v=idx_scale_v,
+            runway=runway,
+            factor_veto=factor_veto,
         )
         oi_unwind_chk = str((qi_opt or {}).get("oi_unwind_signal") or "").upper()
         seller_trap_chk = str((qi_opt or {}).get("seller_trap_risk") or "LOW").upper()
@@ -2559,7 +2669,6 @@ class RiskManager:
             if st.get("short_term_regime") == "RANGE_CHOP" and mom_5m < 15.0 and mom_15m < 25.0:
                 return "SCALP_LOW_VELOCITY"
 
-        runway = float(st.get("runway_to_vwap_pts") or 0.0)
         # Positive runway >= 35 means spot is >= 35 pts BELOW VWAP (counter-trend for CALL)
         # Negative runway <= -35 means spot is >= 35 pts ABOVE VWAP (counter-trend for PUT)
         is_counter_vwap = (is_call and runway >= 35.0) or (is_put and runway <= -35.0)
@@ -2576,11 +2685,11 @@ class RiskManager:
             if is_put and (mom_5m_signed > (-5.0 * idx_scale_v) or mom_15m_signed > (-15.0 * idx_scale_v)):
                 return "SNIPER_WEAK_MOMENTUM:PUT_UNCONFIRMED"
 
-        # Institutional Orderflow (1m/3m Futures CVD) confirmation when telemetry present (waived for freshly triggered narrow ORB breakouts)
-        if has_cvd and not validated_orb_llm_ok:
-            if is_call and dcvd < 1500:
+        # Institutional Orderflow (1m/3m Futures CVD + multi-pillar flow) confirmation
+        if has_cvd and not validated_orb_llm_ok and not dir_flow_ok:
+            if is_call:
                 return "SNIPER_CVD_UNCONFIRMED:CALL_NEGATIVE_TAPE"
-            if is_put and dcvd > -1500:
+            if is_put:
                 return "SNIPER_CVD_UNCONFIRMED:PUT_POSITIVE_TAPE"
 
         if is_call and gap_type == "GAP_UP_FILLING" and orb_state != "ABOVE_ORB_HIGH":
@@ -2662,7 +2771,10 @@ class RiskManager:
                 and (
                     (
                         is_call
-                        and orb_state != "BELOW_ORB_LOW"
+                        and (
+                            orb_state == "ABOVE_ORB_HIGH"
+                            or (orb_state == "INSIDE_ORB" and runway <= -18.0 and mom_15m_signed >= 25.0)
+                        )
                         and oi_unwind_chk == "CALL_WRITERS_UNWINDING"
                         and 9.0 <= mom_5m_signed < 52.0
                         and mom_15m_signed >= 15.0
@@ -2670,7 +2782,10 @@ class RiskManager:
                     )
                     or (
                         is_put
-                        and orb_state != "ABOVE_ORB_HIGH"
+                        and (
+                            orb_state == "BELOW_ORB_LOW"
+                            or (orb_state == "INSIDE_ORB" and runway >= 18.0 and mom_15m_signed <= -25.0)
+                        )
                         and oi_unwind_chk == "PUT_WRITERS_UNWINDING"
                         and -52.0 < mom_5m_signed <= -9.0
                         and mom_15m_signed <= -15.0
@@ -2678,24 +2793,57 @@ class RiskManager:
                     )
                 )
             )
-            squeeze_adx_ok = (squeeze_unwind_ok or squeeze_orb_late_ok or squeeze_adx_std_ok) and adx_f_val >= 16.5
+            squeeze_impulse_adx_ok = (
+                (not has_cvd)
+                or (is_call and (dcvd >= 5000 or brk_ovr_adx == "CALL_BREAKOUT_ADX_WAIVED"))
+                or (is_put and (dcvd <= -5000 or brk_ovr_adx == "PUT_BREAKOUT_ADX_WAIVED"))
+            )
+            squeeze_adx_ok = (squeeze_unwind_ok or squeeze_orb_late_ok or squeeze_adx_std_ok) and (
+                adx_f_val >= (14.5 if squeeze_impulse_adx_ok else 16.5)
+            )
             vwap_trend_adx_ok = (
                 setup_tag_raw == "VWAP_ACCEPTANCE_TREND_DRIVE"
                 and adx_f_val >= 19.5
                 and entry_conf >= 91.0
+                and dir_flow_ok
                 and (
-                    (is_call and orb_state == "ABOVE_ORB_HIGH" and ema_c_adx == "BULLISH" and mom_15m_signed >= (35.0 * idx_scale_v) and (not has_cvd or dcvd >= 1500))
-                    or (is_put and orb_state == "BELOW_ORB_LOW" and ema_c_adx == "BEARISH" and mom_15m_signed <= (-35.0 * idx_scale_v) and (not has_cvd or dcvd <= -1500))
+                    (is_call and orb_state == "ABOVE_ORB_HIGH" and ema_c_adx == "BULLISH" and mom_15m_signed >= (35.0 * idx_scale_v))
+                    or (is_put and orb_state == "BELOW_ORB_LOW" and ema_c_adx == "BEARISH" and mom_15m_signed <= (-35.0 * idx_scale_v))
                 )
             )
-            if not (strong_orb or v_rev_call or v_rev_put or orb_trend_breakout or brk_override_ok or squeeze_adx_ok or vwap_trend_adx_ok):
+            hhmm_adx_chk = str((decision.get("_session_ctx") or {}).get("market_time") or (state_doc or {}).get("market_time") or "")[:5]
+            outside_lunch_chop = True if len(hhmm_adx_chk) < 5 else not ("11:30" <= hhmm_adx_chk < "13:30")
+            pullback_hh_hl_trend_ok = (
+                setup_tag_raw == "TREND_PULLBACK_TO_VALUE"
+                and adx_f_val >= 14.5
+                and outside_lunch_chop
+                and entry_conf >= 92.0
+                and dir_flow_ok
+                and (
+                    (
+                        is_call
+                        and orb_state == "ABOVE_ORB_HIGH"
+                        and ema_c_adx == "BULLISH"
+                        and mkt_st_adx in ("HH_HL_UPTREND", "BULLISH_CHOCH")
+                        and runway <= (-20.0 * idx_scale_v)
+                    )
+                    or (
+                        is_put
+                        and orb_state == "BELOW_ORB_LOW"
+                        and ema_c_adx == "BEARISH"
+                        and mkt_st_adx in ("LH_LL_DOWNTREND", "BEARISH_CHOCH")
+                        and runway >= (20.0 * idx_scale_v)
+                    )
+                )
+            )
+            if not (strong_orb or v_rev_call or v_rev_put or orb_trend_breakout or brk_override_ok or squeeze_adx_ok or vwap_trend_adx_ok or pullback_hh_hl_trend_ok):
                 return "LOW_TREND_ADX:CHOP_GUARD"
 
         # Sniper Institutional ORB Gate: block entries inside stale morning Opening Range chop
         # UNLESS a post-10:15 consolidation expansion breakout OR wide-OR trend drive confirms!
         setup_u = str(decision.get("setup") or "").upper()
         or_width_v = float(st.get("or_width_pts") or 0.0)
-        hhmm_chk = str((decision.get("_session_ctx") or {}).get("market_time") or "")[:5]
+        hhmm_chk = str((decision.get("_session_ctx") or {}).get("market_time") or (state_doc or {}).get("market_time") or "")[:5]
         post_ib = (hhmm_chk >= "10:15") if len(hhmm_chk) == 5 else False
         consol_break_ok = (
             setup_u in ("CONSOLIDATION_EXPANSION_BREAKOUT", "VWAP_ACCEPTANCE_TREND_DRIVE")
@@ -2709,7 +2857,7 @@ class RiskManager:
                 and ((is_call and dcvd >= 1500) or (is_put and dcvd <= -1500) or not has_cvd)
             )
         )
-        if orb_state == "INSIDE_ORB" and not consol_break_ok and not mean_rev_fade_ok:
+        if orb_state == "INSIDE_ORB" and not consol_break_ok and not mean_rev_fade_ok and not squeeze_unwind_ok:
             strong_inside_impulse = (
                 entry_conf >= 92.0
                 and abs(mom_5m_signed) >= (25.0 * idx_scale_v)
@@ -3241,6 +3389,21 @@ class RiskManager:
                     pos["trailing_sl"] = locked_be
                     hard_sl = max(hard_sl, locked_be)
 
+                # Stage-2 Intermediate Profit Step-Lock: close the +15.5pt BE -> +36pt Runner dead-zone
+                # so +21.5..+35pt swings retain ~42% of MFE instead of retracing to flat +6pt BE
+                step2_trig = max(
+                    45.0 if is_bank else 21.5,
+                    min(50.0 if is_bank else 23.5, round(init_r_dist * 1.08, 2)),
+                )
+                if profit_pts >= step2_trig and not pos.get("manual_override"):
+                    step2_min_pad = be_fee_pad + (6.0 if is_bank else 3.0)
+                    step2_floor = round(avg_price + max(step2_min_pad, profit_pts * 0.42), 2)
+                    prev_step2_val = float(pos.get("trailing_sl") or 0.0)
+                    locked_step2 = max(prev_step2_val, step2_floor)
+                    pos["breakeven_locked"] = True
+                    pos["trailing_sl"] = locked_step2
+                    hard_sl = max(hard_sl, locked_step2)
+
                 pos["stop_loss"] = hard_sl
 
                 if (hold_time >= 10.0 or custom_sl > 0) and ltp <= hard_sl:
@@ -3326,7 +3489,7 @@ class RiskManager:
                     }
 
                 eff_tsl_trig = max(round(init_r_dist * 1.55, 2), round(tsl_trigger_pts * 1.25, 2) if ema9_hold_runner else tsl_trigger_pts)
-                struct_runner_trig = max(round(eff_tsl_trig * 1.18, 2), round(avg_price * 0.18, 2))
+                struct_runner_trig = max(round(eff_tsl_trig * 1.05, 2), round(avg_price * 0.15, 2))
                 run_tsl_active = (profit_pts >= eff_tsl_trig) if struct_idx_stop <= 0 else (profit_pts >= struct_runner_trig)
                 if pos.get("manual_override") and custom_sl > 0:
                     run_tsl_active = False
@@ -3363,13 +3526,18 @@ class RiskManager:
                 elif pos.get("breakeven_locked") and float(pos.get("trailing_sl") or 0.0) > 0:
                     if ltp <= float(pos["trailing_sl"]):
                         tsl_v = float(pos["trailing_sl"])
-                        logger.info(f"BREAKEVEN COST-LOCK HIT [{self.mode}] for {symbol} @ ₹{ltp} (floor ₹{tsl_v})")
+                        if tsl_v > round(be_floor + (5.0 if is_bank else 2.0), 2):
+                            logger.info(f"DYNAMIC PROFIT-LOCK HIT [{self.mode}] for {symbol} @ ₹{ltp} (floor ₹{tsl_v})")
+                            exit_txt = f"Dynamic Profit-Lock SL Hit (₹{ltp} <= ₹{tsl_v})"
+                        else:
+                            logger.info(f"BREAKEVEN COST-LOCK HIT [{self.mode}] for {symbol} @ ₹{ltp} (floor ₹{tsl_v})")
+                            exit_txt = f"Breakeven Cost-Lock Hit (₹{ltp} <= ₹{tsl_v})"
                         return {
                             "action": side,
                             "symbol": symbol,
                             "qty": abs(qty),
                             "confidence": 100,
-                            "reason": f"Breakeven Cost-Lock Hit (₹{ltp} <= ₹{tsl_v})",
+                            "reason": exit_txt,
                         }
 
                 # Structural Index Stop + Spot Chandelier Trail (+4.0 ATR trigger, 1.6 ATR trail width)

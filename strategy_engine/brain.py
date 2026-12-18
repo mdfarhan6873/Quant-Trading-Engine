@@ -618,6 +618,7 @@ class StrategyBrain:
                         decision["_data_age_seconds"] = (state_dict.get("data_sources") or {}).get("data_age_seconds")
                         decision["_ref_opt_quotes"] = ref_opt_quotes
                         decision["_short_term"] = ((state_dict.get("indices") or {}).get(idx_k) or {}).get("short_term") or {}
+                        decision["_bn_short_term"] = ((state_dict.get("indices") or {}).get("BANKNIFTY") or {}).get("short_term") or {}
                         decision["_quant_intel"] = state_dict.get("quant_intel") or {}
                         decision["_quant_signal"] = state_dict.get("quant_signal_banknifty" if idx_k == "BANKNIFTY" else "quant_signal") or {}
                         decision["_macro_embargo"] = state_dict.get("macro_embargo") or {}
@@ -632,7 +633,7 @@ class StrategyBrain:
                             decision["_dte"] = float(exp_ctx_doc[exp_dte_key])
                         await self.risk_manager.process_decision(decision)
                         log_ft_exec = bool(decision.pop("_log_fasttrack_exec", False))
-                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_vix_ltp", "_vix_chg_pct", "_dte"):
+                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_bn_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_vix_ltp", "_vix_chg_pct", "_dte"):
                             decision.pop(tmp_k, None)
                         rc_after = decision.get("risk_controls") or {}
                         exec_auth = bool(rc_after.get("execution_authorized"))

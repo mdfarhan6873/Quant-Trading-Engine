@@ -1737,10 +1737,15 @@ def run_offline_unit_checks():
             await quant_rm.paper_trader.hydrate_from_redis()
             no_premature_be = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
             assert no_premature_be is None, f"Premature BE lock must NOT choke +0.6R open trades: {no_premature_be}"
-            quant_rm.paper_trader.open_positions["OPT:NIFTY:25500PE"]["highest_price"] = 185.00
+            quant_rm.paper_trader.open_positions["OPT:NIFTY:25500PE"]["highest_price"] = 179.00
             await redis_db.set_json("PAPER_POSITIONS", quant_rm.paper_trader.open_positions)
             be_cmd = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
             assert be_cmd and "Breakeven Cost-Lock" in be_cmd.get("reason", ""), f"Expected +1.1R Breakeven Lock exit, got {be_cmd}"
+
+            quant_rm.paper_trader.open_positions["OPT:NIFTY:25500PE"]["highest_price"] = 185.00
+            await redis_db.set_json("PAPER_POSITIONS", quant_rm.paper_trader.open_positions)
+            step2_cmd = await quant_rm._evaluate_position_risk_rules(quant_rm.paper_trader.open_positions, wed_morning)
+            assert step2_cmd and "Dynamic Profit-Lock SL Hit" in step2_cmd.get("reason", ""), f"Expected Stage-2 Profit-Lock SL exit, got {step2_cmd}"
 
             await redis_db.set_json("PAPER_POSITIONS", {
                 "OPT:NIFTY:25600PE": {"net_qty": 65, "avg_price": 150.0, "highest_price": 190.0, "entry_time": time.time() - 120.0}
