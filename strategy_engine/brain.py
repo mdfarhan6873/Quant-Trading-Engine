@@ -148,12 +148,24 @@ class StrategyBrain:
         spot = float(idx_doc["ltp"])
         opt_side = "CE" if rec_action == "ENTER_CALL" else "PE"
         chain_idx = (((state_dict.get("options_data") or {}).get("chain") or {}).get(opt_pfx)) or {}
+        qi_ft = state_dict.get("quant_intel") or {}
+        exp_ft = state_dict.get("expiry_context") or {}
+        is_0dte_ft = bool(exp_ft.get("is_nifty_expiry_day"))
+        iv_rv_ft = qi_ft.get("iv_to_rv_ratio")
+        prefer_convexity_ft = (
+            opt_pfx == "NIFTY"
+            and not is_0dte_ft
+            and str(qi_ft.get("gamma_regime") or "").upper() == "SHORT_GAMMA_ACCELERATOR"
+            and iv_rv_ft is not None
+            and float(iv_rv_ft) <= 1.05
+        )
         symbol = RiskManager.select_optimal_itm_symbol(
             spot_px=spot,
             opt_side=opt_side,
             chain=chain_idx,
             idx_key=opt_pfx,
             base_lot=(30 if idx_k == "BANKNIFTY" else 65),
+            prefer_convexity=prefer_convexity_ft,
         )
         if not symbol:
             atm = int(round(spot / float(step))) * step
@@ -233,6 +245,7 @@ class StrategyBrain:
         oi_unwind = str(qi.get("oi_unwind_signal") or "NONE").upper()
         brk_ovr = str(qi.get("breakout_momentum_override") or "NONE").upper()
         gamma_reg = str(qi.get("gamma_regime") or "").upper()
+        env_pos = str(qi.get("envelope_position") or "").upper()
         score_conv = float(summary.get("quant_conviction_score") or 0.0)
         alpha_action = str(qsig.get("recommended_action") or "OBSERVE").upper()
         rev_det = str(qsig.get("reversal_detected") or "NONE").upper()
@@ -250,6 +263,7 @@ class StrategyBrain:
         breakout_hot = (
             alpha_action in ("ENTER_CALL", "ENTER_PUT")
             or rev_det != "NONE"
+            or env_pos in ("AT_EXPECTED_UPPER", "AT_EXPECTED_LOWER")
             or oi_unwind in ("CALL_WRITERS_UNWINDING", "PUT_WRITERS_UNWINDING")
             or brk_ovr in ("CALL_BREAKOUT_ADX_WAIVED", "PUT_BREAKOUT_ADX_WAIVED")
             or gamma_reg == "SHORT_GAMMA_ACCELERATOR"

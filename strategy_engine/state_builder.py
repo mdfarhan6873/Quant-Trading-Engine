@@ -388,6 +388,36 @@ def _calc_atr_adx(bars_ohlc: List[Dict[str, float]], period: int = 14) -> tuple[
     return atr_out, adx_out, pdi_out, mdi_out
 
 
+def compute_realized_volatility_pct(bars: List[Dict[str, Any]], window_bars: int = 15) -> Optional[float]:
+    """
+    Computes annualized intraday Realized Volatility (%) from contiguous 1-minute close log returns
+    using NSE cash/F&O calendar scaling (252 sessions * 375 mins/day).
+    """
+    if not bars or len(bars) < 7:
+        return None
+    tail = bars[-(max(7, int(window_bars)) + 1) :]
+    sq_sum = 0.0
+    n_rets = 0
+    for i in range(1, len(tail)):
+        c0 = float(tail[i - 1].get("close") or 0.0)
+        c1 = float(tail[i].get("close") or 0.0)
+        t0 = int(tail[i - 1].get("timestamp") or 0)
+        t1 = int(tail[i].get("timestamp") or 0)
+        if c0 <= 0 or c1 <= 0:
+            continue
+        if t0 > 0 and t1 > 0 and (t1 - t0) > 300:
+            continue
+        log_r = math.log(c1 / c0)
+        if abs(log_r) >= 0.03:
+            continue
+        sq_sum += log_r * log_r
+        n_rets += 1
+    if n_rets < 6:
+        return None
+    rv_annual = math.sqrt((252.0 * 375.0 / n_rets) * sq_sum) * 100.0
+    return round(max(1.0, min(150.0, rv_annual)), 2)
+
+
 def compute_short_term_technicals(
     candles: List[Dict[str, Any]],
     spot: float = 0.0,
@@ -866,6 +896,10 @@ def compute_short_term_technicals(
     if pa_intel["consolidation_breakout"] and not consolidation_breakout:
         consolidation_breakout = pa_intel["consolidation_breakout"]
 
+    rv_src = today_bars if len(today_bars) >= 7 else valid_bars[-61:]
+    rv_15m_pct = compute_realized_volatility_pct(rv_src, window_bars=15)
+    rv_60m_pct = compute_realized_volatility_pct(rv_src, window_bars=60)
+
     return {
         "momentum_5m_pts": mom_5m,
         "momentum_15m_pts": mom_15m,
@@ -921,6 +955,8 @@ def compute_short_term_technicals(
         "bars_5m_count": len(bars_5m),
         "bars_session_date": latest_bar_day or None,
         "is_prior_session_bars": is_prior_session_bars,
+        "rv_15m_pct": rv_15m_pct,
+        "rv_60m_pct": rv_60m_pct,
     }
 
 
@@ -1231,7 +1267,8 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     else:
         pin_risk = "LOW"
 
-    # ATM Straddle, IV Skew & ATM±3 Core ΔOI Skew
+    # ATM Straddle, IV Skew, Expected Move Envelope & ATM±3 Core ΔOI Skew
+    atm_strike = int(round(spot / 50.0)) * 50 if spot > 0 else 0
     atm_straddle = 0.0
     implied_move = 0.0
     ce_iv_atm = 0.0
@@ -1240,7 +1277,7 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
     ce_doi_core = 0
     pe_doi_core = 0
     if spot > 0 and chain:
-        atm = int(round(spot / 50.0)) * 50
+        atm = atm_strike
         atm_ce = chain.get(f"{atm}CE") or {}
         atm_pe = chain.get(f"{atm}PE") or {}
         ce_p = float(atm_ce.get("ltp") or 0.0)
@@ -1264,6 +1301,51 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
                 ce_doi_core += doi
             elif k.endswith("PE"):
                 pe_doi_core += doi
+
+    atm_iv_pct = (
+        round((ce_iv_atm + pe_iv_atm) * 0.5, 2)
+        if (ce_iv_atm > 0 and pe_iv_atm > 0)
+        else (ce_iv_atm or pe_iv_atm)
+    )
+    rv_15m_pct = st.get("rv_15m_pct")
+    rv_60m_pct = st.get("rv_60m_pct")
+    ref_rv_pct = float(rv_60m_pct if rv_60m_pct is not None else (rv_15m_pct or 0.0))
+    iv_to_rv_ratio = round(atm_iv_pct / max(1.0, ref_rv_pct), 2) if (atm_iv_pct > 0 and ref_rv_pct > 1.0) else None
+    delta_iv_5m_val = opt.get("NIFTY_DELTA_IV_5M")
+    mom15_vol = float(st.get("momentum_15m_pts") or 0.0)
+    adx_vol = float(st.get("adx14_5m") or 25.0)
+    if rv_15m_pct is not None and float(rv_15m_pct) >= 22.0 and abs(mom15_vol) < 12.0 and adx_vol < 17.5:
+        vol_regime = "HIGH_VAR_WHIPSAW_DRAG"
+    elif iv_to_rv_ratio is not None:
+        if iv_to_rv_ratio >= 1.30 and delta_iv_5m_val is not None and float(delta_iv_5m_val) <= -1.0:
+            vol_regime = "OVERPRICED_IV_CRUSH"
+        elif iv_to_rv_ratio <= 0.95:
+            vol_regime = "UNDERPRICED_CONVEXITY"
+        elif iv_to_rv_ratio >= 1.25:
+            vol_regime = "ELEVATED_IV_PREMIUM"
+        else:
+            vol_regime = "FAIR_VOLATILITY"
+    else:
+        vol_regime = "UNAVAILABLE"
+
+    call_gamma_wall = float(opt.get("NIFTY_CALL_GAMMA_WALL") or 0.0)
+    put_gamma_wall = float(opt.get("NIFTY_PUT_GAMMA_WALL") or 0.0)
+    zero_gamma_side = (
+        ("ABOVE_ZERO_GAMMA" if spot > zero_gamma_strike else ("BELOW_ZERO_GAMMA" if spot < zero_gamma_strike else "AT_ZERO_GAMMA"))
+        if (spot > 0 and zero_gamma_strike > 0)
+        else "UNAVAILABLE"
+    )
+    session_anchor = float(nifty.get("open") or 0.0) or float(nifty.get("prev_close") or 0.0) or float(nifty.get("spot_eq_vwap") or 0.0)
+    session_upper = round(session_anchor + implied_move, 1) if (session_anchor > 0 and implied_move > 0) else 0.0
+    session_lower = round(session_anchor - implied_move, 1) if (session_anchor > 0 and implied_move > 0) else 0.0
+    if spot > 0 and session_upper > 0 and spot >= (session_upper - 12.0):
+        envelope_position = "AT_EXPECTED_UPPER"
+    elif spot > 0 and session_lower > 0 and spot <= (session_lower + 12.0):
+        envelope_position = "AT_EXPECTED_LOWER"
+    elif session_upper > 0 and session_lower > 0:
+        envelope_position = "INSIDE_ENVELOPE"
+    else:
+        envelope_position = "UNAVAILABLE"
 
     ce_oi_shift_15m = int(opt.get("NIFTY_CE_OI_SHIFT_15M") or 0)
     pe_oi_shift_15m = int(opt.get("NIFTY_PE_OI_SHIFT_15M") or 0)
@@ -1425,18 +1507,37 @@ def compute_institutional_quant_intel(state_dict: Dict[str, Any]) -> Dict[str, A
         breakout_override = "NONE"
 
     oc_matrix = _analyze_option_chain_matrix(chain, spot, ce_oi_shift_15m, pe_oi_shift_15m)
+    eff_call_gamma_wall = call_gamma_wall if call_gamma_wall > 0 else float(oc_matrix.get("call_wall_strike") or 0.0)
+    eff_put_gamma_wall = put_gamma_wall if put_gamma_wall > 0 else float(oc_matrix.get("put_wall_strike") or 0.0)
 
     return {
         "gamma_regime": gamma_regime,
         "max_pain_dist_pts": mp_dist,
         "pin_risk": pin_risk,
+        "atm_strike": atm_strike,
         "atm_straddle_px": atm_straddle,
         "implied_move_pts": implied_move,
         "ce_iv_atm": ce_iv_atm,
         "pe_iv_atm": pe_iv_atm,
+        "atm_iv_pct": atm_iv_pct,
+        "rv_15m_pct": rv_15m_pct,
+        "rv_60m_pct": rv_60m_pct,
+        "iv_to_rv_ratio": iv_to_rv_ratio,
+        "vol_regime": vol_regime,
         "iv_skew_pct": iv_skew_pct,
         "expected_upper": round(spot + implied_move, 1) if (spot > 0 and implied_move > 0) else 0.0,
         "expected_lower": round(spot - implied_move, 1) if (spot > 0 and implied_move > 0) else 0.0,
+        "session_upper": session_upper,
+        "session_lower": session_lower,
+        "envelope_position": envelope_position,
+        "call_gamma_wall": eff_call_gamma_wall,
+        "put_gamma_wall": eff_put_gamma_wall,
+        "zero_gamma_side": zero_gamma_side,
+        "delta_ce_iv_5m": opt.get("NIFTY_DELTA_CE_IV_5M"),
+        "delta_pe_iv_5m": opt.get("NIFTY_DELTA_PE_IV_5M"),
+        "delta_iv_skew_5m": opt.get("NIFTY_DELTA_IV_SKEW_5M"),
+        "synthetic_basis_pts": opt.get("NIFTY_SYNTHETIC_BASIS_PTS"),
+        "synthetic_basis_5m": opt.get("NIFTY_SYNTHETIC_BASIS_5M"),
         "ce_oi_delta_core": ce_doi_core,
         "pe_oi_delta_core": pe_doi_core,
         "ce_oi_shift_5m": ce_oi_shift_5m,
@@ -2310,6 +2411,8 @@ class StateBuilder:
             nifty_total_abs_gex = float(nifty_gex_doc.get("total_abs_gex", 0.0) or 0.0)
             nifty_gex_ratio = nifty_gex_doc.get("gex_ratio")
             nifty_zero_gamma = float(nifty_gex_doc.get("zero_gamma_strike", 0.0) or 0.0)
+            nifty_call_gamma_wall = float(nifty_gex_doc.get("call_gamma_wall", 0.0) or 0.0)
+            nifty_put_gamma_wall = float(nifty_gex_doc.get("put_gamma_wall", 0.0) or 0.0)
             nifty_maxpain_val = float(json.loads(nifty_maxpain).get("strike", 0.0)) if nifty_maxpain else 0.0
             banknifty_gex_val = float(banknifty_gex_doc.get("total_gex", 0.0) or 0.0)
             banknifty_maxpain_val = float(json.loads(banknifty_maxpain).get("strike", 0.0)) if banknifty_maxpain else 0.0
@@ -2752,19 +2855,51 @@ class StateBuilder:
                 is_banknifty=False,
             )
 
-            # Live 5-minute ATM Implied Volatility velocity (delta_iv_5m)
+            # Live 5-minute ATM Implied Volatility velocity, wing skew velocity & Put-Call Parity synthetic basis
             nifty_delta_iv_5m = None
-            if nifty_spot > 0 and option_chain.get("NIFTY") and baseline_5m:
+            nifty_delta_ce_iv_5m = None
+            nifty_delta_pe_iv_5m = None
+            nifty_delta_iv_skew_5m = None
+            nifty_syn_basis_pts = None
+            nifty_syn_basis_5m = None
+            if nifty_spot > 0 and option_chain.get("NIFTY"):
+                from data_ingestion.greeks_engine import GreeksEngine
+
                 atm_iv_k = int(round(nifty_spot / 50.0)) * 50
                 cur_ce_iv = float((option_chain["NIFTY"].get(f"{atm_iv_k}CE") or {}).get("iv") or 0.0)
                 cur_pe_iv = float((option_chain["NIFTY"].get(f"{atm_iv_k}PE") or {}).get("iv") or 0.0)
                 cur_atm_iv = (cur_ce_iv + cur_pe_iv) * 0.5 if (cur_ce_iv > 0 and cur_pe_iv > 0) else (cur_ce_iv or cur_pe_iv)
-                prev_qi5 = baseline_5m.get("quant_intel") or {}
-                prev_ce_iv = float(prev_qi5.get("ce_iv_atm") or 0.0)
-                prev_pe_iv = float(prev_qi5.get("pe_iv_atm") or 0.0)
-                prev_atm_iv = (prev_ce_iv + prev_pe_iv) * 0.5 if (prev_ce_iv > 0 and prev_pe_iv > 0) else (prev_ce_iv or prev_pe_iv)
-                if cur_atm_iv > 0 and prev_atm_iv > 0:
-                    nifty_delta_iv_5m = round(cur_atm_iv - prev_atm_iv, 2)
+                strike_px_map: Dict[float, Dict[str, float]] = {}
+                for ck_m, cv_m in option_chain["NIFTY"].items():
+                    dig_m = "".join(ch for ch in ck_m if ch.isdigit())
+                    if not dig_m or not isinstance(cv_m, dict):
+                        continue
+                    k_f = float(dig_m)
+                    leg_s = "CE" if ck_m.endswith("CE") else ("PE" if ck_m.endswith("PE") else "")
+                    px_f = float(cv_m.get("ltp") or 0.0)
+                    if leg_s and px_f > 0:
+                        strike_px_map.setdefault(k_f, {})[leg_s] = px_f
+                if strike_px_map:
+                    syn_f = GreeksEngine.estimate_synthetic_forward(nifty_spot, strike_px_map)
+                    if syn_f > 0:
+                        nifty_syn_basis_pts = round(syn_f - nifty_spot, 2)
+
+                if baseline_5m:
+                    prev_qi5 = baseline_5m.get("quant_intel") or {}
+                    prev_ce_iv = float(prev_qi5.get("ce_iv_atm") or 0.0)
+                    prev_pe_iv = float(prev_qi5.get("pe_iv_atm") or 0.0)
+                    prev_atm_iv = (prev_ce_iv + prev_pe_iv) * 0.5 if (prev_ce_iv > 0 and prev_pe_iv > 0) else (prev_ce_iv or prev_pe_iv)
+                    if cur_atm_iv > 0 and prev_atm_iv > 0:
+                        nifty_delta_iv_5m = round(cur_atm_iv - prev_atm_iv, 2)
+                    if cur_ce_iv > 0 and prev_ce_iv > 0:
+                        nifty_delta_ce_iv_5m = round(cur_ce_iv - prev_ce_iv, 2)
+                    if cur_pe_iv > 0 and prev_pe_iv > 0:
+                        nifty_delta_pe_iv_5m = round(cur_pe_iv - prev_pe_iv, 2)
+                    if cur_ce_iv > 0 and cur_pe_iv > 0 and prev_ce_iv > 0 and prev_pe_iv > 0:
+                        nifty_delta_iv_skew_5m = round((cur_pe_iv - cur_ce_iv) - (prev_pe_iv - prev_ce_iv), 2)
+                    prev_syn_basis = prev_qi5.get("synthetic_basis_pts")
+                    if nifty_syn_basis_pts is not None and prev_syn_basis is not None:
+                        nifty_syn_basis_5m = round(nifty_syn_basis_pts - float(prev_syn_basis), 2)
 
             state: Dict[str, Any] = {
                 "market_time": market_time,
@@ -2897,7 +3032,14 @@ class StateBuilder:
                     "NIFTY_TOTAL_ABS_GEX": float(nifty_total_abs_gex),
                     "NIFTY_GEX_RATIO": nifty_gex_ratio,
                     "NIFTY_ZERO_GAMMA": float(nifty_zero_gamma),
+                    "NIFTY_CALL_GAMMA_WALL": float(nifty_call_gamma_wall),
+                    "NIFTY_PUT_GAMMA_WALL": float(nifty_put_gamma_wall),
                     "NIFTY_DELTA_IV_5M": nifty_delta_iv_5m,
+                    "NIFTY_DELTA_CE_IV_5M": nifty_delta_ce_iv_5m,
+                    "NIFTY_DELTA_PE_IV_5M": nifty_delta_pe_iv_5m,
+                    "NIFTY_DELTA_IV_SKEW_5M": nifty_delta_iv_skew_5m,
+                    "NIFTY_SYNTHETIC_BASIS_PTS": nifty_syn_basis_pts,
+                    "NIFTY_SYNTHETIC_BASIS_5M": nifty_syn_basis_5m,
                     "NIFTY_MAXPAIN": float(nifty_maxpain_val),
                     "BANKNIFTY_GEX": float(banknifty_gex_val),
                     "BANKNIFTY_MAXPAIN": float(banknifty_maxpain_val),
@@ -3102,8 +3244,11 @@ class StateBuilder:
                 "NIFTY_GEX": state_dict.get("options_data", {}).get("NIFTY_GEX", 0.0),
                 "NIFTY_GEX_RATIO": state_dict.get("options_data", {}).get("NIFTY_GEX_RATIO"),
                 "NIFTY_ZERO_GAMMA": state_dict.get("options_data", {}).get("NIFTY_ZERO_GAMMA", 0.0),
+                "NIFTY_CALL_GAMMA_WALL": state_dict.get("options_data", {}).get("NIFTY_CALL_GAMMA_WALL", 0.0),
+                "NIFTY_PUT_GAMMA_WALL": state_dict.get("options_data", {}).get("NIFTY_PUT_GAMMA_WALL", 0.0),
                 "NIFTY_MAXPAIN": state_dict.get("options_data", {}).get("NIFTY_MAXPAIN", 0.0),
                 "NIFTY_DELTA_IV_5M": state_dict.get("options_data", {}).get("NIFTY_DELTA_IV_5M"),
+                "NIFTY_SYNTHETIC_BASIS_5M": state_dict.get("options_data", {}).get("NIFTY_SYNTHETIC_BASIS_5M"),
                 "BANKNIFTY_GEX": state_dict.get("options_data", {}).get("BANKNIFTY_GEX", 0.0),
                 "BANKNIFTY_MAXPAIN": state_dict.get("options_data", {}).get("BANKNIFTY_MAXPAIN", 0.0),
                 "NIFTY_CE_OI_SHIFT_5M": state_dict.get("options_data", {}).get("NIFTY_CE_OI_SHIFT_5M", 0),
@@ -3244,11 +3389,11 @@ class StateBuilder:
             f"{entry_policy}"
             "SUPER-QUANT EXECUTION PLAYBOOKS (Use `part_b.quant_signal` (`market_phase`, `intraday_regime`, `playbook`, `micro_score`) + `quant_intel` (Option Chain `LB/SB/SC/LU`, `premium_exhaustion_signal`, `strike_vol_surge_ratio`) + 5m `candle_pattern`/`momentum_deceleration`):\n"
             f"1. TREND PULLBACK & NEUTRAL-BOX BREAKOUT (`>= {min_conf}%`): Trade WITH active `intraday_regime` (`TREND_UP` / `TREND_DOWN`) via `TREND_PULLBACK_TO_VALUE` (tight EMA9 pullback curl `-0.4..+0.85` ATR CALL / `-0.85..+0.4` ATR PUT), `CONSOLIDATION_EXPANSION_BREAKOUT` (verified Neutral Box breakout `neutral_box_breakout` + Option Chain/CVD/volume surge confirmation), `VWAP_ACCEPTANCE_TREND_DRIVE`, or `SQUEEZE_WRITER_UNWIND`. STRICT ORB & REGIME ALIGNMENT: require `ABOVE_ORB_HIGH` (CALL) or `BELOW_ORB_LOW` (PUT) — NEVER enter trends `INSIDE_ORB` (only verified Neutral Box range breakouts may trigger inside a wide morning OR); require `VIX 13.0-18.5` and `dte_nifty >= 0.7` on non-squeeze trend entries (unless extreme macro impulse `|mom15| >= 38`), BankNifty `spot_eq_vwap`/`ema_cross_5m` agreement, `adx14_5m >= 23` in 11:10-11:55 lunch chop, and NEVER chase vertical spikes (`|mom5| >= 50`)!\n"
-            "2. REVERSAL WATCH -> CONFIRMED REVERSAL (`FAILED_AUCTION_REVERSAL` / `REVERSAL_TOP_FADE_PUT` / `REVERSAL_BOTTOM_FADE_CALL`): Enter counter-trend when `quant_signal.reversal_detected` fires on momentum deceleration (`momentum_deceleration` / `exhaustion_ratio <= 0.48`), candlestick reversal (`candle_pattern`), Option Chain `premium_exhaustion_signal` (`PUT_EXHAUSTION_BOTTOM`/`CALL_EXHAUSTION_TOP`) or SMT/RSI/L2/VAH-VAL failure + EMA9 reclaim/break.\n"
+            "2. REVERSAL WATCH -> CONFIRMED REVERSAL (`FAILED_AUCTION_REVERSAL` / `REVERSAL_TOP_FADE_PUT` / `REVERSAL_BOTTOM_FADE_CALL`): Enter counter-trend when `quant_signal.reversal_detected` fires on momentum deceleration (`momentum_deceleration` / `exhaustion_ratio <= 0.48`), candlestick reversal (`candle_pattern`), Option Chain `premium_exhaustion_signal` (`PUT_EXHAUSTION_BOTTOM`/`CALL_EXHAUSTION_TOP`), `envelope_position` (`AT_EXPECTED_UPPER`/`AT_EXPECTED_LOWER` / `call_gamma_wall`/`put_gamma_wall`), Put-Call Parity basis shift (`synthetic_basis_5m`), wing-IV divergence (`delta_ce_iv_5m`/`delta_pe_iv_5m`), or SMT/RSI/L2/VAH-VAL failure + EMA9 reclaim/break.\n"
             "3. WRITER-UNWIND SQUEEZE (`SQUEEZE_WRITER_UNWIND`): Execute cleanly when `quant_intel.oi_unwind_signal` (`CALL_WRITERS_UNWINDING`/`PUT_WRITERS_UNWINDING`, 15m OI <= -500k) or `CALL_BREAKOUT_ADX_WAIVED`/`PUT_BREAKOUT_ADX_WAIVED` or `atm_ce_trend`/`atm_pe_trend` SC/LB aligns with fresh rolling CVD & heavyweight momentum.\n"
             "4. TRUE GAMMA PIN / NEUTRAL RANGE HOLD: Stay in `OBSERVE` during `EXPIRY_PIN` or compressed `NEUTRAL_RANGE` chop until a verified box breakout or confirmed reversal fires.\n"
             "CORE RULES:\n"
-            "- OPTION CHAIN TRUTH: Track `atm_ce_trend`/`atm_pe_trend` (`LB`=Long Buildup, `SB`=Short Buildup, `SC`=Short Covering, `LU`=Long Unwinding), OI walls (`call_wall_strike`/`put_wall_strike`), `premium_exhaustion_signal`, `strike_vol_surge_ratio` (`>= 1.8x`), live 5m/15m OI shifts, `tbq`/`tsq`, `NIFTY_DELTA_IV_5M`, and Black-76 Greeks. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
+            "- OPTION CHAIN & VOLATILITY EDGE: Track `atm_ce_trend`/`atm_pe_trend` (`LB`/`SB`/`SC`/`LU`), OI & Gamma walls (`call_wall_strike`/`call_gamma_wall`, `put_wall_strike`/`put_gamma_wall`), `zero_gamma_strike`, `premium_exhaustion_signal`, `strike_vol_surge_ratio` (`>= 1.8x`), live 5m/15m OI shifts, `tbq`/`tsq`, `iv_to_rv_ratio` / `vol_regime` (prefer option buying when `iv_to_rv_ratio <= 0.95` or `SHORT_GAMMA_ACCELERATOR`; avoid trend chases into `OVERPRICED_IV_CRUSH` or `HIGH_VAR_WHIPSAW_DRAG`), `NIFTY_DELTA_IV_5M`, `synthetic_basis_5m`, and Black-76 Greeks. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
             f"- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM; avoid illiquid high-premium 10+ DTE Monthly contracts on small accounts), check `part_c.remaining_daily_loss_headroom` & `call_wall_strike`/`put_wall_strike` runway (>= 15pt / 0.85 ATR unless writers are unwinding), and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` offering >= {min_rr_prompt}:1 R:R (or an extended >= +4.5R stretch `take_profit` on structural trends so server +1.1R Option BE, Dynamic TSL/TP & +4.0 ATR Spot Chandelier trail runners automatically). Output `HOLD` when `part_c.open_positions` is non-empty (and `OBSERVE` when flat); server RiskManager handles all exits deterministically (`AI_EXIT_ENABLED=false`). When proposing SL updates on `HOLD`, NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R raise `stop_loss` above `avg_price` to lock profit (never lower it).\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"

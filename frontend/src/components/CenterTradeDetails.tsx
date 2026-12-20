@@ -566,6 +566,23 @@ export function CenterTradeDetails({
                     Straddle ₹{qi.atm_straddle_px.toFixed(1)} (±{qi.implied_move_pts?.toFixed(0)} pts)
                   </Badge>
                 ) : null}
+                {isNum(qi?.iv_to_rv_ratio) && qi.iv_to_rv_ratio > 0 ? (
+                  <Badge
+                    tone={
+                      qi.iv_to_rv_ratio <= 0.95
+                        ? "up"
+                        : qi.vol_regime === "OVERPRICED_IV_CRUSH" || qi.vol_regime === "HIGH_VAR_WHIPSAW_DRAG"
+                          ? "down"
+                          : "info"
+                    }
+                  >
+                    IV/RV {qi.iv_to_rv_ratio.toFixed(2)}×{qi.vol_regime ? ` · ${humanize(qi.vol_regime)}` : ""}
+                  </Badge>
+                ) : null}
+                {qi?.zero_gamma_strike ? <Badge tone="info">Zero-γ {qi.zero_gamma_strike.toFixed(0)}</Badge> : null}
+                {qi?.envelope_position && qi.envelope_position !== "UNAVAILABLE" && qi.envelope_position !== "INSIDE_ENVELOPE" && (
+                  <Badge tone="warn">{humanize(qi.envelope_position)}</Badge>
+                )}
                 {qi?.gamma_regime && <Badge>{humanize(qi.gamma_regime)}</Badge>}
                 {qi?.oi_flow_bias && <Badge>OI flow · {humanize(qi.oi_flow_bias)}</Badge>}
                 {(qi?.atm_ce_trend || qi?.atm_pe_trend) && (

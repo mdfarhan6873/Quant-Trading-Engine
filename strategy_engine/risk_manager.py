@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import json
 import logging
+import math
 import sqlite3
 import time
 from typing import Any, Dict, Optional
@@ -274,13 +275,53 @@ class RiskManager:
             oi_unwind = str(qi_d.get("oi_unwind_signal") or "").upper()
             min_runway = max(15.0 * idx_scale, round(atr_entry * 0.85, 1))
             if raw_action == "ENTER_CALL" and oi_unwind != "CALL_WRITERS_UNWINDING":
-                c_wall = float(qi_d.get("call_wall_strike") or qi_d.get("call_wall") or 0.0)
-                if c_wall > 0 and 0.0 < (c_wall - spot_now) < min_runway:
-                    return f"OI_WALL_RUNWAY_CAPPED:CE_{int(c_wall)}({c_wall - spot_now:.1f}pt<{min_runway:.1f}pt)"
+                walls_c = [
+                    float(w) for w in (qi_d.get("call_wall_strike"), qi_d.get("call_wall"), qi_d.get("call_gamma_wall"))
+                    if float(w or 0.0) > spot_now
+                ]
+                if walls_c:
+                    c_wall = min(walls_c)
+                    if 0.0 < (c_wall - spot_now) < min_runway:
+                        return f"OI_WALL_RUNWAY_CAPPED:CE_{int(c_wall)}({c_wall - spot_now:.1f}pt<{min_runway:.1f}pt)"
             elif raw_action == "ENTER_PUT" and oi_unwind != "PUT_WRITERS_UNWINDING":
-                p_wall = float(qi_d.get("put_wall_strike") or qi_d.get("put_wall") or 0.0)
-                if p_wall > 0 and 0.0 < (spot_now - p_wall) < min_runway:
-                    return f"OI_WALL_RUNWAY_CAPPED:PE_{int(p_wall)}({spot_now - p_wall:.1f}pt<{min_runway:.1f}pt)"
+                walls_p = [
+                    float(w) for w in (qi_d.get("put_wall_strike"), qi_d.get("put_wall"), qi_d.get("put_gamma_wall"))
+                    if 0.0 < float(w or 0.0) < spot_now
+                ]
+                if walls_p:
+                    p_wall = max(walls_p)
+                    if 0.0 < (spot_now - p_wall) < min_runway:
+                        return f"OI_WALL_RUNWAY_CAPPED:PE_{int(p_wall)}({spot_now - p_wall:.1f}pt<{min_runway:.1f}pt)"
+        return None
+
+    @staticmethod
+    def compute_gamma_theta_breakeven_pts(
+        gamma: float,
+        theta: float,
+        hold_mins: float = 30.0,
+    ) -> Optional[float]:
+        """
+        From Ito's Lemma: 0.5 * Gamma * (dS)^2 = |Theta| * dt.
+        Returns spot move (points) needed over `hold_mins` to pay calendar-day theta decay.
+        """
+        g = float(gamma or 0.0)
+        th = abs(float(theta or 0.0))
+        if g <= 1e-7 or th <= 0.01:
+            return None
+        dt_days = max(1.0, float(hold_mins or 30.0)) / 1440.0
+        return round(math.sqrt((2.0 * th * dt_days) / g), 2)
+
+    @staticmethod
+    def evaluate_option_selling_vol_edge(qi: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Guards defined-risk option selling against underpriced convexity / Short-Gamma acceleration."""
+        qi_d = qi if isinstance(qi, dict) else {}
+        gamma_reg = str(qi_d.get("gamma_regime") or "").upper()
+        vol_reg = str(qi_d.get("vol_regime") or "").upper()
+        iv_rv = qi_d.get("iv_to_rv_ratio")
+        if vol_reg == "UNDERPRICED_CONVEXITY" or (iv_rv is not None and float(iv_rv) < 1.0):
+            return f"SELL_CHEAP_VOL_BLOCKED:IV_RV_{iv_rv}"
+        if gamma_reg == "SHORT_GAMMA_ACCELERATOR" and (iv_rv is None or float(iv_rv) < 1.15):
+            return "SELL_SHORT_GAMMA_ACCEL_BLOCKED"
         return None
 
     @staticmethod
@@ -501,11 +542,17 @@ class RiskManager:
         smt_div = str(qi_d.get("smt_divergence") or "NONE").upper()
         rsi_div = str(st_d.get("rsi_divergence") or "NONE").upper()
         mkt_struct = str(st_d.get("market_structure") or "").upper()
+        env_pos = str(qi_d.get("envelope_position") or "").upper()
+        syn_b5m = qi_d.get("synthetic_basis_5m")
+        dce_iv5 = qi_d.get("delta_ce_iv_5m")
+        dpe_iv5 = qi_d.get("delta_pe_iv_5m")
+        dskew5 = qi_d.get("delta_iv_skew_5m")
 
         if is_put and orb_state == "ABOVE_ORB_HIGH":
             drop_30m = float(st_d.get("drop_from_30m_high_pts") or 0.0)
             drop_day = float(st_d.get("drop_from_day_high_pts") or drop_30m)
             below_ema9 = ema9_dist is None or float(ema9_dist) <= (-2.5 * idx_scale_v)
+            wing_iv_bear = (dce_iv5 is not None and float(dce_iv5) <= -0.4) and (dskew5 is not None and float(dskew5) >= 0.4)
             catalyst = (
                 smt_div == "BEARISH_SMT_DIVERGENCE"
                 or rsi_div == "BEARISH_DIV"
@@ -514,6 +561,9 @@ class RiskManager:
                 or oi_unwind == "PUT_WRITERS_UNWINDING"
                 or runway_f <= (-35.0 * idx_scale_v)
                 or abs(mom_5m_signed) >= (20.0 * idx_scale_v)
+                or env_pos == "AT_EXPECTED_UPPER"
+                or (syn_b5m is not None and float(syn_b5m) <= -4.5)
+                or wing_iv_bear
             )
             return (
                 drop_30m >= (22.0 * idx_scale_v)
@@ -529,6 +579,7 @@ class RiskManager:
             bounce_30m = float(st_d.get("bounce_from_30m_low_pts") or 0.0)
             bounce_day = float(st_d.get("bounce_from_day_low_pts") or bounce_30m)
             above_ema9 = ema9_dist is None or float(ema9_dist) >= (2.5 * idx_scale_v)
+            wing_iv_bull = (dpe_iv5 is not None and float(dpe_iv5) <= -0.4) and (dskew5 is not None and float(dskew5) <= -0.4)
             catalyst = (
                 smt_div == "BULLISH_SMT_DIVERGENCE"
                 or rsi_div == "BULLISH_DIV"
@@ -537,6 +588,9 @@ class RiskManager:
                 or oi_unwind == "CALL_WRITERS_UNWINDING"
                 or runway_f >= (35.0 * idx_scale_v)
                 or mom_5m_signed >= (20.0 * idx_scale_v)
+                or env_pos == "AT_EXPECTED_LOWER"
+                or (syn_b5m is not None and float(syn_b5m) >= 4.5)
+                or wing_iv_bull
             )
             return (
                 bounce_30m >= (22.0 * idx_scale_v)
@@ -1767,6 +1821,11 @@ class RiskManager:
             await self._update_pnl_state()
             if self.is_halted or not await self._check_circuit_breakers():
                 return _deny("RISK_HALTED", "Kill switch or circuit breaker active; blocking spread entry.")
+            qi_sell_doc = decision.get("_quant_intel") if isinstance(decision.get("_quant_intel"), dict) else ((await redis_db.get_json("FULL_MARKET_STATE") or {}).get("quant_intel") or {})
+            sell_vol_veto = self.evaluate_option_selling_vol_edge(qi_sell_doc)
+            if sell_vol_veto:
+                await self.sync_execution_state()
+                return _deny(sell_vol_veto, f"Volatility Edge Shield ({sell_vol_veto}): refusing spread sale into underpriced or short-gamma acceleration risk.")
             # All spread gates passed -> route strictly via HEDGE-FIRST atomic execution (wing bought FIRST!)
             spread_qty = base_lot
             if self.mode == "LIVE" and self.groww_router and hasattr(self.groww_router, "get_basket_margin"):
@@ -1935,6 +1994,25 @@ class RiskManager:
                     (raw_action == "ENTER_CALL" and oi_unw_entry == "CALL_WRITERS_UNWINDING")
                     or (raw_action == "ENTER_PUT" and oi_unw_entry == "PUT_WRITERS_UNWINDING")
                 )
+                gamma_be_30m = self.compute_gamma_theta_breakeven_pts(
+                    float(greek_entry.get("gamma") or 0.0),
+                    float(greek_entry.get("theta") or 0.0),
+                    hold_mins=30.0,
+                )
+                gamma_reg_e = str((qi_entry or {}).get("gamma_regime") or "").upper()
+                abs_m15_e = abs(float(st_dec_entry.get("momentum_15m_pts") or st_live_sub.get("momentum_15m_pts") or 0.0))
+                if (
+                    gamma_be_30m is not None
+                    and gamma_reg_e == "LONG_GAMMA_PIN"
+                    and validated_sig is None
+                    and not sqz_entry_ok
+                    and gamma_be_30m > max(atr_entry * 2.4, abs_m15_e * 2.0, 42.0 * idx_scale_entry)
+                ):
+                    await self.sync_execution_state()
+                    return _deny(
+                        f"GAMMA_THETA_SPEED_INSUFFICIENT:{gamma_be_30m:.1f}",
+                        f"Convexity Guard: 30m Gamma/Theta breakeven move ({gamma_be_30m:.1f} pts) exceeds index momentum in {gamma_reg_e}.",
+                    )
                 min_rr_cfg = float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4)
                 rr_veto = self.validate_pretrade_rr_and_runway(
                     raw_action=raw_action,
@@ -2944,6 +3022,25 @@ class RiskManager:
         )
         if shield_veto:
             return shield_veto
+
+        # Episode 8/9 IV-vs-RV Overpriced Crush & High-Var Whipsaw Volatility-Drag Guards
+        vol_reg_chk = str((qi_opt or {}).get("vol_regime") or "").upper()
+        if (
+            vol_reg_chk == "OVERPRICED_IV_CRUSH"
+            and not squeeze_unwind_ok
+            and not mean_rev_fade_ok
+            and not validated_orb_llm_ok
+            and abs(mom_5m_signed) < (28.0 * idx_scale_v)
+        ):
+            return "IV_CRUSH_OVERPRICED_ENTRY:WAIT_DEF"
+        if (
+            vol_reg_chk == "HIGH_VAR_WHIPSAW_DRAG"
+            and not squeeze_unwind_ok
+            and not mean_rev_fade_ok
+            and not validated_orb_llm_ok
+        ):
+            return "VOL_DRAG_WHIPSAW_CHOP:WAIT_DRIFT"
+
         if validated_orb_llm_ok:
             return None
 
@@ -2970,8 +3067,9 @@ class RiskManager:
         avail_capital: Optional[float] = None,
         base_lot: int = 65,
         max_spread_pts: float = 8.0,
+        prefer_convexity: bool = False,
     ) -> Optional[str]:
-        """Deterministic Deep ITM (1-2 strikes ITM, Delta ~0.58-0.75) contract selector shared across Brain/StateBuilder/RiskManager."""
+        """Deterministic Deep ITM (or 1-step ITM convexity in SHORT_GAMMA_ACCELERATOR with fair/cheap IV) contract selector."""
         if spot_px <= 0 or opt_side not in ("CE", "PE"):
             return None
         idx_norm = "BANKNIFTY" if "BANK" in str(idx_key or "").upper() else "NIFTY"
@@ -2987,8 +3085,9 @@ class RiskManager:
                 itm1 += step
             itm2 = itm1 + step
 
+        order = (itm1, itm2) if prefer_convexity else (itm2, itm1)
         if isinstance(chain, dict) and chain:
-            for s_cand in (itm2, itm1):
+            for s_cand in order:
                 c_key = f"{s_cand}{opt_side}"
                 q = chain.get(c_key) or {}
                 ltp = float(q.get("ltp") or 0.0)
@@ -3002,7 +3101,8 @@ class RiskManager:
                 if avail_capital is not None and avail_capital > 0 and (eff_px * base_lot) > avail_capital:
                     continue
                 return f"OPT:{idx_norm}:{s_cand}{opt_side}"
-        return f"OPT:{idx_norm}:{itm2}{opt_side}"
+        fallback_k = itm1 if prefer_convexity else itm2
+        return f"OPT:{idx_norm}:{fallback_k}{opt_side}"
 
     async def _is_symbol_expiry_dte(self, symbol: str, explicit_dte: Any = None) -> bool:
         """Checks if an option symbol is on its expiry day (DTE < 0.6)."""
@@ -3075,8 +3175,18 @@ class RiskManager:
                 itm1 += step
             itm2 = itm1 + step
 
+        qi_itm = decision.get("_quant_intel") if isinstance(decision.get("_quant_intel"), dict) else {}
+        iv_rv_itm = qi_itm.get("iv_to_rv_ratio")
+        prefer_convexity = (
+            idx_key == "NIFTY"
+            and not is_expiry
+            and str(qi_itm.get("gamma_regime") or "").upper() == "SHORT_GAMMA_ACCELERATOR"
+            and iv_rv_itm is not None
+            and float(iv_rv_itm) <= 1.05
+        )
         ordered_cands = []
-        for s_cand in (itm2, itm1):
+        cand_pair = (itm1, itm2) if prefer_convexity else (itm2, itm1)
+        for s_cand in cand_pair:
             c_sym = f"OPT:{idx_key}:{s_cand}{opt_side}"
             if c_sym not in ordered_cands:
                 ordered_cands.append(c_sym)
@@ -3494,13 +3604,18 @@ class RiskManager:
                 if pos.get("manual_override") and custom_sl > 0:
                     run_tsl_active = False
                 if run_tsl_active:
+                    qi_tsl = full_state.get("quant_intel") or {}
+                    is_short_gamma_accel = (
+                        not is_bank
+                        and str(qi_tsl.get("gamma_regime") or "").upper() == "SHORT_GAMMA_ACCELERATOR"
+                    )
                     base_trail = float(pos.get("custom_trailing_offset") or tsl_trail_pts)
-                    if struct_idx_stop > 0 and not pos.get("custom_trailing_offset"):
+                    if (struct_idx_stop > 0 or is_short_gamma_accel) and not pos.get("custom_trailing_offset"):
                         trail_dist = round(base_trail * 1.35, 2)
                     else:
                         trail_dist = round(base_trail * 1.30, 2) if (ema9_hold_runner and not pos.get("custom_trailing_offset")) else base_trail
                     if profit_pts >= init_r_dist * 2.2:
-                        lock_ratio = 0.50 if struct_idx_stop > 0 else (0.56 if ema9_hold_runner else 0.62)
+                        lock_ratio = 0.50 if (struct_idx_stop > 0 or (is_short_gamma_accel and ema9_hold_runner)) else (0.56 if ema9_hold_runner else 0.62)
                         r_floor = avg_price + max(be_fee_pad, init_r_dist * (1.05 if struct_idx_stop > 0 else 1.25))
                         trail_dist = min(trail_dist, max(6.0, round(0.85 * opt_delta * atr_5m, 2)))
                     else:

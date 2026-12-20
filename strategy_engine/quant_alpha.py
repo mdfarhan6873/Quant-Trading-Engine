@@ -145,6 +145,17 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     vol_prof = idx_doc.get("volume_profile") or {}
     va_state = str(vol_prof.get("va_state") or (qi.get("va_state") if not is_bn else "UNAVAILABLE") or "UNAVAILABLE").upper()
     delta_iv_5m = opt.get("NIFTY_DELTA_IV_5M") if not is_bn else None
+    delta_ce_iv_5m = (qi.get("delta_ce_iv_5m") if qi.get("delta_ce_iv_5m") is not None else opt.get("NIFTY_DELTA_CE_IV_5M")) if not is_bn else None
+    delta_pe_iv_5m = (qi.get("delta_pe_iv_5m") if qi.get("delta_pe_iv_5m") is not None else opt.get("NIFTY_DELTA_PE_IV_5M")) if not is_bn else None
+    delta_iv_skew_5m = (qi.get("delta_iv_skew_5m") if qi.get("delta_iv_skew_5m") is not None else opt.get("NIFTY_DELTA_IV_SKEW_5M")) if not is_bn else None
+    syn_basis_5m = (qi.get("synthetic_basis_5m") if qi.get("synthetic_basis_5m") is not None else opt.get("NIFTY_SYNTHETIC_BASIS_5M")) if not is_bn else None
+    iv_to_rv = qi.get("iv_to_rv_ratio") if not is_bn else None
+    vol_regime = str(qi.get("vol_regime") or "UNAVAILABLE").upper() if not is_bn else "UNAVAILABLE"
+    session_upper = float(qi.get("session_upper") or 0.0) if not is_bn else 0.0
+    session_lower = float(qi.get("session_lower") or 0.0) if not is_bn else 0.0
+    envelope_pos = str(qi.get("envelope_position") or "UNAVAILABLE").upper() if not is_bn else "UNAVAILABLE"
+    call_gamma_wall = float(qi.get("call_gamma_wall") or opt.get("NIFTY_CALL_GAMMA_WALL") or 0.0) if not is_bn else 0.0
+    put_gamma_wall = float(qi.get("put_gamma_wall") or opt.get("NIFTY_PUT_GAMMA_WALL") or 0.0) if not is_bn else 0.0
     macro_emb = state_dict.get("macro_embargo") or {}
     macro_embargo_active = bool(macro_emb.get("embargo_active", False))
 
@@ -280,10 +291,28 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     bull_decel_rev = (mom_decel == "BULL_DECEL_BOTTOM") or (prem_exhaust == "PUT_EXHAUSTION_BOTTOM")
     bear_oc_rev = (atm_ce_trend in ("LU", "SB")) and (atm_pe_trend in ("LB", "SC"))
     bull_oc_rev = (atm_pe_trend in ("LU", "SB")) and (atm_ce_trend in ("LB", "SC"))
+    at_top_boundary = (not is_bn) and (
+        envelope_pos == "AT_EXPECTED_UPPER"
+        or (session_upper > 0 and spot >= (session_upper - 12.0))
+        or (call_gamma_wall > 0 and -25.0 <= (spot - call_gamma_wall) <= 25.0)
+    )
+    at_bot_boundary = (not is_bn) and (
+        envelope_pos == "AT_EXPECTED_LOWER"
+        or (session_lower > 0 and spot <= (session_lower + 12.0))
+        or (put_gamma_wall > 0 and -25.0 <= (spot - put_gamma_wall) <= 25.0)
+    )
+    syn_basis_bear = syn_basis_5m is not None and float(syn_basis_5m) <= -4.5
+    syn_basis_bull = syn_basis_5m is not None and float(syn_basis_5m) >= 4.5
+    wing_iv_top = (delta_ce_iv_5m is not None and float(delta_ce_iv_5m) <= -0.4) and (
+        delta_iv_skew_5m is not None and float(delta_iv_skew_5m) >= 0.4
+    )
+    wing_iv_bot = (delta_pe_iv_5m is not None and float(delta_pe_iv_5m) <= -0.4) and (
+        delta_iv_skew_5m is not None and float(delta_iv_skew_5m) <= -0.4
+    )
 
     bear_rev_score = 0
     bear_rev_reasons: List[str] = []
-    prior_bull_ext = (bounce_day_lo >= 80.0 * sc) or (dist_vwap >= 30.0 * sc) or (orb_state == "ABOVE_ORB_HIGH")
+    prior_bull_ext = (bounce_day_lo >= 80.0 * sc) or (dist_vwap >= 30.0 * sc) or (orb_state == "ABOVE_ORB_HIGH") or at_top_boundary
     if prior_bull_ext and drop_30m >= 25.0 * sc and drop_day_hi >= 25.0 * sc and not late_put_chase:
         if ema9 is not None and ema9_dist_f <= -2.5 * sc:
             bear_rev_score += 22
@@ -330,10 +359,19 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         if bear_oc_rev:
             bear_rev_score += 14
             bear_rev_reasons.append(f"OC_SHIFT(CE:{atm_ce_trend}/PE:{atm_pe_trend})")
+        if at_top_boundary:
+            bear_rev_score += 12
+            bear_rev_reasons.append("TOP_ENVELOPE_WALL")
+        if syn_basis_bear:
+            bear_rev_score += 12
+            bear_rev_reasons.append(f"BASIS_FLIP({float(syn_basis_5m):+.1f})")
+        if wing_iv_top:
+            bear_rev_score += 12
+            bear_rev_reasons.append("TOP_WING_IV_DIVERGE")
 
     bull_rev_score = 0
     bull_rev_reasons: List[str] = []
-    prior_bear_ext = (drop_day_hi >= 80.0 * sc) or (dist_vwap <= -30.0 * sc) or (orb_state == "BELOW_ORB_LOW")
+    prior_bear_ext = (drop_day_hi >= 80.0 * sc) or (dist_vwap <= -30.0 * sc) or (orb_state == "BELOW_ORB_LOW") or at_bot_boundary
     if prior_bear_ext and bounce_30m >= 25.0 * sc and bounce_day_lo >= 25.0 * sc and not late_call_chase:
         if ema9 is not None and ema9_dist_f >= 2.5 * sc:
             bull_rev_score += 22
@@ -380,6 +418,15 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         if bull_oc_rev:
             bull_rev_score += 14
             bull_rev_reasons.append(f"OC_SHIFT(CE:{atm_ce_trend}/PE:{atm_pe_trend})")
+        if at_bot_boundary:
+            bull_rev_score += 12
+            bull_rev_reasons.append("BOT_ENVELOPE_WALL")
+        if syn_basis_bull:
+            bull_rev_score += 12
+            bull_rev_reasons.append(f"BASIS_FLIP({float(syn_basis_5m):+.1f})")
+        if wing_iv_bot:
+            bull_rev_score += 12
+            bull_rev_reasons.append("BOT_WING_IV_DIVERGE")
 
     bear_rev_confirm_sigs = sum(
         [
@@ -392,6 +439,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             mom5 <= -20.0 * sc and hw_mom_15m <= -0.10,
             (bear_candle_rev and bear_decel_rev) or (prem_exhaust == "CALL_EXHAUSTION_TOP"),
             bear_oc_rev,
+            at_top_boundary,
+            syn_basis_bear,
+            wing_iv_top,
         ]
     )
     bull_rev_confirm_sigs = sum(
@@ -405,6 +455,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             mom5 >= 20.0 * sc and hw_mom_15m >= 0.10,
             (bull_candle_rev and bull_decel_rev) or (prem_exhaust == "PUT_EXHAUSTION_BOTTOM"),
             bull_oc_rev,
+            at_bot_boundary,
+            syn_basis_bull,
+            wing_iv_bot,
         ]
     )
 
@@ -418,6 +471,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         or dist_vwap <= -5.0 * sc
         or prem_exhaust == "CALL_EXHAUSTION_TOP"
         or bear_oc_rev
+        or at_top_boundary
+        or syn_basis_bear
+        or wing_iv_top
     )
     bull_inst_catalyst = (
         smt_div == "BULLISH_SMT_DIVERGENCE"
@@ -427,6 +483,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         or dist_vwap >= 5.0 * sc
         or prem_exhaust == "PUT_EXHAUSTION_BOTTOM"
         or bull_oc_rev
+        or at_bot_boundary
+        or syn_basis_bull
+        or wing_iv_bot
     )
     bear_req_conf = 2 if (prem_exhaust == "CALL_EXHAUSTION_TOP" or (l2_abs_sig == "BEARISH_ABSORPTION" and l2_abs_str >= 60)) else 3
     bull_req_conf = 2 if (prem_exhaust == "PUT_EXHAUSTION_BOTTOM" or (l2_abs_sig == "BULLISH_ABSORPTION" and l2_abs_str >= 60)) else 3
@@ -875,7 +934,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
 
     # Validated playbooks keep their tested rule unchanged; bonuses and VIX vetoes apply to the rest
     if not validated_playbook:
-        # Bonus conviction when Auction Value Area or Live ATM IV Velocity confirms direction
+        # Bonus conviction when Auction Value Area, Live ATM IV Velocity, Cheap IV/RV, or Short-Gamma Accelerator confirms
         if rec_action == "ENTER_CALL":
             if va_state in ("ABOVE_VALUE_AREA", "VAL_REJECTION"):
                 sig_conf = min(97, sig_conf + 1)
@@ -890,17 +949,72 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
                 sig_conf = min(97, sig_conf + 1)
                 evidence.append(f"IV_EXPAND_5M({delta_iv_5m:+.2f}%)")
 
-        # Apply VIX safety warnings
+        if rec_action in ("ENTER_CALL", "ENTER_PUT"):
+            if iv_to_rv is not None and float(iv_to_rv) <= 0.95:
+                sig_conf = min(97, sig_conf + 1)
+                evidence.append(f"CHEAP_VOL(IV/RV={float(iv_to_rv):.2f})")
+            if gamma_reg == "SHORT_GAMMA_ACCELERATOR" and not is_reversal_play:
+                sig_conf = min(97, sig_conf + 1)
+                evidence.append("SHORT_GAMMA_ACCEL")
+
+        # Apply VIX, IV-Crush, Volatility-Drag & Gamma-Wall Runway safety filters
+        min_wall_runway = max(15.0, atr_5m * 0.85)
         if rec_action == "ENTER_PUT" and vix_chg <= -5.5 and abs(mom5) < 22.0 * sc:
             rec_action = "OBSERVE"
             playbook = "NO_EDGE_WAIT"
             sig_conf = 0
-            evidence.append("VIX_PUT_VEGA_HEADWIND")
+            evidence.insert(0, "VIX_PUT_VEGA_HEADWIND")
         elif rec_action == "ENTER_CALL" and vix_chg >= 10.0 and mom5 < 28.0 * sc:
             rec_action = "OBSERVE"
             playbook = "NO_EDGE_WAIT"
             sig_conf = 0
-            evidence.append("VIX_PANIC_SPIKE_BLOCK")
+            evidence.insert(0, "VIX_PANIC_SPIKE_BLOCK")
+        elif (
+            rec_action in ("ENTER_CALL", "ENTER_PUT")
+            and vol_regime == "OVERPRICED_IV_CRUSH"
+            and playbook != "SQUEEZE_WRITER_UNWIND"
+            and not is_reversal_play
+            and abs(mom5) < 28.0 * sc
+        ):
+            rec_action = "OBSERVE"
+            playbook = "NO_EDGE_WAIT"
+            sig_conf = 0
+            evidence.insert(0, "IV_CRUSH_OVERPRICED_BLOCK")
+        elif (
+            rec_action in ("ENTER_CALL", "ENTER_PUT")
+            and vol_regime == "HIGH_VAR_WHIPSAW_DRAG"
+            and playbook not in ("SQUEEZE_WRITER_UNWIND", "FAILED_AUCTION_REVERSAL")
+        ):
+            rec_action = "OBSERVE"
+            playbook = "NO_EDGE_WAIT"
+            sig_conf = 0
+            evidence.insert(0, "VOL_DRAG_WHIPSAW_BLOCK")
+        elif (
+            not is_bn
+            and not is_reversal_play
+            and rec_action == "ENTER_CALL"
+            and oi_unwind != "CALL_WRITERS_UNWINDING"
+            and call_gamma_wall > 0
+            and spot > 0
+            and 0.0 < (call_gamma_wall - spot) < min_wall_runway
+        ):
+            rec_action = "OBSERVE"
+            playbook = "NO_EDGE_WAIT"
+            sig_conf = 0
+            evidence.insert(0, f"GAMMA_WALL_CAP:{int(call_gamma_wall)}")
+        elif (
+            not is_bn
+            and not is_reversal_play
+            and rec_action == "ENTER_PUT"
+            and oi_unwind != "PUT_WRITERS_UNWINDING"
+            and put_gamma_wall > 0
+            and spot > 0
+            and 0.0 < (spot - put_gamma_wall) < min_wall_runway
+        ):
+            rec_action = "OBSERVE"
+            playbook = "NO_EDGE_WAIT"
+            sig_conf = 0
+            evidence.insert(0, f"GAMMA_WALL_FLOOR:{int(put_gamma_wall)}")
 
     suggested_idx_stop = None
     if not validated_playbook:
@@ -936,7 +1050,9 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         "recommended_direction": rec_dir,
         "signal_confidence": sig_conf,
         "validated_playbook": validated_playbook,
+        "iv_to_rv_ratio": iv_to_rv,
+        "vol_regime": vol_regime,
         "exit_plan": exit_plan,
         "orb_status": orb_doc.get("status") if orb_doc else None,
-        "evidence": ((evidence + rev_notes) if validated_playbook else (rev_notes + evidence))[:8],
+        "evidence": ((evidence + rev_notes) if validated_playbook else (rev_notes + evidence))[:10],
     }
