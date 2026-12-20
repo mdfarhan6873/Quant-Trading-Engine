@@ -139,8 +139,8 @@ export default function AnalysisPage() {
             <ArrowLeft size={14} /> Dashboard
           </Link>
           <span className="h-6 w-px bg-line" />
-          <div className="flex size-8 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-400 to-blue-600 shadow-sm shadow-blue-900/30">
-            <span className="text-[14px] font-bold text-white">J</span>
+          <div className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-white p-0.5 shadow-xs">
+            <img src="/jini-logo.png" alt="JINI Logo" className="size-full rounded-full object-contain" />
           </div>
           <div className="min-w-0 leading-none">
             <div className="truncate text-[13px] font-semibold tracking-tight text-fg">Analytics &amp; diagnostics</div>
@@ -298,7 +298,7 @@ export default function AnalysisPage() {
                 </thead>
                 <tbody className="divide-y divide-line">
                   {trades.map((t, i) => (
-                    <tr key={i} className="transition-colors hover:bg-surface-2">
+                    <tr key={i} className="transition-colors hover:bg-surface-3/65">
                       <td className="num whitespace-nowrap px-3 py-2 text-[11px] text-muted">
                         {t.timestamp && !Number.isNaN(Date.parse(t.timestamp))
                           ? format(new Date(t.timestamp), "MMM dd, HH:mm:ss")
@@ -358,7 +358,7 @@ export default function AnalysisPage() {
                 const el = e.currentTarget;
                 stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
               }}
-              className="num overflow-y-auto bg-surface-2/60 px-3 py-2 text-[11px] leading-relaxed"
+              className="num overflow-y-auto bg-surface px-3 py-2 text-[11px] leading-relaxed"
               style={{ height: 280 }}
             >
               {logs.length === 0 ? (

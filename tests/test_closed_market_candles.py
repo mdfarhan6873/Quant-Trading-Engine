@@ -1,0 +1,72 @@
+"""Tests verifying closed-market/weekend ticks never inject flat synthetic candles."""
+
+import datetime
+import unittest
+
+import pytz
+
+from data_ingestion.live_market_poller import LiveMarketPoller
+
+IST = pytz.timezone("Asia/Kolkata")
+
+
+class TestClosedMarketCandles(unittest.TestCase):
+    def setUp(self) -> None:
+        self.poller = LiveMarketPoller()
+
+    def test_weekend_tick_does_not_create_flat_sunday_candle(self) -> None:
+        fri_open = int(IST.localize(datetime.datetime(2026, 12, 18, 9, 15, 0)).timestamp())
+        fri_close = int(IST.localize(datetime.datetime(2026, 12, 18, 15, 29, 0)).timestamp())
+        fri_bars = [
+            {"timestamp": fri_open, "time": "09:15", "open": 25700.0, "high": 25740.0, "low": 25690.0, "close": 25715.0, "volume": 1200},
+            {"timestamp": fri_close, "time": "15:29", "open": 25725.0, "high": 25732.0, "low": 25720.0, "close": 25728.55, "volume": 2400},
+        ]
+
+        sun_ts = int(IST.localize(datetime.datetime(2026, 12, 20, 14, 33, 15)).timestamp())
+        out = self.poller.merge_live_tick_into_1m_candles(
+            fri_bars,
+            {"ltp": 25728.55, "timestamp": sun_ts},
+            today_iso="2026-12-20",
+        )
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[-1]["timestamp"], fri_close)
+
+    def test_filter_strips_polluted_weekend_bars_while_preserving_friday_session(self) -> None:
+        fri_bar = {
+            "timestamp": int(IST.localize(datetime.datetime(2026, 12, 18, 15, 29, 0)).timestamp()),
+            "time": "15:29",
+            "open": 25725.0,
+            "high": 25732.0,
+            "low": 25720.0,
+            "close": 25728.55,
+            "volume": 2400,
+        }
+        sun_bar = {
+            "timestamp": int(IST.localize(datetime.datetime(2026, 12, 20, 15, 3, 0)).timestamp()),
+            "time": "15:03",
+            "open": 25728.55,
+            "high": 25728.55,
+            "low": 25728.55,
+            "close": 25728.55,
+            "volume": 0,
+        }
+
+        cleaned = self.poller.filter_trading_session_candles([fri_bar, sun_bar], intraday=True)
+        self.assertEqual(len(cleaned), 1)
+        self.assertEqual(cleaned[0]["timestamp"], fri_bar["timestamp"])
+
+    def test_weekday_live_tick_still_merges_normally(self) -> None:
+        tue_0915 = int(IST.localize(datetime.datetime(2026, 12, 15, 9, 15, 0)).timestamp())
+        base = [{"timestamp": tue_0915, "time": "09:15", "open": 25950.0, "high": 25958.0, "low": 25945.0, "close": 25954.0, "volume": 0}]
+        merged = self.poller.merge_live_tick_into_1m_candles(
+            base,
+            {"ltp": 25965.0, "timestamp": tue_0915 + 30},
+            today_iso="2026-12-15",
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["high"], 25965.0)
+        self.assertEqual(merged[0]["close"], 25965.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

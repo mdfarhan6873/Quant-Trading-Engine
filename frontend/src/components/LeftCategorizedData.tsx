@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { ChevronRight, Search, Newspaper, Sparkles, History, ExternalLink } from "lucide-react";
+import { ChevronRight, Search, Newspaper, Sparkles, History, ExternalLink, ChevronsUpDown } from "lucide-react";
 import { MarketStateData, LLMDecisionContract } from "@/types/market";
 import { findNearestATMOptions, resolveSpotEqVwap } from "@/utils/healthEvaluator";
 import { Badge, ExpandableText, KV, TONE_DOT, Tone, cx, toneOf } from "@/components/ui/primitives";
@@ -31,11 +31,14 @@ function Section({
   return (
     <section className="border-b border-line last:border-b-0">
       <button
+        type="button"
         onClick={onToggle}
-        className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
+        className="group flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-surface-3/65"
       >
         <span className="flex min-w-0 items-center gap-2">
-          <ChevronRight size={14} className={cx("shrink-0 text-muted transition-transform", !collapsed && "rotate-90")} />
+          <span className="flex size-5 shrink-0 items-center justify-center rounded border border-line bg-surface text-muted shadow-2xs transition-colors group-hover:border-accent/40 group-hover:text-accent">
+            <ChevronRight size={13} className={cx("transition-transform", !collapsed && "rotate-90")} />
+          </span>
           <span className={cx("size-1.5 shrink-0 rounded-full", TONE_DOT[tone])} />
           <span className="truncate text-[12px] font-semibold text-fg">{title}</span>
         </span>
@@ -63,7 +66,7 @@ function Group({ children, className }: { children: React.ReactNode; className?:
 }
 
 function Summary({ children }: { children: React.ReactNode }) {
-  return <p className="rounded-md bg-surface-2 px-2.5 py-2 text-[11px] leading-relaxed text-fg-2">{children}</p>;
+  return <p className="rounded-md border border-line bg-surface px-2.5 py-2 text-[11px] leading-relaxed text-fg-2">{children}</p>;
 }
 
 export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
@@ -205,14 +208,31 @@ export function LeftCategorizedData({ marketState }: LeftCategorizedDataProps) {
   const pcr = fl?.NIFTY_PCR || 0;
   const pcrBias = pcr >= 1.2 ? { label: "Bullish OI", tone: "up" as Tone } : pcr > 0 && pcr < 0.8 ? { label: "Bearish OI", tone: "down" as Tone } : { label: "Balanced OI", tone: "neutral" as Tone };
 
+  const allCollapsed = Object.values(collapsed).every(Boolean);
+  const toggleAllCategories = () => {
+    const next = !allCollapsed;
+    setCollapsed({ A: next, B: next, C: next, D: next, E: next });
+  };
+
   return (
-    <aside className="flex h-full w-full select-none flex-col overflow-hidden">
+    <aside className="flex h-full w-full select-none flex-col overflow-hidden bg-surface">
       <div className="shrink-0 space-y-2.5 border-b border-line px-3 pb-3 pt-2.5">
-        <div className="flex items-center justify-between">
-          <span className="text-[12px] font-semibold text-fg">Market</span>
-          <span className="text-[11px] text-muted">
-            <span className="num text-fg-2">32</span> dimensions
-          </span>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-baseline gap-2">
+            <span className="text-[12px] font-semibold text-fg">Market</span>
+            <span className="text-[11px] text-muted">
+              <span className="num text-fg-2">32</span> dimensions
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={toggleAllCategories}
+            className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface px-2 text-[10.5px] font-medium text-muted shadow-2xs transition-colors hover:border-accent/45 hover:text-accent"
+            title={allCollapsed ? "Expand all sections" : "Collapse all sections"}
+          >
+            <ChevronsUpDown size={12} />
+            {allCollapsed ? "Expand" : "Collapse"}
+          </button>
         </div>
         <div className="relative">
           <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-faint" />

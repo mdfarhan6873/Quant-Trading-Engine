@@ -1158,6 +1158,39 @@ class LiveMarketPoller:
             "volume": max(0, int(v or 0)),
         }
 
+    @staticmethod
+    def _is_trading_date(d: datetime.date) -> bool:
+        """Returns True only on NSE weekday trading sessions (Mon-Fri excluding exchange holidays)."""
+        if d.weekday() >= 5:
+            return False
+        try:
+            from strategy_engine.state_builder import _load_upstox_nse_holidays
+
+            if d in _load_upstox_nse_holidays():
+                return False
+        except Exception:
+            pass
+        return True
+
+    def filter_trading_session_candles(
+        self,
+        candles: List[Dict[str, Any]],
+        intraday: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Strips synthetic weekend/holiday bars from intraday OHLCV series so closed markets show real last session candles."""
+        if not candles or not intraday:
+            return list(candles or [])
+        out: List[Dict[str, Any]] = []
+        for bar in candles:
+            ts = int((bar or {}).get("timestamp") or 0)
+            if ts <= 0:
+                continue
+            dt_ist = datetime.datetime.fromtimestamp(ts, tz=self.tz)
+            if not self._is_trading_date(dt_ist.date()):
+                continue
+            out.append(bar)
+        return out
+
     def merge_live_tick_into_1m_candles(
         self,
         candles: List[Dict[str, Any]],
@@ -1182,7 +1215,12 @@ class LiveMarketPoller:
         bar_ts = (raw_ts // 60) * 60
         dt_ist = datetime.datetime.fromtimestamp(bar_ts, tz=self.tz)
         hm = dt_ist.hour * 60 + dt_ist.minute
-        if dt_ist.date().isoformat() != t_date or hm < (9 * 60 + 15) or hm >= (15 * 60 + 30):
+        if (
+            dt_ist.date().isoformat() != t_date
+            or not self._is_trading_date(dt_ist.date())
+            or hm < (9 * 60 + 15)
+            or hm >= (15 * 60 + 30)
+        ):
             return candles
 
         out = [dict(b) for b in (candles or []) if b]
@@ -2059,14 +2097,16 @@ class LiveMarketPoller:
             ):
                 redis_c_key = f"CHART:CANDLES:{sym_k}"
                 prev_doc = await redis_db.get_json(redis_c_key) or {}
-                prev_bars = prev_doc.get("candles") or []
-                bars_out = fresh_bars or prev_bars
+                prev_bars = self.filter_trading_session_candles(prev_doc.get("candles") or [], intraday=True)
+                clean_fresh = self.filter_trading_session_candles(fresh_bars or [], intraday=True)
+                bars_out = clean_fresh or prev_bars
                 # Never overwrite a newer completed session with an older session during overnight EOD delay
-                if fresh_bars and prev_bars and int(fresh_bars[-1].get("timestamp") or 0) < int(prev_bars[-1].get("timestamp") or 0):
+                if clean_fresh and prev_bars and int(clean_fresh[-1].get("timestamp") or 0) < int(prev_bars[-1].get("timestamp") or 0):
                     bars_out = prev_bars
                 if bars_out:
-                    live_tick = await redis_db.get_json(f"LTP:{tick_k}")
-                    bars_out = self.merge_live_tick_into_1m_candles(bars_out, live_tick, today_iso=today_iso)
+                    if is_active_win:
+                        live_tick = await redis_db.get_json(f"LTP:{tick_k}")
+                        bars_out = self.merge_live_tick_into_1m_candles(bars_out, live_tick, today_iso=today_iso)
                     await self._attach_futures_volume(sym_k, bars_out, is_active_win)
                     await redis_db.set_json(redis_c_key, {"candles": bars_out[-760:], "updated_at": time.time()})
             self._last_candles_ts = time.time()

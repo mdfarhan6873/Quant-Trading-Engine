@@ -18,7 +18,7 @@ export const TONE_TEXT: Record<Tone, string> = {
 };
 
 export const TONE_SOFT: Record<Tone, string> = {
-  neutral: "bg-surface-3 text-fg-2 border-line-strong/70",
+  neutral: "bg-surface text-fg-2 border-line-strong/80",
   accent: "bg-accent/10 text-accent border-accent/25",
   up: "bg-up/10 text-up border-up/25",
   down: "bg-down/10 text-down border-down/25",
@@ -180,7 +180,7 @@ export function Segmented<T extends string>({
   className?: string;
 }) {
   return (
-    <div className={cx("inline-flex items-center rounded-md border border-line bg-surface-2 p-0.5", className)}>
+    <div className={cx("inline-flex items-center rounded-lg border border-line bg-surface-2 p-0.5 shadow-[0_1px_1px_rgba(15,23,42,0.02)]", className)}>
       {options.map((opt) => {
         const active = opt.value === value;
         return (
@@ -191,9 +191,9 @@ export function Segmented<T extends string>({
             aria-pressed={active}
             onClick={() => onChange(opt.value)}
             className={cx(
-              "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-[5px] font-medium transition-colors",
-              size === "xs" ? "h-5 min-w-6 px-1.5 text-[10.5px]" : "h-6 px-2 text-[11.5px]",
-              active ? "bg-raised text-fg shadow-sm ring-1 ring-line-strong/70" : "text-muted hover:text-fg",
+              "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md font-medium transition-all",
+              size === "xs" ? "h-5 min-w-6 px-1.5 text-[10.5px]" : "h-6 px-2.5 text-[11.5px]",
+              active ? "bg-fg text-surface shadow-xs" : "text-muted hover:bg-surface-3 hover:text-fg",
             )}
           >
             {opt.label}
@@ -227,8 +227,10 @@ export function IconButton({
       onClick={onClick}
       disabled={disabled}
       className={cx(
-        "inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors disabled:opacity-40",
-        active ? "bg-accent/15 text-accent" : "text-muted hover:bg-surface-3 hover:text-fg",
+        "inline-flex size-7 shrink-0 items-center justify-center rounded-md border transition-colors disabled:opacity-40",
+        active
+          ? "border-accent/35 bg-accent/10 text-accent shadow-2xs"
+          : "border-transparent text-muted hover:border-line hover:bg-surface-3 hover:text-fg",
         className,
       )}
     >
@@ -352,7 +354,7 @@ export function ExpandableText({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className="mt-0.5 inline-flex items-center gap-0.5 text-[10.5px] font-medium text-accent transition-opacity hover:underline"
+        className="mt-1 inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[10.5px] font-medium text-accent shadow-2xs transition-colors hover:border-accent/45 hover:bg-accent/5"
       >
         {open ? (
           <>

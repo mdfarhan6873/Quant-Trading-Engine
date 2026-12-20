@@ -14,11 +14,11 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   themeColor: [
     { media: "(prefers-color-scheme: dark)", color: "#080b10" },
-    { media: "(prefers-color-scheme: light)", color: "#eef1f5" },
+    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
   ],
 };
 
-const THEME_INIT = `try{var t=localStorage.getItem("jini-theme");var r=document.documentElement;if(t==="light"){r.classList.remove("dark")}else{r.classList.add("dark")}}catch(e){}`;
+const THEME_INIT = `try{var t=localStorage.getItem("jini-theme");var r=document.documentElement;if(t==="dark"){r.classList.add("dark")}else{r.classList.remove("dark")}}catch(e){}`;
 
 export default function RootLayout({
   children,
@@ -26,7 +26,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${inter.variable} ${jetbrains.variable} dark h-full antialiased`} suppressHydrationWarning>
+    <html lang="en" className={`${inter.variable} ${jetbrains.variable} h-full antialiased`} suppressHydrationWarning>
       <body suppressHydrationWarning className="min-h-full flex flex-col bg-canvas text-fg font-sans">
         <Script id="jini-theme-init" strategy="beforeInteractive">
           {THEME_INIT}

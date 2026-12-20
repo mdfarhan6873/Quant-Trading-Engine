@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useMemo } from "react";
-import { Braces, HeartPulse, Copy, Check, Search, Download } from "lucide-react";
+import { Braces, HeartPulse, Copy, Check, Search, Download, ChevronDown, ChevronUp } from "lucide-react";
 import { MarketStateData, LLMDecisionContract } from "@/types/market";
 import { evaluate32DimensionsHealth } from "@/utils/healthEvaluator";
 import { IconButton, Segmented, StatusDot, TabButton, Tone, cx } from "@/components/ui/primitives";
@@ -126,7 +126,7 @@ export function RightTelemetryAndJSON({ marketState, lastDecision, lastSignal }:
             />
           </div>
 
-          <div className="num flex-1 select-text overflow-auto bg-surface-2/60 py-2 text-[11px] leading-[1.6] text-fg-2">
+          <div className="num flex-1 select-text overflow-auto bg-surface py-2 text-[11px] leading-[1.6] text-fg-2">
             <pre className="whitespace-pre-wrap break-all">
               {rawJsonString.split("\n").map((line, idx) => {
                 const isMatch = jsonSearch && line.toLowerCase().includes(jsonSearch.toLowerCase());
@@ -201,7 +201,7 @@ export function RightTelemetryAndJSON({ marketState, lastDecision, lastSignal }:
                 <div
                   key={dim.id}
                   onClick={() => setExpandedDimId(isOpen ? null : dim.id)}
-                  className="cursor-pointer px-3 py-2 transition-colors hover:bg-surface-2"
+                  className="cursor-pointer px-3 py-2 transition-colors hover:bg-surface-3/65"
                   title="Click to expand full diagnostic value & message"
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -212,15 +212,20 @@ export function RightTelemetryAndJSON({ marketState, lastDecision, lastSignal }:
                         {dim.name}
                       </span>
                     </div>
-                    <span
-                      className={cx(
-                        "num text-right text-[11.5px] text-fg-2",
-                        isOpen ? "max-w-[60%] break-words whitespace-normal" : "max-w-[55%] shrink-0 truncate",
-                      )}
-                      title={dim.valueFormatted}
-                    >
-                      {dim.valueFormatted}
-                    </span>
+                    <div className="flex max-w-[60%] shrink-0 items-center gap-1.5">
+                      <span
+                        className={cx(
+                          "num text-right text-[11.5px] text-fg-2",
+                          isOpen ? "break-words whitespace-normal" : "truncate",
+                        )}
+                        title={dim.valueFormatted}
+                      >
+                        {dim.valueFormatted}
+                      </span>
+                      <span className="inline-flex size-4 shrink-0 items-center justify-center rounded border border-line bg-surface text-faint">
+                        {isOpen ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+                      </span>
+                    </div>
                   </div>
                   <div className="mt-0.5 flex items-start justify-between gap-2 pl-[30px] text-[10.5px] text-muted">
                     <span className={cx("select-text", isOpen ? "whitespace-pre-wrap break-words leading-relaxed" : "truncate")}>

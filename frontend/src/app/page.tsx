@@ -386,11 +386,11 @@ export default function QuantTerminalDashboard() {
       <div className="flex h-screen w-screen items-center justify-center bg-canvas p-4">
         <div className="animate-pop-in w-full max-w-sm overflow-hidden rounded-xl border border-line bg-surface shadow-2xl shadow-black/30">
           <div className="flex items-center gap-3 border-b border-line px-5 py-4">
-            <div className="flex size-9 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-400 to-blue-600 shadow-sm">
-
+            <div className="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-white p-0.5 shadow-xs">
+              <img src="/jini-logo.png" alt="JINI Logo" className="size-full rounded-full object-contain" />
             </div>
             <div className="leading-tight">
-              <div className="text-[14px] font-semibold text-fg">Quant Terminal</div>
+              <div className="text-[14px] font-bold text-fg">JINI Quant Terminal</div>
               <div className="text-[11.5px] text-muted">Connecting to the market engine…</div>
             </div>
           </div>
@@ -428,45 +428,62 @@ export default function QuantTerminalDashboard() {
         onKillSwitch={handleKillSwitch}
       />
 
-      <main ref={mainRef} className="relative flex min-h-0 flex-1 gap-0 overflow-hidden p-1.5">
+      <main ref={mainRef} className="relative flex min-h-0 flex-1 gap-0 overflow-hidden bg-canvas p-2">
         {/* Left Dimensions Sidebar */}
         {showLeftPanel && !chartMaximized && (
           <div
             style={{ width: `${leftWidth}px` }}
-            className="hidden h-full shrink-0 overflow-hidden rounded-lg border border-line bg-surface shadow-[var(--shadow-panel)] md:flex"
+            className="hidden h-full shrink-0 overflow-hidden rounded-xl border border-line bg-surface shadow-[var(--shadow-panel)] md:flex"
           >
             <LeftCategorizedData marketState={ms} lastDecision={lastDecision} />
           </div>
         )}
 
-        {/* Left Horizontal Splitter */}
+        {/* Left Horizontal Splitter / Dock Rail */}
         {!chartMaximized && (
-          <div className="group hidden w-2.5 shrink-0 flex-col items-center md:flex">
-            <button
-              onClick={() => setShowLeftPanel(!showLeftPanel)}
-              className="mt-1 rounded p-0.5 text-faint transition-colors hover:bg-surface-3 hover:text-fg"
-              title={showLeftPanel ? "Collapse market panel" : "Expand market panel"}
-            >
-              {showLeftPanel ? <PanelLeftClose size={13} /> : <PanelLeftOpen size={13} />}
-            </button>
-            {showLeftPanel && (
+          showLeftPanel ? (
+            <div className="group relative hidden w-3.5 shrink-0 flex-col items-center md:flex">
+              <button
+                type="button"
+                onClick={() => setShowLeftPanel(false)}
+                className="relative z-20 mt-2 inline-flex h-7 w-5 items-center justify-center rounded-md border border-line-strong bg-surface text-fg-2 shadow-sm transition-all hover:border-accent hover:bg-surface hover:text-accent hover:shadow active:scale-95"
+                title="Collapse market panel"
+                aria-label="Collapse market panel"
+              >
+                <PanelLeftClose size={13} />
+              </button>
               <div
                 onMouseDown={() => startDrag("left")}
                 onDoubleClick={() => setLeftWidth(defaultPanelWidths().left)}
-                className="flex w-full flex-1 cursor-col-resize justify-center"
+                className="flex w-full flex-1 cursor-col-resize items-center justify-center"
                 title="Drag to resize (double-click to reset)"
               >
-                <span className="h-full w-px bg-transparent transition-colors group-hover:bg-accent/50" />
+                <span className="h-10 w-[3px] rounded-full bg-line-strong/80 transition-all group-hover:h-16 group-hover:bg-accent" />
               </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="mr-2 hidden h-full shrink-0 flex-col items-center justify-start rounded-xl border border-line bg-surface py-2.5 px-1 shadow-[var(--shadow-panel)] md:flex">
+              <button
+                type="button"
+                onClick={() => setShowLeftPanel(true)}
+                className="flex flex-col items-center gap-2 rounded-lg border border-line bg-surface px-1 py-2 text-fg-2 shadow-2xs transition-all hover:border-accent hover:text-accent"
+                title="Expand market panel"
+                aria-label="Expand market panel"
+              >
+                <PanelLeftOpen size={14} />
+                <span className="text-[10px] font-semibold uppercase tracking-widest [writing-mode:vertical-rl] rotate-180">
+                  Market
+                </span>
+              </button>
+            </div>
+          )
         )}
 
         {/* Center Chart & Bottom Trade Details */}
         <section ref={centerRef} className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
           <div
             style={{ height: chartMaximized ? "100%" : `${chartHeightPct}%` }}
-            className="min-h-[220px] w-full shrink-0 overflow-hidden rounded-lg border border-line bg-surface shadow-[var(--shadow-panel)]"
+            className="min-h-[220px] w-full shrink-0 overflow-hidden rounded-xl border border-line bg-surface shadow-[var(--shadow-panel)]"
           >
             <CenterChart
               marketState={ms}
@@ -490,10 +507,10 @@ export default function QuantTerminalDashboard() {
                 className="group flex h-2.5 w-full shrink-0 cursor-row-resize items-center justify-center"
                 title="Drag to resize (double-click to reset)"
               >
-                <span className="h-1 w-10 rounded-full bg-line-strong transition-colors group-hover:bg-accent/70" />
+                <span className="h-1 w-12 rounded-full bg-line-strong/85 transition-all group-hover:w-20 group-hover:bg-accent" />
               </div>
 
-              <div className="flex min-h-[160px] w-full flex-1 flex-col overflow-hidden rounded-lg border border-line bg-surface shadow-[var(--shadow-panel)]">
+              <div className="flex min-h-[160px] w-full flex-1 flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-[var(--shadow-panel)]">
                 <CenterTradeDetails
                   positions={positions}
                   lastDecision={lastDecision}
@@ -510,34 +527,51 @@ export default function QuantTerminalDashboard() {
           )}
         </section>
 
-        {/* Right Horizontal Splitter */}
+        {/* Right Horizontal Splitter / Dock Rail */}
         {!chartMaximized && (
-          <div className="group hidden w-2.5 shrink-0 flex-col items-center md:flex">
-            <button
-              onClick={() => setShowRightPanel(!showRightPanel)}
-              className="mt-1 rounded p-0.5 text-faint transition-colors hover:bg-surface-3 hover:text-fg"
-              title={showRightPanel ? "Collapse diagnostics panel" : "Expand diagnostics panel"}
-            >
-              {showRightPanel ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
-            </button>
-            {showRightPanel && (
+          showRightPanel ? (
+            <div className="group relative hidden w-3.5 shrink-0 flex-col items-center md:flex">
+              <button
+                type="button"
+                onClick={() => setShowRightPanel(false)}
+                className="relative z-20 mt-2 inline-flex h-7 w-5 items-center justify-center rounded-md border border-line-strong bg-surface text-fg-2 shadow-sm transition-all hover:border-accent hover:bg-surface hover:text-accent hover:shadow active:scale-95"
+                title="Collapse diagnostics panel"
+                aria-label="Collapse diagnostics panel"
+              >
+                <PanelRightClose size={13} />
+              </button>
               <div
                 onMouseDown={() => startDrag("right")}
                 onDoubleClick={() => setRightWidth(defaultPanelWidths().right)}
-                className="flex w-full flex-1 cursor-col-resize justify-center"
+                className="flex w-full flex-1 cursor-col-resize items-center justify-center"
                 title="Drag to resize (double-click to reset)"
               >
-                <span className="h-full w-px bg-transparent transition-colors group-hover:bg-accent/50" />
+                <span className="h-10 w-[3px] rounded-full bg-line-strong/80 transition-all group-hover:h-16 group-hover:bg-accent" />
               </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="ml-2 hidden h-full shrink-0 flex-col items-center justify-start rounded-xl border border-line bg-surface py-2.5 px-1 shadow-[var(--shadow-panel)] md:flex">
+              <button
+                type="button"
+                onClick={() => setShowRightPanel(true)}
+                className="flex flex-col items-center gap-2 rounded-lg border border-line bg-surface px-1 py-2 text-fg-2 shadow-2xs transition-all hover:border-accent hover:text-accent"
+                title="Expand diagnostics panel"
+                aria-label="Expand diagnostics panel"
+              >
+                <PanelRightOpen size={14} />
+                <span className="text-[10px] font-semibold uppercase tracking-widest [writing-mode:vertical-rl]">
+                  Health
+                </span>
+              </button>
+            </div>
+          )
         )}
 
         {/* Right Health & JSON Inspector */}
         {showRightPanel && !chartMaximized && (
           <div
             style={{ width: `${rightWidth}px` }}
-            className="hidden h-full shrink-0 overflow-hidden rounded-lg border border-line bg-surface shadow-[var(--shadow-panel)] md:flex"
+            className="hidden h-full shrink-0 overflow-hidden rounded-xl border border-line bg-surface shadow-[var(--shadow-panel)] md:flex"
           >
             <RightTelemetryAndJSON marketState={ms} lastDecision={lastDecision} lastSignal={lastSignal} />
           </div>

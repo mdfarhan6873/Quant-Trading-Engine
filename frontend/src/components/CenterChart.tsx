@@ -67,21 +67,21 @@ const CHART_PALETTE = {
   },
   light: {
     bg: "#ffffff",
-    text: "#64748b",
-    grid: "rgba(100, 116, 139, 0.08)",
-    border: "#e2e7ee",
+    text: "#475569",
+    grid: "rgba(15, 23, 42, 0.045)",
+    border: "#e2e8f0",
     crosshair: "#94a3b8",
-    crosshairLabel: "#0b1220",
-    up: "#059669",
-    down: "#e11d48",
-    volUp: "rgba(5, 150, 105, 0.25)",
-    volDown: "rgba(225, 29, 72, 0.25)",
-    area: "#2563eb",
-    areaTop: "rgba(37, 99, 235, 0.2)",
-    areaBottom: "rgba(37, 99, 235, 0.02)",
+    crosshairLabel: "#0f172a",
+    up: "#047857",
+    down: "#dc2626",
+    volUp: "rgba(4, 120, 87, 0.24)",
+    volDown: "rgba(220, 38, 38, 0.24)",
+    area: "#1d4ed8",
+    areaTop: "rgba(29, 78, 216, 0.18)",
+    areaBottom: "rgba(29, 78, 216, 0.01)",
     vwap: "#b45309",
-    levels: "#7c3aed",
-    orb: "#0284c7",
+    levels: "#6d28d9",
+    orb: "#0369a1",
   },
 } as const;
 
@@ -190,6 +190,24 @@ const FMT_IST_HM = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", 
 
 function getIstDateKey(unixSec: number): string {
   return FMT_IST_DATE.format(new Date(unixSec * 1000));
+}
+
+function getIstWeekday(unixSec: number): number {
+  const [y, m, d] = getIstDateKey(unixSec).split("-").map(Number);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return 1;
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
+
+function isFlatSyntheticSession(bars: Candle[]): boolean {
+  if (bars.length === 0 || bars.length > 24) return false;
+  let minLow = Infinity;
+  let maxHigh = -Infinity;
+  for (const b of bars) {
+    if (b.low < minLow) minLow = b.low;
+    if (b.high > maxHigh) maxHigh = b.high;
+    if (b.volume > 0 || Math.abs(b.high - b.low) >= 0.05) return false;
+  }
+  return maxHigh - minLow < 0.1;
 }
 
 function getIstMinutesOfDay(unixSec: number): number {
@@ -400,16 +418,23 @@ export function CenterChart({
     return resolveSpotEqVwap(activeIdx);
   }, [activeTab, nifty, bank]);
 
-  // Scope 1D strictly to active/latest regular NSE cash session [09:15..15:29 IST]
+  // Scope 1D strictly to active/latest real NSE cash session [09:15..15:29 IST], ignoring weekend/holiday flat ticks
   const displayedCandles = useMemo(() => {
     if (candles.length === 0) return candles;
-    const regularBars = isLongTerm
+    const weekdayBars = isLongTerm
       ? candles
       : candles.filter((c) => {
+          const wd = getIstWeekday(c.timestamp);
+          return wd !== 0 && wd !== 6;
+        });
+    const sessionSource = weekdayBars.length > 0 ? weekdayBars : candles;
+    const regularBars = isLongTerm
+      ? sessionSource
+      : sessionSource.filter((c) => {
           const m = getIstMinutesOfDay(c.timestamp);
           return m >= 9 * 60 + 15 && m < 15 * 60 + 30;
         });
-    const base = regularBars.length > 0 ? regularBars : candles;
+    const base = regularBars.length > 0 ? regularBars : sessionSource;
     if (range !== "1D" || isLongTerm) return base;
 
     const datesInOrder: string[] = [];
@@ -419,13 +444,15 @@ export function CenterChart({
     }
     if (datesInOrder.length <= 1) return base;
 
-    const latestDate = datesInOrder[datesInOrder.length - 1];
-    const latestBars = base.filter((b) => getIstDateKey(b.timestamp) === latestDate);
-    if (latestBars.length >= 2) return latestBars;
+    for (let i = datesInOrder.length - 1; i >= 0; i--) {
+      const candidateBars = base.filter((b) => getIstDateKey(b.timestamp) === datesInOrder[i]);
+      if (candidateBars.length >= 2 && !isFlatSyntheticSession(candidateBars)) {
+        return candidateBars;
+      }
+    }
 
-    const prevDate = datesInOrder[datesInOrder.length - 2];
-    const prevBars = base.filter((b) => getIstDateKey(b.timestamp) === prevDate);
-    return prevBars.length > 0 ? prevBars : latestBars;
+    const latestBars = base.filter((b) => getIstDateKey(b.timestamp) === datesInOrder[datesInOrder.length - 1]);
+    return latestBars;
   }, [candles, range, isLongTerm]);
 
   // Compute continuous intraday VWAP curve (real volume-weighted when vol>0, or session-reset TWAP proxy for 0-volume NSE spot indices)
@@ -1597,9 +1624,21 @@ export function CenterChart({
             <RefreshCw size={14} className={loading ? "animate-spin text-accent" : ""} />
           </IconButton>
           {onToggleMaximize && (
-            <IconButton title={isMaximized ? "Restore layout" : "Maximize chart"} onClick={onToggleMaximize} active={isMaximized}>
-              {isMaximized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-            </IconButton>
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              title={isMaximized ? "Restore split layout" : "Expand chart full-screen"}
+              aria-label={isMaximized ? "Restore split layout" : "Expand chart full-screen"}
+              className={cx(
+                "inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium shadow-2xs transition-colors",
+                isMaximized
+                  ? "border-accent/40 bg-accent/10 text-accent"
+                  : "border-line bg-surface text-fg-2 hover:border-accent/50 hover:text-accent",
+              )}
+            >
+              {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              <span className="hidden sm:inline">{isMaximized ? "Restore" : "Expand"}</span>
+            </button>
           )}
         </div>
       </div>
@@ -1737,6 +1776,11 @@ export function CenterChart({
             <span className="text-[11px] text-muted">
               {timeframe} · {range}
             </span>
+            {!marketState?.is_market_open && !isLongTerm && activeLatestBar && (
+              <span className="rounded border border-line bg-surface px-1.5 py-px text-[10px] font-medium text-muted">
+                Last session · {FMT_DAY_MONTH.format(new Date(activeLatestBar.timestamp * 1000))}
+              </span>
+            )}
             {currentLTP > 0 && (
               <>
                 <span className="num text-[15px] font-semibold text-fg">{fmt(currentLTP, 2)}</span>

@@ -19,7 +19,7 @@ function subscribe(callback: () => void) {
 }
 
 export function useTheme() {
-  const theme = useSyncExternalStore<ThemeName>(subscribe, readTheme, () => "dark");
+  const theme = useSyncExternalStore<ThemeName>(subscribe, readTheme, () => "light");
 
   const setTheme = useCallback((next: ThemeName) => {
     document.documentElement.classList.toggle("dark", next === "dark");

@@ -368,8 +368,12 @@ async def get_market_candles(
                     _CANDLE_MEM_CACHE.clear()
                 _CANDLE_MEM_CACHE[cache_opt_key] = (now_loop_ts, {"candles": base_1m})
 
+        is_daily_or_weekly = iv_lower in ("1h", "60m", "1d", "1wk", "1w")
+        is_intraday_bar = iv_lower not in ("1d", "1wk", "1w")
+        if is_intraday_bar:
+            base_1m = live_poller.filter_trading_session_candles(base_1m, intraday=True)
         live_opt_tick = await redis_db.get_json(f"LTP:{sym_upper}")
-        if iv_lower not in ("1h", "60m", "1d", "1wk", "1w"):
+        if not is_daily_or_weekly:
             base_1m = live_poller.merge_live_tick_into_1m_candles(base_1m, live_opt_tick, today_iso=today_iso)
             bars_opt = (
                 live_poller.resample_ohlc_bars(base_1m, resample_mins_map[iv_lower])
@@ -400,30 +404,32 @@ async def get_market_candles(
     if norm_sym in ("NIFTY50", "BANKNIFTY") and range_clean == "1D" and iv_lower in ("1m", "3m", "5m", "15m", "30m"):
         cached = await redis_db.get_json(f"CHART:CANDLES:{norm_sym}")
         if cached and cached.get("candles"):
+            clean_cached = live_poller.filter_trading_session_candles(cached["candles"], intraday=True)
             tick_key = "INDEX:NIFTYBANK" if norm_sym == "BANKNIFTY" else "INDEX:NIFTY50"
             live_tick = await redis_db.get_json(f"LTP:{tick_key}")
             fresh_1m = live_poller.merge_live_tick_into_1m_candles(
-                cached["candles"], live_tick, today_iso=today_iso
+                clean_cached, live_tick, today_iso=today_iso
             )
-            if iv_lower == "1m":
-                return {
-                    "symbol": norm_sym,
-                    "interval": "1m",
-                    "range": "1D",
-                    "candles": fresh_1m,
-                    "server_ts": server_now_ts,
-                    "source": "live_cache",
-                }
-            resampled = live_poller.resample_ohlc_bars(fresh_1m, resample_mins_map[iv_lower])
-            if resampled:
-                return {
-                    "symbol": norm_sym,
-                    "interval": iv_clean,
-                    "range": "1D",
-                    "candles": resampled,
-                    "server_ts": server_now_ts,
-                    "source": "live_cache_resampled",
-                }
+            if fresh_1m:
+                if iv_lower == "1m":
+                    return {
+                        "symbol": norm_sym,
+                        "interval": "1m",
+                        "range": "1D",
+                        "candles": fresh_1m,
+                        "server_ts": server_now_ts,
+                        "source": "live_cache",
+                    }
+                resampled = live_poller.resample_ohlc_bars(fresh_1m, resample_mins_map[iv_lower])
+                if resampled:
+                    return {
+                        "symbol": norm_sym,
+                        "interval": iv_clean,
+                        "range": "1D",
+                        "candles": resampled,
+                        "server_ts": server_now_ts,
+                        "source": "live_cache_resampled",
+                    }
 
     ttl = _candle_cache_ttl(iv_lower, range_clean)
     cache_key = f"{norm_sym}:{iv_lower}:{range_clean}"
@@ -431,18 +437,26 @@ async def get_market_candles(
 
     mem_hit = _CANDLE_MEM_CACHE.get(cache_key)
     if mem_hit and (now_ts - mem_hit[0]) < ttl and mem_hit[1].get("candles"):
-        return {**mem_hit[1], "server_ts": server_now_ts, "source": f"{mem_hit[1].get('source', 'cache')}_fast"}
+        is_intraday_cached = iv_lower not in ("1d", "1wk", "1w")
+        bars_hit = live_poller.filter_trading_session_candles(mem_hit[1].get("candles") or [], intraday=is_intraday_cached)
+        if bars_hit:
+            return {**mem_hit[1], "candles": bars_hit, "server_ts": server_now_ts, "source": f"{mem_hit[1].get('source', 'cache')}_fast"}
 
     redis_key = f"CHART:CACHE:{cache_key}"
     redis_hit = await redis_db.get_json(redis_key)
     if redis_hit and redis_hit.get("candles"):
-        _CANDLE_MEM_CACHE[cache_key] = (now_ts, redis_hit)
-        return {**redis_hit, "server_ts": server_now_ts, "source": "redis_cache"}
+        is_intraday_cached = iv_lower not in ("1d", "1wk", "1w")
+        bars_hit = live_poller.filter_trading_session_candles(redis_hit.get("candles") or [], intraday=is_intraday_cached)
+        if bars_hit:
+            cleaned_hit = {**redis_hit, "candles": bars_hit}
+            _CANDLE_MEM_CACHE[cache_key] = (now_ts, cleaned_hit)
+            return {**cleaned_hit, "server_ts": server_now_ts, "source": "redis_cache"}
 
     task = _CANDLE_INFLIGHT.get(cache_key)
     if task is None or task.done():
         async def _load():
             bars = await asyncio.to_thread(live_poller._fetch_real_candles_sync, norm_sym, iv_clean, range_clean)
+            bars = live_poller.filter_trading_session_candles(bars, intraday=(iv_lower not in ("1d", "1wk", "1w")))
             doc = {
                 "symbol": norm_sym,
                 "interval": iv_clean,

@@ -667,7 +667,7 @@ export function CenterTradeDetails({
                         const netProfit = rt.net_pnl >= 0;
                         const quoteDone = rt.quote_status === "EXPIRED" || rt.quote_status === "PRIOR_SESSION";
                         return (
-                          <tr key={rt.id} className="transition-colors hover:bg-surface-2">
+                          <tr key={rt.id} className="transition-colors hover:bg-surface-3/65">
                             <td className="px-3 py-2">
                               <div className="num font-medium text-fg" title={rt.symbol}>
                                 {prettySymbol(rt.symbol)}
@@ -755,7 +755,7 @@ export function CenterTradeDetails({
                       </tr>
                     ) : (
                       tradeLogs.slice(0, 50).map((t, idx) => (
-                        <tr key={t.id || idx} className="transition-colors hover:bg-surface-2">
+                        <tr key={t.id || idx} className="transition-colors hover:bg-surface-3/65">
                           <td className="num whitespace-nowrap px-3 py-1.5 text-muted">{formatTs(t.timestamp)}</td>
                           <td className="px-2 py-1.5">
                             <Badge tone={t.mode === "LIVE" ? "down" : "accent"}>{humanize(t.mode)}</Badge>
