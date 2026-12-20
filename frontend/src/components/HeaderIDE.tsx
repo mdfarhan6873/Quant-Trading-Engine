@@ -167,7 +167,7 @@ export function HeaderIDE({
       {/* Brand + market */}
       <div className="flex min-w-0 items-center gap-3">
         <div className="flex items-center gap-2.5 pr-1">
-          <div className="relative flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-white p-0.5 shadow-xs">
+          <div className="relative flex size-10 shrink-0 items-center justify-center overflow-hidden  p-0.5">
             <img
               src="/jini-logo.png"
               alt="JINI Quant Terminal"
@@ -175,8 +175,8 @@ export function HeaderIDE({
             />
           </div>
           <div className="hidden flex-col leading-none sm:flex">
-            <span className="text-[13.5px] font-bold tracking-tight text-fg">JINI</span>
-            <span className="mt-0.5 text-[10px] font-medium text-muted">Quant Terminal</span>
+            <span className="text-[13.5px] font-bold tracking-tight text-fg">Quant</span>
+            <span className="mt-0.5 text-[10px] font-medium text-muted">Terminal</span>
           </div>
         </div>
 
