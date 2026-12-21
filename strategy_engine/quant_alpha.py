@@ -16,10 +16,178 @@ Runs in < 2ms per tick on live 32-dimension state to evaluate:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import settings
 from strategy_engine.orb_trend_day import PLAYBOOK as ORB_TREND_DAY_PLAYBOOK, build_exit_plan
+
+
+def extract_structural_sr_levels(
+    state_dict: Optional[Dict[str, Any]],
+    index_key: str = "NIFTY50",
+    *,
+    day_high: float = 0.0,
+    day_low: float = 0.0,
+) -> Dict[str, List[Tuple[str, float]]]:
+    """
+    Collects fixed prior-session structural Support & Resistance barriers (PDL, PDH, and
+    completed prior 3-day High/Low) while ignoring today's moving live intraday extremes.
+    """
+    sd = state_dict if isinstance(state_dict, dict) else {}
+    idx_u = "BANKNIFTY" if "BANK" in str(index_key or "").upper() else "NIFTY50"
+    supports: List[Tuple[str, float]] = []
+    resistances: List[Tuple[str, float]] = []
+
+    prev_ohlc = (sd.get("prev_ohlc") or {}).get(idx_u) or {}
+    if isinstance(prev_ohlc, dict):
+        pdh = float(prev_ohlc.get("pdh") or prev_ohlc.get("high") or 0.0)
+        pdl = float(prev_ohlc.get("pdl") or prev_ohlc.get("low") or 0.0)
+        if pdh > 0:
+            resistances.append(("PDH", pdh))
+        if pdl > 0:
+            supports.append(("PDL", pdl))
+
+    mdm = sd.get("multi_day_memory") or {}
+    market_date = str(sd.get("market_date") or (sd.get("session_context") or {}).get("trade_date") or "")
+    h_field = "banknifty_high" if idx_u == "BANKNIFTY" else "nifty_high"
+    l_field = "banknifty_low" if idx_u == "BANKNIFTY" else "nifty_low"
+    prior_sessions = [
+        s for s in (mdm.get("prior_sessions") or [])
+        if isinstance(s, dict) and (not market_date or str(s.get("date") or "") != market_date)
+    ][-3:]
+    p_highs = [float(s[h_field]) for s in prior_sessions if float(s.get(h_field) or 0.0) > 0]
+    p_lows = [float(s[l_field]) for s in prior_sessions if float(s.get(l_field) or 0.0) > 0]
+    if p_highs:
+        resistances.append(("3D_HIGH", max(p_highs)))
+    if p_lows:
+        supports.append(("3D_LOW", min(p_lows)))
+
+    # Fallback to precomputed anchors only when prior_sessions aren't attached AND anchor differs from today's extreme
+    anchors = mdm.get("anchors") or {}
+    if not p_highs:
+        a_hi = float(anchors.get("banknifty_3d_high" if idx_u == "BANKNIFTY" else "nifty_3d_high") or 0.0)
+        if a_hi > 0 and (day_high <= 0 or abs(a_hi - day_high) > 0.5):
+            resistances.append(("3D_HIGH", a_hi))
+    if not p_lows:
+        a_lo = float(anchors.get("banknifty_3d_low" if idx_u == "BANKNIFTY" else "nifty_3d_low") or 0.0)
+        if a_lo > 0 and (day_low <= 0 or abs(a_lo - day_low) > 0.5):
+            supports.append(("3D_LOW", a_lo))
+
+    return {"supports": supports, "resistances": resistances}
+
+
+def evaluate_structural_sr_runway(
+    action: str,
+    spot: float,
+    atr_5m: float,
+    idx_scale: float = 1.0,
+    sr_levels: Optional[Dict[str, List[Tuple[str, float]]]] = None,
+) -> Optional[str]:
+    """
+    Blocks ENTER_PUT directly above unbroken Support (PDL / Prior 3D Low) and ENTER_CALL
+    directly below unbroken Resistance (PDH / Prior 3D High) without >= 18pt / 0.90 ATR runway.
+    Allows confirmed breakouts/breakdowns once spot clears >= 3pt beyond the barrier.
+    """
+    if spot <= 0 or not isinstance(sr_levels, dict):
+        return None
+    act_u = str(action or "").upper()
+    sc = max(1.0, float(idx_scale or 1.0))
+    atr_eff = max(8.0 * sc, float(atr_5m or (20.0 * sc)))
+    min_runway = min(round(26.0 * sc, 1), max(round(18.0 * sc, 1), round(atr_eff * 0.90, 1)))
+    break_confirm_buf = round(3.0 * sc, 1)
+
+    if act_u == "ENTER_PUT":
+        for label, sup in sr_levels.get("supports") or []:
+            sup_f = float(sup or 0.0)
+            if sup_f <= 0:
+                continue
+            dist = spot - sup_f
+            if -break_confirm_buf < dist < min_runway:
+                return f"SR_FLOOR_CAP:{label}_{int(round(sup_f))}({dist:+.1f}pt<{min_runway:.1f}pt)"
+    elif act_u == "ENTER_CALL":
+        for label, res in sr_levels.get("resistances") or []:
+            res_f = float(res or 0.0)
+            if res_f <= 0:
+                continue
+            dist = res_f - spot
+            if -break_confirm_buf < dist < min_runway:
+                return f"SR_CEILING_CAP:{label}_{int(round(res_f))}({dist:+.1f}pt<{min_runway:.1f}pt)"
+    return None
+
+
+def evaluate_iv_envelope_exhaustion(
+    action: str,
+    spot: float,
+    envelope_pos: str,
+    session_upper: float,
+    session_lower: float,
+    adx_val: Any,
+    mom_5m_signed: float,
+    mom_15m_signed: float,
+    dcvd: int,
+    has_cvd: bool,
+    oi_unwind: str = "NONE",
+    iv_to_rv: Any = None,
+    playbook: str = "",
+    idx_scale: float = 1.0,
+    is_bn: bool = False,
+) -> Optional[str]:
+    """
+    Blocks weak/low-ADX or expensive-IV continuation entries once 100% of today's
+    options-implied expected move (AT_EXPECTED_UPPER / AT_EXPECTED_LOWER) is spent,
+    while allowing genuine 2-sigma expansions backed by ADX>=21 + velocity, explosive
+    >=22/35pt + >=4000 CVD impulse, or accelerating writer-unwind squeezes.
+    """
+    if is_bn:
+        return None
+    act_u = str(action or "").upper()
+    env_u = str(envelope_pos or "").upper()
+    sc = max(1.0, float(idx_scale or 1.0))
+    sup_f = float(session_upper or 0.0)
+    slo_f = float(session_lower or 0.0)
+
+    at_upper = act_u == "ENTER_CALL" and (
+        env_u == "AT_EXPECTED_UPPER"
+        or (sup_f > 0 and spot > 0 and spot >= (sup_f - 12.0))
+    )
+    at_lower = act_u == "ENTER_PUT" and (
+        env_u == "AT_EXPECTED_LOWER"
+        or (slo_f > 0 and spot > 0 and spot <= (slo_f + 12.0))
+    )
+    if not (at_upper or at_lower):
+        return None
+
+    oi_u = str(oi_unwind or "NONE").upper()
+    pb_u = str(playbook or "").upper()
+    squeeze_accel = (
+        (
+            pb_u == "SQUEEZE_WRITER_UNWIND"
+            or (act_u == "ENTER_CALL" and oi_u == "CALL_WRITERS_UNWINDING")
+            or (act_u == "ENTER_PUT" and oi_u == "PUT_WRITERS_UNWINDING")
+        )
+        and (
+            (act_u == "ENTER_CALL" and mom_5m_signed >= 18.0 * sc and (not has_cvd or dcvd >= 4000))
+            or (act_u == "ENTER_PUT" and mom_5m_signed <= -18.0 * sc and (not has_cvd or dcvd <= -4000))
+        )
+    )
+    explosive_2sigma = (
+        (act_u == "ENTER_CALL" and mom_5m_signed >= 22.0 * sc and mom_15m_signed >= 35.0 * sc and (not has_cvd or dcvd >= 4000))
+        or (act_u == "ENTER_PUT" and mom_5m_signed <= -22.0 * sc and mom_15m_signed <= -35.0 * sc and (not has_cvd or dcvd <= -4000))
+    )
+    high_iv_premium = iv_to_rv is not None and float(iv_to_rv) >= 1.50
+    req_adx = 22.0 if high_iv_premium else 21.0
+    adx_ok = adx_val is not None and float(adx_val) >= req_adx
+    flow_ok = (not has_cvd) or (
+        (act_u == "ENTER_CALL" and dcvd >= (2500 if high_iv_premium else 1200))
+        or (act_u == "ENTER_PUT" and dcvd <= (-2500 if high_iv_premium else -1200))
+    )
+    adx_trend_expansion = adx_ok and flow_ok and (
+        (act_u == "ENTER_CALL" and mom_5m_signed >= 14.0 * sc and mom_15m_signed >= 24.0 * sc)
+        or (act_u == "ENTER_PUT" and mom_5m_signed <= -14.0 * sc and mom_15m_signed <= -24.0 * sc)
+    )
+    if squeeze_accel or explosive_2sigma or adx_trend_expansion:
+        return None
+    return "IV_ENVELOPE_EXHAUSTION:UPPER" if at_upper else "IV_ENVELOPE_EXHAUSTION:LOWER"
 
 
 def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50") -> Dict[str, Any]:
@@ -996,27 +1164,76 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and not is_reversal_play
             and rec_action == "ENTER_CALL"
             and oi_unwind != "CALL_WRITERS_UNWINDING"
-            and call_gamma_wall > 0
             and spot > 0
-            and 0.0 < (call_gamma_wall - spot) < min_wall_runway
+            and any(float(w or 0.0) > spot and 0.0 < (float(w) - spot) < min_wall_runway for w in (qi.get("call_wall_strike"), qi.get("call_wall"), call_gamma_wall))
         ):
+            c_wall_blk = min(float(w) for w in (qi.get("call_wall_strike"), qi.get("call_wall"), call_gamma_wall) if float(w or 0.0) > spot)
             rec_action = "OBSERVE"
+            rec_dir = "NEUTRAL"
             playbook = "NO_EDGE_WAIT"
             sig_conf = 0
-            evidence.insert(0, f"GAMMA_WALL_CAP:{int(call_gamma_wall)}")
+            evidence.insert(0, f"GAMMA_WALL_CAP:{int(c_wall_blk)}")
         elif (
             not is_bn
             and not is_reversal_play
             and rec_action == "ENTER_PUT"
             and oi_unwind != "PUT_WRITERS_UNWINDING"
-            and put_gamma_wall > 0
             and spot > 0
-            and 0.0 < (spot - put_gamma_wall) < min_wall_runway
+            and any(0.0 < float(w or 0.0) < spot and 0.0 < (spot - float(w)) < min_wall_runway for w in (qi.get("put_wall_strike"), qi.get("put_wall"), put_gamma_wall))
         ):
+            p_wall_blk = max(float(w) for w in (qi.get("put_wall_strike"), qi.get("put_wall"), put_gamma_wall) if 0.0 < float(w or 0.0) < spot)
             rec_action = "OBSERVE"
+            rec_dir = "NEUTRAL"
             playbook = "NO_EDGE_WAIT"
             sig_conf = 0
-            evidence.insert(0, f"GAMMA_WALL_FLOOR:{int(put_gamma_wall)}")
+            evidence.insert(0, f"GAMMA_WALL_FLOOR:{int(p_wall_blk)}")
+
+        if rec_action in ("ENTER_CALL", "ENTER_PUT"):
+            sr_levels = extract_structural_sr_levels(
+                state_dict,
+                index_key,
+                day_high=float(st.get("day_high") or idx_doc.get("high") or 0.0),
+                day_low=float(st.get("day_low") or idx_doc.get("low") or 0.0),
+            )
+            sr_block = evaluate_structural_sr_runway(
+                rec_action,
+                spot=spot,
+                atr_5m=atr_5m,
+                idx_scale=sc,
+                sr_levels=sr_levels,
+            )
+            if sr_block:
+                rec_action = "OBSERVE"
+                rec_dir = "NEUTRAL"
+                playbook = "NO_EDGE_WAIT"
+                sig_conf = 0
+                is_reversal_play = False
+                evidence.insert(0, sr_block)
+
+        if rec_action in ("ENTER_CALL", "ENTER_PUT") and not is_reversal_play:
+            env_block = evaluate_iv_envelope_exhaustion(
+                rec_action,
+                spot=spot,
+                envelope_pos=envelope_pos,
+                session_upper=session_upper,
+                session_lower=session_lower,
+                adx_val=adx_val,
+                mom_5m_signed=mom5,
+                mom_15m_signed=mom15,
+                dcvd=eff_cvd,
+                has_cvd=has_cvd,
+                oi_unwind=oi_unwind,
+                iv_to_rv=iv_to_rv,
+                playbook=playbook,
+                idx_scale=sc,
+                is_bn=is_bn,
+            )
+            if env_block:
+                rec_action = "OBSERVE"
+                rec_dir = "NEUTRAL"
+                playbook = "NO_EDGE_WAIT"
+                sig_conf = 0
+                evidence.insert(0, env_block)
 
     suggested_idx_stop = None
     if not validated_playbook:

@@ -20,6 +20,11 @@ from strategy_engine.orb_trend_day import (
     disaster_stop_price,
     exit_reason as orb_exit_reason,
 )
+from strategy_engine.quant_alpha import (
+    evaluate_iv_envelope_exhaustion,
+    evaluate_structural_sr_runway,
+    extract_structural_sr_levels,
+)
 
 logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
@@ -270,10 +275,12 @@ class RiskManager:
         idx_scale: float,
         qi: Optional[Dict[str, Any]],
         squeeze_unwind_ok: bool,
+        sr_levels: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         """
-        Validates planned Reward:Risk ratio on explicit-target discretionary entries and blocks
-        entries trapped immediately below/above an intact Call/Put OI wall without breakout unwinding.
+        Validates planned Reward:Risk ratio on explicit-target discretionary entries, blocks entries
+        trapped against unbroken PDH/PDL/Prior-3D Support-Resistance barriers, and blocks entries
+        trapped immediately below/above an intact Call/Put OI wall without breakout unwinding.
         """
         if not has_validated_sig and not has_struct_stop and est_px > 0 and ai_tp_val > est_px:
             dyn_floor_sl = max(1.0, round(est_px - est_sl_pts, 2))
@@ -283,6 +290,17 @@ class RiskManager:
             rr = reward_pts / risk_pts
             if rr < min_rr:
                 return f"POOR_RISK_REWARD_RATIO:{rr:.2f}<{min_rr:.2f}"
+
+        if not has_validated_sig and spot_now > 0 and sr_levels:
+            sr_block = evaluate_structural_sr_runway(
+                raw_action,
+                spot=spot_now,
+                atr_5m=atr_entry,
+                idx_scale=idx_scale,
+                sr_levels=sr_levels,
+            )
+            if sr_block:
+                return sr_block
 
         if not has_validated_sig and spot_now > 0 and not squeeze_unwind_ok and idx_scale <= 1.05:
             qi_d = qi if isinstance(qi, dict) else {}
@@ -2032,6 +2050,17 @@ class RiskManager:
                         f"GAMMA_THETA_SPEED_INSUFFICIENT:{gamma_be_30m:.1f}",
                         f"Convexity Guard: 30m Gamma/Theta breakeven move ({gamma_be_30m:.1f} pts) exceeds index momentum in {gamma_reg_e}.",
                     )
+                sr_entry_levels = extract_structural_sr_levels(
+                    {
+                        "prev_ohlc": decision.get("_prev_ohlc") or st_entry_full.get("prev_ohlc") or {},
+                        "multi_day_memory": decision.get("_multi_day_memory") or st_entry_full.get("multi_day_memory") or {},
+                        "session_context": decision.get("_session_ctx") or st_entry_full.get("session_context") or {},
+                        "market_date": st_entry_full.get("market_date"),
+                    },
+                    index_key=idx_entry_key,
+                    day_high=float(st_dec_entry.get("day_high") or st_live_sub.get("day_high") or idx_entry_live.get("high") or 0.0),
+                    day_low=float(st_dec_entry.get("day_low") or st_live_sub.get("day_low") or idx_entry_live.get("low") or 0.0),
+                )
                 min_rr_cfg = float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4)
                 rr_veto = self.validate_pretrade_rr_and_runway(
                     raw_action=raw_action,
@@ -2048,6 +2077,7 @@ class RiskManager:
                     idx_scale=idx_scale_entry,
                     qi=qi_entry,
                     squeeze_unwind_ok=sqz_entry_ok,
+                    sr_levels=sr_entry_levels,
                 )
                 if rr_veto:
                     await self.sync_execution_state()
@@ -3065,6 +3095,60 @@ class RiskManager:
 
         if validated_orb_llm_ok:
             return None
+
+        idx_sr_k = "BANKNIFTY" if is_bn else "NIFTY50"
+        ema9_v = st.get("ema9_5m")
+        ema9_d_v = st.get("ema9_dist_pts")
+        spot_sr = (
+            float(decision.get("_spot_px") or 0.0)
+            or float((decision.get("_short_term") or {}).get("spot") or 0.0)
+            or float((((state_doc or {}).get("indices") or {}).get(idx_sr_k) or {}).get("ltp") or 0.0)
+            or ((float(ema9_v) + float(ema9_d_v)) if (ema9_v is not None and ema9_d_v is not None) else 0.0)
+        )
+        sr_state_ctx = {
+            "prev_ohlc": decision.get("_prev_ohlc") or (state_doc or {}).get("prev_ohlc") or {},
+            "multi_day_memory": decision.get("_multi_day_memory") or (state_doc or {}).get("multi_day_memory") or {},
+            "session_context": decision.get("_session_ctx") or (state_doc or {}).get("session_context") or {},
+            "market_date": (state_doc or {}).get("market_date"),
+        }
+        if spot_sr > 0 and (sr_state_ctx["prev_ohlc"] or sr_state_ctx["multi_day_memory"]):
+            sr_lvls_chk = extract_structural_sr_levels(
+                sr_state_ctx,
+                index_key=idx_sr_k,
+                day_high=float(st.get("day_high") or 0.0),
+                day_low=float(st.get("day_low") or 0.0),
+            )
+            sr_veto = evaluate_structural_sr_runway(
+                raw_action,
+                spot=spot_sr,
+                atr_5m=atr_st_chk,
+                idx_scale=idx_scale_v,
+                sr_levels=sr_lvls_chk,
+            )
+            if sr_veto:
+                return sr_veto
+
+        is_rev_setup_tag = setup_tag_raw in ("FAILED_AUCTION_REVERSAL", "REVERSAL_TOP_FADE_PUT", "REVERSAL_BOTTOM_FADE_CALL")
+        if not mean_rev_fade_ok and not is_rev_setup_tag:
+            env_veto = evaluate_iv_envelope_exhaustion(
+                raw_action,
+                spot=spot_sr,
+                envelope_pos=str((qi_opt or {}).get("envelope_position") or ""),
+                session_upper=float((qi_opt or {}).get("session_upper") or 0.0),
+                session_lower=float((qi_opt or {}).get("session_lower") or 0.0),
+                adx_val=adx_val,
+                mom_5m_signed=mom_5m_signed,
+                mom_15m_signed=mom_15m_signed,
+                dcvd=dcvd,
+                has_cvd=has_cvd,
+                oi_unwind=oi_unwind_chk,
+                iv_to_rv=(qi_opt or {}).get("iv_to_rv_ratio"),
+                playbook=setup_tag_raw,
+                idx_scale=idx_scale_v,
+                is_bn=is_bn,
+            )
+            if env_veto:
+                return env_veto
 
         return self.evaluate_extended_trend_and_flow_guards(
             is_call=is_call,

@@ -637,6 +637,9 @@ class StrategyBrain:
                         decision["_quant_signal"] = state_dict.get("quant_signal_banknifty" if idx_k == "BANKNIFTY" else "quant_signal") or {}
                         decision["_macro_embargo"] = state_dict.get("macro_embargo") or {}
                         decision["_orderflow"] = state_dict.get("orderflow") or {}
+                        decision["_prev_ohlc"] = state_dict.get("prev_ohlc") or {}
+                        decision["_multi_day_memory"] = state_dict.get("multi_day_memory") or {}
+                        decision["_spot_px"] = float(((state_dict.get("indices") or {}).get(idx_k) or {}).get("ltp") or 0.0)
                         if vix_st_doc.get("ltp") is not None:
                             decision["_vix_ltp"] = float(vix_st_doc["ltp"])
                         if vix_st_doc.get("pct_change") is not None:
@@ -647,7 +650,7 @@ class StrategyBrain:
                             decision["_dte"] = float(exp_ctx_doc[exp_dte_key])
                         await self.risk_manager.process_decision(decision)
                         log_ft_exec = bool(decision.pop("_log_fasttrack_exec", False))
-                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_bn_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_vix_ltp", "_vix_chg_pct", "_dte"):
+                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_bn_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_prev_ohlc", "_multi_day_memory", "_spot_px", "_vix_ltp", "_vix_chg_pct", "_dte"):
                             decision.pop(tmp_k, None)
                         rc_after = decision.get("risk_controls") or {}
                         exec_auth = bool(rc_after.get("execution_authorized"))

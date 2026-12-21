@@ -782,15 +782,27 @@ def compute_short_term_technicals(
     # so early V-bottom/top wicks do not trigger false exhaustion blocks right on VWAP reclaim.
     ext_thresh = round(135.0 * scale, 1)
     rebound_cap = round(35.0 * scale, 1)
-    pdl_pdh_pad = round(15.0 * idx_scale, 1)
+    pdl_break_pad = round(5.0 * idx_scale, 1)
+    pdl_break_band = round(35.0 * idx_scale, 1)
     mom_burst = round(35.0 * scale, 1)
     vwap_ext_cap = round(55.0 * scale, 1)
     vwap_bear_extended = (vwap <= 0.0) or ((vwap - spot) >= vwap_ext_cap)
     vwap_bull_extended = (vwap <= 0.0) or ((spot - vwap) >= vwap_ext_cap)
     gap_up_filling = gap_pct >= 0.45 and prev_close > 0 and spot > (prev_close + 15.0 * idx_scale) and mom_15m <= (-35.0 * scale)
     gap_down_filling = gap_pct <= -0.45 and prev_close > 0 and spot < (prev_close - 15.0 * idx_scale) and mom_15m >= (35.0 * scale)
+    pdl_active_breakdown = (
+        pdl > 0
+        and (pdl - pdl_break_band) <= spot <= (pdl - pdl_break_pad)
+        and mom_5m <= round(-12.0 * scale, 1)
+    )
+    pdh_active_breakout = (
+        pdh > 0
+        and (pdh + pdl_break_pad) <= spot <= (pdh + pdl_break_band)
+        and mom_5m >= round(12.0 * scale, 1)
+    )
 
-    # Late-chase exhaustion flags (calibrated for gap-fills & V-reversals so real VWAP reclaims aren't trapped)
+    # Late-chase exhaustion flags (never cleared right ABOVE unbroken PDL or right BELOW unbroken PDH;
+    # waived only during active breakdowns/breakouts past the prior-day barrier!)
     late_put_chase = bool(
         spot > 0
         and day_high > 0
@@ -799,7 +811,7 @@ def compute_short_term_technicals(
         and vwap_bear_extended
         and drop_from_day_high >= ext_thresh
         and bounce_from_day_low <= rebound_cap
-        and (pdl <= 0 or spot > pdl + pdl_pdh_pad)
+        and (not pdl_active_breakdown)
         and mom_5m > -mom_burst
     )
     late_call_chase = bool(
@@ -810,7 +822,7 @@ def compute_short_term_technicals(
         and vwap_bull_extended
         and bounce_from_day_low >= ext_thresh
         and drop_from_day_high <= rebound_cap
-        and (pdh <= 0 or spot < pdh - pdl_pdh_pad)
+        and (not pdh_active_breakout)
         and mom_5m < mom_burst
     )
 
@@ -3310,10 +3322,10 @@ class StateBuilder:
                     f"SNIPER EXECUTION (>= {min_conf}%): Prefer `TREND_PULLBACK_TO_VALUE` (pullback curl near EMA9/VWAP), `CONSOLIDATION_EXPANSION_BREAKOUT` (verified Neutral Box `neutral_box_breakout` + volume surge `>= 1.8x` / CVD), `VWAP_ACCEPTANCE_TREND_DRIVE`, `SQUEEZE_WRITER_UNWIND`, `FAILED_AUCTION_REVERSAL`, OR `quant_intel.breakout_momentum_override` in ('CALL_BREAKOUT_ADX_WAIVED','PUT_BREAKOUT_ADX_WAIVED'). Strict ORB rule: trend pullbacks REQUIRE `ABOVE_ORB_HIGH` (CALL) or `BELOW_ORB_LOW` (PUT) — NEVER enter trends `INSIDE_ORB`; only verified Neutral Box range breakouts (`CONSOLIDATION_EXPANSION_BREAKOUT`) may break out of a midday range. Respect VIX `13.0-18.5` & `dte_nifty >= 0.7`, require BankNifty `spot_eq_vwap`/`ema_cross_5m` agreement, NEVER buy Calls into `top_trap_active == true`, and NEVER panic EXIT a `structural_index_stop` position before VWAP/structural stop is breached!"
                 ),
                 "anti_late_chase_rule": (
-                    "NEVER trigger ENTER_PUT when `late_put_chase == true` or ENTER_CALL when `late_call_chase == true` (waived only on verified `SQUEEZE_WRITER_UNWIND` breakouts outside ORB with `<= 1.65` ATR EMA9 stretch and `>= 4000` CVD) or `|mom5| >= 50`. Conversely, when `late_call_chase==false` (or `late_put_chase==false`) on a fresh breakout/writer-unwind squeeze, do not fabricate a z-score override while `|mom5|<55`."
+                    "NEVER trigger ENTER_PUT when `late_put_chase == true` or ENTER_CALL when `late_call_chase == true` (waived only on verified `SQUEEZE_WRITER_UNWIND` breakouts outside ORB with `<= 1.65` ATR EMA9 stretch and `>= 4000` CVD) or `|mom5| >= 50`. At `envelope_position` `AT_EXPECTED_UPPER` (for CALL) or `AT_EXPECTED_LOWER` (for PUT), avoid weak/low-ADX fake breakouts (`IV_ENVELOPE_EXHAUSTION`) unless ADX>=21+velocity, explosive >=22/35pt+>=4000 CVD, or accelerating `SQUEEZE_WRITER_UNWIND` confirms real 2-sigma expansion. Conversely, when `late_call_chase==false` (or `late_put_chase==false`) on a fresh breakout/writer-unwind squeeze, do not fabricate a z-score override while `|mom5|<55`."
                 ),
                 "hold_vs_observe_rule": (
-                    f"STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP; fixed-target entries MUST offer >= {min_rr}:1 R:R and >= 15pt / 0.85 ATR runway before intact `call_wall_strike`/`put_wall_strike`, respecting `remaining_daily_loss_headroom`). "
+                    f"STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP; fixed-target entries MUST offer >= {min_rr}:1 R:R, >= 15pt / 0.85 ATR runway before intact `call_wall_strike`/`put_wall_strike`, and >= 18pt / 0.90 ATR runway before unbroken `prev_ohlc` PDH/PDL or prior 3-day High/Low support/resistance barriers, respecting `remaining_daily_loss_headroom`). "
                     "Output HOLD ONLY when `part_c.open_positions` is non-empty (server 1s RiskManager handles all exits via Hard SL, +1.1R BE lock, Trailing SL/TP & Chandelier unless AI_EXIT_ENABLED=true). On every HOLD, monitor R-multiple progress (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
                     "NEVER tighten `stop_loss` to breakeven before +1.1R open profit (+20 to +25 pts); tighten `stop_loss` above `avg_price` ONLY once +1.1R+ profit locks profit (never lower it), use extended >= +4.5R `take_profit` on structural Spot Chandelier trends, and state the SL/profit-lock plan in `reason`."
                 ),
@@ -3393,9 +3405,9 @@ class StateBuilder:
             "3. WRITER-UNWIND SQUEEZE (`SQUEEZE_WRITER_UNWIND`): Execute cleanly when `quant_intel.oi_unwind_signal` (`CALL_WRITERS_UNWINDING`/`PUT_WRITERS_UNWINDING`, 15m OI <= -500k) or `CALL_BREAKOUT_ADX_WAIVED`/`PUT_BREAKOUT_ADX_WAIVED` or `atm_ce_trend`/`atm_pe_trend` SC/LB aligns with fresh rolling CVD & heavyweight momentum.\n"
             "4. TRUE GAMMA PIN / NEUTRAL RANGE HOLD: Stay in `OBSERVE` during `EXPIRY_PIN` or compressed `NEUTRAL_RANGE` chop until a verified box breakout or confirmed reversal fires.\n"
             "CORE RULES:\n"
-            "- OPTION CHAIN & VOLATILITY EDGE: Track `atm_ce_trend`/`atm_pe_trend` (`LB`/`SB`/`SC`/`LU`), OI & Gamma walls (`call_wall_strike`/`call_gamma_wall`, `put_wall_strike`/`put_gamma_wall`), `zero_gamma_strike`, `premium_exhaustion_signal`, `strike_vol_surge_ratio` (`>= 1.8x`), live 5m/15m OI shifts, `tbq`/`tsq`, `iv_to_rv_ratio` / `vol_regime` (prefer option buying when `iv_to_rv_ratio <= 0.95` or `SHORT_GAMMA_ACCELERATOR`; avoid trend chases into `OVERPRICED_IV_CRUSH` or `HIGH_VAR_WHIPSAW_DRAG`), `NIFTY_DELTA_IV_5M`, `synthetic_basis_5m`, and Black-76 Greeks. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
+            "- OPTION CHAIN & VOLATILITY EDGE: Track `atm_ce_trend`/`atm_pe_trend` (`LB`/`SB`/`SC`/`LU`), OI & Gamma walls (`call_wall_strike`/`call_gamma_wall`, `put_wall_strike`/`put_gamma_wall`), `zero_gamma_strike`, `premium_exhaustion_signal`, `strike_vol_surge_ratio` (`>= 1.8x`), live 5m/15m OI shifts, `tbq`/`tsq`, `iv_to_rv_ratio` / `vol_regime` (prefer option buying when `iv_to_rv_ratio <= 0.95` or `SHORT_GAMMA_ACCELERATOR`; avoid trend chases into `OVERPRICED_IV_CRUSH`, `HIGH_VAR_WHIPSAW_DRAG`, or weak low-ADX continuation breakouts at `AT_EXPECTED_UPPER`/`AT_EXPECTED_LOWER` `IV_ENVELOPE_EXHAUSTION` without real 2-sigma expansion/squeeze), `NIFTY_DELTA_IV_5M`, `synthetic_basis_5m`, and Black-76 Greeks. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
-            f"- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM; avoid illiquid high-premium 10+ DTE Monthly contracts on small accounts), check `part_c.remaining_daily_loss_headroom` & `call_wall_strike`/`put_wall_strike` runway (>= 15pt / 0.85 ATR unless writers are unwinding), and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` offering >= {min_rr_prompt}:1 R:R (or an extended >= +4.5R stretch `take_profit` on structural trends so server +1.1R Option BE, Dynamic TSL/TP & +4.0 ATR Spot Chandelier trail runners automatically). Output `HOLD` when `part_c.open_positions` is non-empty (and `OBSERVE` when flat); server RiskManager handles all exits deterministically (`AI_EXIT_ENABLED=false`). When proposing SL updates on `HOLD`, NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R raise `stop_loss` above `avg_price` to lock profit (never lower it).\n"
+            f"- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM; avoid illiquid high-premium 10+ DTE Monthly contracts on small accounts), check `part_c.remaining_daily_loss_headroom`, `call_wall_strike`/`put_wall_strike` runway (>= 15pt / 0.85 ATR unless writers are unwinding), and unbroken `prev_ohlc` PDH/PDL / prior 3-day High/Low support-resistance barriers (NEVER short PUT directly above unbroken PDL/3D-low or buy CALL directly below unbroken PDH/3D-high with < 18pt / 0.90 ATR runway — wait for confirmed breakout/breakdown), and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` offering >= {min_rr_prompt}:1 R:R (or an extended >= +4.5R stretch `take_profit` on structural trends so server +1.1R Option BE, Dynamic TSL/TP & +4.0 ATR Spot Chandelier trail runners automatically). Output `HOLD` when `part_c.open_positions` is non-empty (and `OBSERVE` when flat); server RiskManager handles all exits deterministically (`AI_EXIT_ENABLED=false`). When proposing SL updates on `HOLD`, NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R raise `stop_loss` above `avg_price` to lock profit (never lower it).\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"
             "OUTPUT STRICTLY ONE valid JSON object (no markdown fences):\n"
             '{"decision_id":"DEC_<HHMMSS>","timestamp":"<IST_ISO>","instrument":"NIFTY50|BANKNIFTY","timeframe":"1m",'
