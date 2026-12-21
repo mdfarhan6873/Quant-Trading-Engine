@@ -43,8 +43,24 @@ class Config:
     TOKENROUTER_API_KEY_2 = os.getenv("TOKENROUTER_API_KEY_2", "")
     TOKENROUTER_API_KEYS = os.getenv("TOKENROUTER_API_KEYS", "")
     TOKENROUTER_BASE_URL = os.getenv("TOKENROUTER_BASE_URL", "https://api.tokenrouter.com/v1")
-    TOKENROUTER_MODEL = os.getenv("TOKENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017-free")
-    TOKENROUTER_FALLBACK_MODEL = os.getenv("TOKENROUTER_FALLBACK_MODEL", "deepseek/deepseek-v4.1-flash-1214-free")
+    TOKENROUTER_MODEL = (
+        os.getenv("TOKENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017-free")
+        or "deepseek/deepseek-v4.1-flash-1017-free"
+    ).strip()
+    _raw_tr_fb = os.getenv("TOKENROUTER_FALLBACK_MODEL")
+    if _raw_tr_fb is None or (
+        not _raw_tr_fb.strip()
+        and TOKENROUTER_MODEL in ("deepseek/deepseek-v4.1-flash-1214-free", "deepseek/deepseek-v4.1-flash-1017-free")
+    ):
+        TOKENROUTER_FALLBACK_MODEL = (
+            "deepseek/deepseek-v4.1-flash-1017-free"
+            if TOKENROUTER_MODEL == "deepseek/deepseek-v4.1-flash-1214-free"
+            else "deepseek/deepseek-v4.1-flash-1214-free"
+        )
+    elif _raw_tr_fb.strip().lower() in ("none", "off", "disabled"):
+        TOKENROUTER_FALLBACK_MODEL = ""
+    else:
+        TOKENROUTER_FALLBACK_MODEL = _raw_tr_fb.strip()
     FREEMODEL_API_KEY = os.getenv("FREEMODEL_API_KEY", "")
     FREEMODEL_BASE_URL = os.getenv("FREEMODEL_BASE_URL", "https://freemodel.in/v1")
     FREEMODEL_MODEL = os.getenv("FREEMODEL_MODEL", "deepseek-v4.1-flash-1017")

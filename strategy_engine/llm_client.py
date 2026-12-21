@@ -48,6 +48,7 @@ class LLMClient:
             or ""
         ).strip()
         self._tokenrouter_model_cooldowns: Dict[str, float] = {}
+        self._model_fail_streaks: Dict[str, int] = {}
         self.freemodel_key = (getattr(settings, "FREEMODEL_API_KEY", "") or "").strip()
         self.freemodel_base_url = (
             getattr(settings, "FREEMODEL_BASE_URL", "https://freemodel.in/v1") or "https://freemodel.in/v1"
@@ -115,6 +116,16 @@ class LLMClient:
             if k not in deduped:
                 deduped.append(k)
         return deduped
+
+    def _record_model_failure(self, provider: str, model: str, base_cooldown: float = 120.0) -> float:
+        """Applies bounded exponential cooldown on repeated 5xx/timeout failures to skip dead models cleanly."""
+        k = f"{provider}:{model}"
+        streak = int(self._model_fail_streaks.get(k, 0) or 0) + 1
+        self._model_fail_streaks[k] = streak
+        return min(600.0, float(base_cooldown) * (2 ** min(2, streak - 1)))
+
+    def _clear_model_failure(self, provider: str, model: str) -> None:
+        self._model_fail_streaks.pop(f"{provider}:{model}", None)
 
     def _is_provider_cooling(self, provider: str) -> bool:
         return time.time() < float(self._rate_limit_until.get(provider, 0.0) or 0.0)
@@ -888,6 +899,7 @@ class LLMClient:
                     defer_error_status=True,
                 )
                 if isinstance(res, dict):
+                    self._clear_model_failure("tokenrouter", model_name)
                     now_ok = time.time()
                     for bad_slot, wait_s in slots_429_on_model:
                         self._tokenrouter_key_cooldowns[bad_slot] = now_ok + wait_s
@@ -923,9 +935,10 @@ class LLMClient:
                     )
                     continue
                 else:
-                    # Model/worker outage (ReadTimeout/5xx/404/parse): cool this model and pivot immediately to fallback model
+                    # Model/worker outage (ReadTimeout/5xx/404/parse): cool this model with exponential backoff and pivot
                     all_rate_limited = False
-                    model_cd = 300.0 if code in (400, 404) else 120.0
+                    base_cd = 300.0 if code in (400, 404) else 120.0
+                    model_cd = self._record_model_failure("tokenrouter", model_name, base_cooldown=base_cd)
                     self._tokenrouter_model_cooldowns[model_name] = time.time() + model_cd
                     earliest_resume = min(earliest_resume, time.time() + 60.0)
                     if m_idx < len(active_models) - 1:
@@ -1001,6 +1014,7 @@ class LLMClient:
                 defer_error_status=True,
             )
             if isinstance(res, dict):
+                self._clear_model_failure("freemodel", model_name)
                 return res
 
             meta = self._last_http_meta.get("freemodel") or {}
@@ -1020,7 +1034,8 @@ class LLMClient:
                 earliest_resume = min(earliest_resume, cd_until)
             else:
                 all_rate_limited = False
-                cd_until = time.time() + 120.0
+                cd_sec = self._record_model_failure("freemodel", model_name, base_cooldown=120.0)
+                cd_until = time.time() + cd_sec
                 self._freemodel_model_cooldowns[model_name] = cd_until
                 earliest_resume = min(earliest_resume, cd_until)
             if idx < len(active_models) - 1:
@@ -1088,8 +1103,8 @@ class LLMClient:
 
         post_kwargs: Dict[str, Any] = {"headers": headers, "json": payload}
         if provider_name == "tokenrouter":
-            # Prevent a stalled free self-hosted worker from burning the 45s timeout before failing over
-            post_kwargs["timeout"] = 20.0
+            # Allow 28s for rich 32-factor DeepSeek reasoning while still capping stalled workers
+            post_kwargs["timeout"] = 28.0
 
         t0 = time.time()
         try:

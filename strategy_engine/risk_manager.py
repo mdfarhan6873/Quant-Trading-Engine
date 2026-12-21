@@ -218,11 +218,14 @@ class RiskManager:
         lowest_price: float,
         hold_time_sec: float,
         structural_index_stop: float = 0.0,
+        idle_since_peak_sec: float = 0.0,
+        breakeven_locked: bool = False,
     ) -> Optional[str]:
         """
         Percentage-normalized sideways theta stagnation detector.
         Scales flat-range/net-move bands for high-premium BankNifty options alongside Nifty,
-        and cuts prolonged >20m non-structural underwater theta bleed.
+        cuts prolonged >20m non-structural underwater theta bleed, and exits structural trades
+        only after >=40m held + >=20m stalled without a favorable high while still underwater.
         """
         if hold_time_sec <= 900.0 or avg_price <= 0:
             return None
@@ -233,11 +236,22 @@ class RiskManager:
         max_net_pts = max(4.0, round(avg_p * 0.015, 2))
         if range_pts <= max_range_pts and net_move <= max_net_pts:
             return f"Theta Protection Auto-Exit (>15m stagnant option, range={range_pts:.1f}pt <= {max_range_pts:.1f}pt)"
+        loss_pts = avg_p - float(ltp)
         if float(structural_index_stop or 0.0) <= 0.0 and hold_time_sec > 1200.0:
             max_favorable = float(highest_price) - avg_p
-            loss_pts = avg_p - float(ltp)
             if max_favorable < max(6.0, avg_p * 0.03) and loss_pts >= max(8.0, avg_p * 0.045):
                 return f"Theta Decay Bleed Exit (>20m underwater -{loss_pts:.1f}pt without >=3% follow-through)"
+        if (
+            float(structural_index_stop or 0.0) > 0.0
+            and not breakeven_locked
+            and hold_time_sec >= 2400.0
+            and idle_since_peak_sec >= 1200.0
+            and loss_pts >= max(4.0, avg_p * 0.025)
+        ):
+            return (
+                f"Structural Theta Bleed Exit (>{int(hold_time_sec // 60)}m held, "
+                f"{int(idle_since_peak_sec // 60)}m stalled -{loss_pts:.1f}pt)"
+            )
         return None
 
     @staticmethod
@@ -378,6 +392,7 @@ class RiskManager:
         idx_scale_v: float = 1.0,
         runway: float = 0.0,
         factor_veto: bool = False,
+        dist_ema9_atr: Optional[float] = None,
     ) -> bool:
         """
         True when an ORB breakout (or wide-OR VWAP-separated breakout with >=25pt 15m
@@ -396,6 +411,8 @@ class RiskManager:
 
         oi_unwind = str(qi_d.get("oi_unwind_signal") or "").upper()
         if is_call:
+            if dist_ema9_atr is not None and float(dist_ema9_atr) > 1.35 and mom_5m_signed < (18.0 * idx_scale_v):
+                return False
             orb_ok = (
                 orb_state == "ABOVE_ORB_HIGH"
                 or (
@@ -411,6 +428,8 @@ class RiskManager:
                 and mom_15m_signed >= (15.0 * idx_scale_v)
                 and (not has_cvd or dcvd >= 5000)
             )
+        if dist_ema9_atr is not None and float(dist_ema9_atr) < -1.35 and mom_5m_signed > (-18.0 * idx_scale_v):
+            return False
         orb_ok = (
             orb_state == "BELOW_ORB_LOW"
             or (
@@ -2038,7 +2057,7 @@ class RiskManager:
                     )
 
                 per_lot_risk = max(1.0, worst_sl_pts * base_lot)
-                max_single_lot_risk = max(trade_risk_budget * 1.5, self.max_daily_loss * 0.65, 2200.0)
+                max_single_lot_risk = max(trade_risk_budget * 1.5, min(self.max_daily_loss * 0.45, 2400.0), 1950.0)
                 if avail_capital > 0 and per_lot_risk > max_single_lot_risk:
                     await self.sync_execution_state()
                     return _deny(
@@ -2675,6 +2694,10 @@ class RiskManager:
 
         # Pre-evaluate verified Squeeze & Reversal-Fade flags BEFORE day-anchored scorecard/ORB/EMA gates
         # so confirmed top/bottom reversals & writer-unwind breakouts are NEVER dead-code-blocked!
+        atr_st_chk = max(8.0 * idx_scale_v, float(st.get("atr_5m_pts") or (20.0 * idx_scale_v)))
+        dist_e9_atr_chk = st.get("dist_from_ema9_atr")
+        if dist_e9_atr_chk is None and st.get("ema9_dist_pts") is not None:
+            dist_e9_atr_chk = float(st["ema9_dist_pts"]) / atr_st_chk
         squeeze_unwind_ok = self.is_verified_squeeze_breakout(
             is_call=is_call,
             is_put=is_put,
@@ -2690,13 +2713,10 @@ class RiskManager:
             idx_scale_v=idx_scale_v,
             runway=runway,
             factor_veto=factor_veto,
+            dist_ema9_atr=float(dist_e9_atr_chk) if dist_e9_atr_chk is not None else None,
         )
         oi_unwind_chk = str((qi_opt or {}).get("oi_unwind_signal") or "").upper()
         seller_trap_chk = str((qi_opt or {}).get("seller_trap_risk") or "LOW").upper()
-        atr_st_chk = max(8.0 * idx_scale_v, float(st.get("atr_5m_pts") or (20.0 * idx_scale_v)))
-        dist_e9_atr_chk = st.get("dist_from_ema9_atr")
-        if dist_e9_atr_chk is None and st.get("ema9_dist_pts") is not None:
-            dist_e9_atr_chk = float(st["ema9_dist_pts"]) / atr_st_chk
         squeeze_orb_late_ok = (
             not is_bn
             and not factor_veto
@@ -2712,6 +2732,7 @@ class RiskManager:
                     and mom_15m_signed >= 15.0
                     and (not has_cvd or dcvd >= 4000)
                     and float(dist_e9_atr_chk) <= 1.65
+                    and (float(dist_e9_atr_chk) <= 1.35 or mom_5m_signed >= 18.0)
                 )
                 or (
                     is_put
@@ -2721,6 +2742,7 @@ class RiskManager:
                     and mom_15m_signed <= -15.0
                     and (not has_cvd or dcvd <= -4000)
                     and float(dist_e9_atr_chk) >= -1.65
+                    and (float(dist_e9_atr_chk) >= -1.35 or mom_5m_signed <= -18.0)
                 )
             )
         )
@@ -3430,13 +3452,16 @@ class RiskManager:
             pos.setdefault("highest_price", avg_price)
             pos.setdefault("lowest_price", avg_price)
             pos.setdefault("entry_time", time.time())
+            pos.setdefault("last_high_ts", float(pos.get("entry_time") or time.time()))
 
             if ltp > pos["highest_price"]:
                 pos["highest_price"] = ltp
+                pos["last_high_ts"] = time.time()
             if ltp < pos["lowest_price"]:
                 pos["lowest_price"] = ltp
 
             hold_time = time.time() - float(pos["entry_time"])
+            idle_since_peak_sec = max(0.0, time.time() - float(pos.get("last_high_ts") or pos["entry_time"]))
             is_bank = "BANKNIFTY" in symbol.upper()
             base_lot = lot_b if is_bank else lot_n
             idx_key = "BANKNIFTY" if is_bank else "NIFTY50"
@@ -3453,7 +3478,17 @@ class RiskManager:
 
                 struct_idx_stop = float(pos.get("structural_index_stop") or 0.0)
                 sl_dist_base = self.compute_dynamic_sl_distance(avg_price, opt_delta, atr_5m, tight_mode=tight_mode)
-                sl_dist = max(sl_dist_base, self.structural_disaster_sl_pts(avg_price)) if struct_idx_stop > 0 else sl_dist_base
+                if struct_idx_stop > 0:
+                    if pos.get("exit_profile"):
+                        sl_dist = max(sl_dist_base, self.structural_disaster_sl_pts(avg_price))
+                    else:
+                        struct_sl_cap = min(
+                            self.structural_disaster_sl_pts(avg_price),
+                            max(round(sl_dist_base * 1.24, 2), round(avg_price * 0.165, 2)),
+                        )
+                        sl_dist = max(sl_dist_base, round(struct_sl_cap, 2))
+                else:
+                    sl_dist = sl_dist_base
                 init_r_raw = float(pos.get("initial_sl_dist") or sl_dist_base)
                 init_r_dist = min(init_r_raw, round(sl_dist_base * 1.15, 2)) if struct_idx_stop > 0 else float(pos.get("initial_sl_dist") or sl_dist)
                 tsl_trigger_pts, tsl_trail_pts = self.compute_dynamic_tsl_params(
@@ -3721,7 +3756,7 @@ class RiskManager:
                                 "reason": f"Thesis Invalidation Exit (EMA9 + 5m/15m Momentum + CVD Reversal @ ₹{ltp})",
                             }
 
-            # Time-Based Auto-Exit (Percentage-normalized Theta Protection & Slow Underwater Bleed Cut)
+            # Time-Based Auto-Exit (Percentage-normalized Theta Protection & Slow/Structural Underwater Bleed Cut)
             theta_reason = self.should_exit_theta_stagnation(
                 avg_price=avg_price,
                 ltp=ltp,
@@ -3729,6 +3764,8 @@ class RiskManager:
                 lowest_price=float(pos["lowest_price"]),
                 hold_time_sec=hold_time,
                 structural_index_stop=float(pos.get("structural_index_stop") or 0.0),
+                idle_since_peak_sec=idle_since_peak_sec,
+                breakeven_locked=bool(pos.get("breakeven_locked")),
             )
             if theta_reason:
                 logger.info(f"THETA PROTECTION [{self.mode}]: Exiting {symbol}. {theta_reason}")

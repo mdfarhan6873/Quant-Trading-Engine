@@ -310,6 +310,11 @@ async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = Query(
 
     except WebSocketDisconnect:
         logger.info("Dashboard WebSocket disconnected.")
+    except RuntimeError as e:
+        if "close" in str(e).lower():
+            logger.info("Dashboard WebSocket disconnected.")
+        else:
+            logger.error(f"WebSocket error: {e}")
     except Exception as e:
         logger.error(f"WebSocket error: {e}")
 

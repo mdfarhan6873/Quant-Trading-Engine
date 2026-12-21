@@ -719,6 +719,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             oi_unwind == "CALL_WRITERS_UNWINDING"
             and (orb_state == "ABOVE_ORB_HIGH" or dist_vwap >= 18.0 * sc)
             and (-1.20 <= dist_ema9_atr <= 1.65)
+            and (dist_ema9_atr <= 1.35 or mom5 >= 18.0 * sc)
             and 9.0 * sc <= mom5 < 52.0 * sc
             and mom15 >= 15.0 * sc
             and bull_flow_ok
@@ -738,6 +739,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             oi_unwind == "PUT_WRITERS_UNWINDING"
             and (orb_state == "BELOW_ORB_LOW" or dist_vwap <= -18.0 * sc)
             and (-1.65 <= dist_ema9_atr <= 1.20)
+            and (dist_ema9_atr >= -1.35 or mom5 <= -18.0 * sc)
             and -52.0 * sc < mom5 <= -9.0 * sc
             and mom15 <= -15.0 * sc
             and bear_flow_ok
