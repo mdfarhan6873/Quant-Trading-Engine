@@ -610,23 +610,40 @@ class PrimaryDataNode:
         return tick
 
     def _extract_live_1m_ohlc(self, ohlc_list: list, ltp: float, now_ts: float) -> Dict[str, Any] | None:
-        """Extracts Upstox V3 live 1m exchange candle ('I1') when present in marketOHLC."""
-        bar_1m = next((o for o in ohlc_list if isinstance(o, dict) and o.get("interval") == "I1"), None)
-        if not isinstance(bar_1m, dict) or self._num(bar_1m.get("open"), 0.0) <= 0:
+        """
+        Extracts Upstox V3 live 1m exchange candle ('I1') matching the current minute.
+        Upstox `marketOHLC.ohlc` can contain multiple 'I1' items (prior closed minute first,
+        current forming minute second); selecting only the latest matching minute prevents
+        live ticks in the new minute from overwriting the closed prior 1m bar.
+        """
+        if not isinstance(ohlc_list, list):
             return None
-        raw_bts = int(self._num(bar_1m.get("ts"), 0))
-        if raw_bts > 1_000_000_000_000:
-            raw_bts //= 1000
-        raw_bts = (raw_bts // 60) * 60 if raw_bts > 0 else (int(now_ts) // 60) * 60
-        b_o = round(self._num(bar_1m.get("open"), ltp), 2)
-        b_c = round(self._num(bar_1m.get("close"), ltp), 2)
+        cur_min_ts = (int(now_ts) // 60) * 60
+        best_bar = None
+        best_bts = -1
+        for o in ohlc_list:
+            if not isinstance(o, dict) or o.get("interval") != "I1":
+                continue
+            if self._num(o.get("open"), 0.0) <= 0:
+                continue
+            bts = int(self._num(o.get("ts"), 0))
+            if bts > 1_000_000_000_000:
+                bts //= 1000
+            bts = (bts // 60) * 60 if bts > 0 else cur_min_ts
+            if bts > best_bts:
+                best_bts = bts
+                best_bar = o
+        if best_bar is None or best_bts < cur_min_ts:
+            return None
+        b_o = round(self._num(best_bar.get("open"), ltp), 2)
+        b_c = round(self._num(best_bar.get("close"), ltp), 2)
         return {
-            "timestamp": raw_bts,
+            "timestamp": best_bts,
             "open": b_o,
-            "high": round(max(b_o, b_c, self._num(bar_1m.get("high"), ltp)), 2),
-            "low": round(min(b_o, b_c, self._num(bar_1m.get("low"), ltp)), 2),
+            "high": round(max(b_o, b_c, self._num(best_bar.get("high"), ltp)), 2),
+            "low": round(min(b_o, b_c, self._num(best_bar.get("low"), ltp)), 2),
             "close": b_c,
-            "volume": int(self._num(bar_1m.get("vol"), 0)),
+            "volume": int(self._num(best_bar.get("vol"), 0)),
         }
 
     async def process_tick(self, tick: dict):

@@ -1207,9 +1207,20 @@ class LiveMarketPoller:
         t_date = today_iso or datetime.datetime.now(self.tz).date().isoformat()
         live_1m = tick_doc.get("live_1m") if isinstance(tick_doc.get("live_1m"), dict) else None
         raw_ltp = float(tick_doc.get("ltp") or 0.0)
-        raw_ts = int(float((live_1m or {}).get("timestamp") or tick_doc.get("timestamp") or 0.0))
-        if raw_ts > 1_000_000_000_000:
-            raw_ts //= 1000
+        tick_ts = int(float(tick_doc.get("timestamp") or 0.0))
+        if tick_ts > 1_000_000_000_000:
+            tick_ts //= 1000
+        live_1m_ts = int(float((live_1m or {}).get("timestamp") or 0.0))
+        if live_1m_ts > 1_000_000_000_000:
+            live_1m_ts //= 1000
+        tick_bar_ts = (tick_ts // 60) * 60 if tick_ts > 0 else 0
+        live_1m_bar_ts = (live_1m_ts // 60) * 60 if live_1m_ts > 0 else 0
+        # Never let a previous-minute Upstox I1 bar (e.g. 09:17) overwrite a closed candle with newer-minute ticks
+        if live_1m and tick_bar_ts > 0 and live_1m_bar_ts > 0 and live_1m_bar_ts < tick_bar_ts:
+            live_1m = None
+        raw_ts = tick_ts if tick_ts > 0 else live_1m_ts
+        if live_1m and live_1m_ts > 0 and (tick_bar_ts <= 0 or live_1m_bar_ts >= tick_bar_ts):
+            raw_ts = live_1m_ts
         if raw_ts <= 0 or raw_ltp <= 0:
             return candles
         bar_ts = (raw_ts // 60) * 60
@@ -2100,9 +2111,18 @@ class LiveMarketPoller:
                 prev_bars = self.filter_trading_session_candles(prev_doc.get("candles") or [], intraday=True)
                 clean_fresh = self.filter_trading_session_candles(fresh_bars or [], intraday=True)
                 bars_out = clean_fresh or prev_bars
-                # Never overwrite a newer completed session with an older session during overnight EOD delay
-                if clean_fresh and prev_bars and int(clean_fresh[-1].get("timestamp") or 0) < int(prev_bars[-1].get("timestamp") or 0):
-                    bars_out = prev_bars
+                # Keep authoritative settled REST bars while preserving same-session live forming bar(s) newer than REST
+                if clean_fresh and prev_bars:
+                    fresh_last_ts = int(clean_fresh[-1].get("timestamp") or 0)
+                    prev_last_ts = int(prev_bars[-1].get("timestamp") or 0)
+                    if fresh_last_ts < prev_last_ts:
+                        fresh_day = datetime.datetime.fromtimestamp(fresh_last_ts, tz=self.tz).date() if fresh_last_ts > 0 else None
+                        prev_day = datetime.datetime.fromtimestamp(prev_last_ts, tz=self.tz).date() if prev_last_ts > 0 else None
+                        if fresh_day != prev_day:
+                            bars_out = prev_bars
+                        else:
+                            trailing_live = [b for b in prev_bars if int(b.get("timestamp") or 0) > fresh_last_ts]
+                            bars_out = clean_fresh + trailing_live
                 if bars_out:
                     if is_active_win:
                         live_tick = await redis_db.get_json(f"LTP:{tick_k}")

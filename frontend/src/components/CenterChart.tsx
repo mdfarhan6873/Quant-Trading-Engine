@@ -384,10 +384,10 @@ export function CenterChart({
   }, [isLongTerm]);
 
   useEffect(() => {
-    if (typeof marketState?.timestamp === "number" && marketState.timestamp > 0) {
+    if (candles.length === 0 && typeof marketState?.timestamp === "number" && marketState.timestamp > 0) {
       serverOffsetSecRef.current = marketState.timestamp - Date.now() / 1000;
     }
-  }, [marketState?.timestamp]);
+  }, [candles.length, marketState?.timestamp]);
 
   const currentLTP = useMemo(() => {
     if (isOptionChart) {
@@ -550,6 +550,7 @@ export function CenterChart({
     if (lastViewKeyRef.current !== viewKey) {
       shouldFitNextDataRef.current = true;
       lastViewKeyRef.current = viewKey;
+      lastPlottedTsRef.current = 0;
     }
 
     const initTimer = setTimeout(() => {
@@ -871,13 +872,16 @@ export function CenterChart({
 
     if (targetTs < lastPlottedTsRef.current) return;
     lastPlottedTsRef.current = targetTs;
+    const liveBarVol = targetTs > latest.timestamp
+      ? (existingLive && existingLive.ts === targetTs ? existingLive.volume : 0)
+      : latest.volume;
     liveBarsByKeyRef.current.set(activeViewKey, {
       ts: targetTs,
       open: barOpen,
       high: barHigh,
       low: barLow,
       close: currentLTP,
-      volume: latest.volume,
+      volume: liveBarVol,
     });
 
     const updatedBar: Candle = {
@@ -887,7 +891,7 @@ export function CenterChart({
       high: barHigh,
       low: barLow,
       close: currentLTP,
-      volume: latest.volume,
+      volume: liveBarVol,
     };
     const legendTimer = setTimeout(() => {
       setLiveLegendBar({ key: activeViewKey, bar: updatedBar });
