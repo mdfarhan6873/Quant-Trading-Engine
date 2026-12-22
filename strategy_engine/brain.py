@@ -152,12 +152,18 @@ class StrategyBrain:
         exp_ft = state_dict.get("expiry_context") or {}
         is_0dte_ft = bool(exp_ft.get("is_nifty_expiry_day"))
         iv_rv_ft = qi_ft.get("iv_to_rv_ratio")
+        is_rev = bool(qsig.get("is_reversal_play"))
         prefer_convexity_ft = (
             opt_pfx == "NIFTY"
-            and not is_0dte_ft
-            and str(qi_ft.get("gamma_regime") or "").upper() == "SHORT_GAMMA_ACCELERATOR"
-            and iv_rv_ft is not None
-            and float(iv_rv_ft) <= 1.05
+            and (
+                is_rev
+                or (
+                    not is_0dte_ft
+                    and str(qi_ft.get("gamma_regime") or "").upper() == "SHORT_GAMMA_ACCELERATOR"
+                    and iv_rv_ft is not None
+                    and float(iv_rv_ft) <= 1.05
+                )
+            )
         )
         symbol = RiskManager.select_optimal_itm_symbol(
             spot_px=spot,
@@ -176,14 +182,21 @@ class StrategyBrain:
         opt_ltp = float(opt_quote.get("ask") or opt_quote.get("ltp") or 0.0)
         atr_st = float(((idx_doc.get("short_term") or {}).get("atr_5m_pts")) or (45.0 if idx_k == "BANKNIFTY" else 20.0))
         opt_delta = abs(float(opt_quote.get("delta") or 0.62))
+        struct_stop_ft = float(qsig.get("suggested_index_stop") or 0.0)
         sl_px = None
         tp_px = None
         if opt_ltp > 0:
-            sl_dist = RiskManager.compute_dynamic_sl_distance(opt_ltp, opt_delta, atr_st, tight_mode=False)
+            sl_dist, _ = RiskManager.compute_structural_hard_sl_dist(
+                opt_ltp,
+                opt_delta,
+                atr_st,
+                tight_mode=is_0dte_ft,
+                structural_index_stop=struct_stop_ft,
+                entry_spot=spot,
+            )
             sl_px = round(max(1.0, opt_ltp - sl_dist), 2)
-            if not qsig.get("suggested_index_stop"):
+            if struct_stop_ft <= 0:
                 tp_px = round(opt_ltp + (sl_dist * 2.2), 2)
-        is_rev = bool(qsig.get("is_reversal_play"))
         playbook = str(qsig.get("playbook") or "QUANT_ALPHA")
         setup_tag = (
             "REVERSAL_TOP_FADE_PUT"

@@ -276,6 +276,7 @@ class RiskManager:
         qi: Optional[Dict[str, Any]],
         squeeze_unwind_ok: bool,
         sr_levels: Optional[Dict[str, Any]] = None,
+        is_reversal_play: bool = False,
     ) -> Optional[str]:
         """
         Validates planned Reward:Risk ratio on explicit-target discretionary entries, blocks entries
@@ -302,11 +303,13 @@ class RiskManager:
             if sr_block:
                 return sr_block
 
-        if not has_validated_sig and spot_now > 0 and not squeeze_unwind_ok and idx_scale <= 1.05:
+        if not has_validated_sig and not is_reversal_play and spot_now > 0 and not squeeze_unwind_ok and idx_scale <= 1.05:
             qi_d = qi if isinstance(qi, dict) else {}
             oi_unwind = str(qi_d.get("oi_unwind_signal") or "").upper()
+            ce_shift_5m = int(qi_d.get("ce_oi_shift_5m") or 0)
+            pe_shift_5m = int(qi_d.get("pe_oi_shift_5m") or 0)
             min_runway = max(15.0 * idx_scale, round(atr_entry * 0.85, 1))
-            if raw_action == "ENTER_CALL" and oi_unwind != "CALL_WRITERS_UNWINDING":
+            if raw_action == "ENTER_CALL" and oi_unwind != "CALL_WRITERS_UNWINDING" and ce_shift_5m > -500_000:
                 walls_c = [
                     float(w) for w in (qi_d.get("call_wall_strike"), qi_d.get("call_wall"), qi_d.get("call_gamma_wall"))
                     if float(w or 0.0) > spot_now
@@ -315,7 +318,7 @@ class RiskManager:
                     c_wall = min(walls_c)
                     if 0.0 < (c_wall - spot_now) < min_runway:
                         return f"OI_WALL_RUNWAY_CAPPED:CE_{int(c_wall)}({c_wall - spot_now:.1f}pt<{min_runway:.1f}pt)"
-            elif raw_action == "ENTER_PUT" and oi_unwind != "PUT_WRITERS_UNWINDING":
+            elif raw_action == "ENTER_PUT" and oi_unwind != "PUT_WRITERS_UNWINDING" and pe_shift_5m > -500_000:
                 walls_p = [
                     float(w) for w in (qi_d.get("put_wall_strike"), qi_d.get("put_wall"), qi_d.get("put_gamma_wall"))
                     if 0.0 < float(w or 0.0) < spot_now
@@ -375,6 +378,44 @@ class RiskManager:
         max_pct = 0.135 if tight_mode else 0.145
         hi = max(lo, min(avg_p * max_pct, 22.0 if tight_mode else (25.0 if avg_p < 220.0 else 30.0)))
         return round(max(lo, min(hi, raw)), 2)
+
+    @staticmethod
+    def compute_structural_hard_sl_dist(
+        avg_price: float,
+        delta: float = 0.5,
+        atr_5m_pts: float = 20.0,
+        tight_mode: bool = False,
+        structural_index_stop: float = 0.0,
+        entry_spot: float = 0.0,
+        exit_profile: Optional[str] = None,
+    ) -> tuple[float, float]:
+        """
+        Computes (hard_sl_dist, base_r_dist) consistently across Brain, Pre-Trade Risk, and 1s Monitor.
+        When a structural index stop is present, projects actual index stop room into option points via live
+        delta while bounding inside [1.24x base ATR SL, 19% (<120: 22% disaster) ceiling].
+        """
+        avg_p = max(1.0, float(avg_price or 0.0))
+        sl_dist_base = RiskManager.compute_dynamic_sl_distance(avg_p, delta, atr_5m_pts, tight_mode=tight_mode)
+        if float(structural_index_stop or 0.0) <= 0.0:
+            return sl_dist_base, sl_dist_base
+        disaster_pts = RiskManager.structural_disaster_sl_pts(avg_p)
+        if exit_profile:
+            return max(sl_dist_base, disaster_pts), sl_dist_base
+        max_idx_cap = 65.0 if avg_p >= 400.0 else 28.0
+        max_pct_cap = 0.16 if avg_p >= 400.0 else (0.185 if avg_p >= 120.0 else 0.22)
+        max_cap = min(disaster_pts, max_idx_cap, round(avg_p * max_pct_cap, 2))
+        max_cap = max(sl_dist_base, max_cap)
+        struct_floor = round(sl_dist_base * 1.24, 2)
+        d_abs = max(0.45, min(0.95, abs(float(delta or 0.5))))
+        if float(entry_spot or 0.0) > 0.0:
+            idx_gap = abs(float(entry_spot) - float(structural_index_stop))
+            proj_pts = round(idx_gap * d_abs * 1.05, 2)
+            sl_dist = max(sl_dist_base, min(max_cap, max(struct_floor, proj_pts)))
+        else:
+            fallback_pct = 0.19 if avg_p < 155.0 else 0.165
+            sl_dist = max(sl_dist_base, min(max_cap, max(struct_floor, round(avg_p * fallback_pct, 2))))
+        base_r = max(sl_dist_base, min(sl_dist, round(sl_dist_base * 1.20, 2)))
+        return round(sl_dist, 2), round(base_r, 2)
 
     @staticmethod
     def compute_dynamic_tsl_params(
@@ -494,7 +535,7 @@ class RiskManager:
         cvd_z_key = "banknifty_cvd_zscore" if is_bn else "nifty_cvd_zscore"
         raw_cvd_z = of_d.get(cvd_z_key)
         cvd_z = float(raw_cvd_z) if (cvd_z_key in of_d and raw_cvd_z is not None) else None
-        hw_mom_15m = float(qi_d.get("hw_momentum_15m_pct") or 0.0) if not is_bn else 0.0
+        hw_mom_15m = float(qi_d.get("hw_momentum_15m_pct") or 0.0)
 
         oi_dir = 0
         if not is_bn:
@@ -2006,19 +2047,16 @@ class RiskManager:
                 atr_entry = float(st_dec_entry.get("atr_5m_pts") or st_live_sub.get("atr_5m_pts") or (45.0 if idx_entry_key == "BANKNIFTY" else 20.0))
                 spot_entry_px = float(idx_entry_live.get("ltp") or 0.0)
 
-                est_sl_pts = self.compute_dynamic_sl_distance(
-                    est_px, opt_delta_entry, atr_entry, tight_mode=bool(is_expiry_dte or is_scalp_setup)
-                )
                 struct_idx_entry = float((decision.get("_quant_signal") or {}).get("suggested_index_stop") or 0.0)
-                if struct_idx_entry > 0:
-                    disaster_cap_pts = self.structural_disaster_sl_pts(est_px)
-                    if spot_entry_px > 0:
-                        idx_opt_sl = max(est_sl_pts, round(abs(spot_entry_px - struct_idx_entry) * max(0.45, opt_delta_entry) * 1.15, 2))
-                        worst_sl_pts = min(disaster_cap_pts, idx_opt_sl)
-                    else:
-                        worst_sl_pts = max(est_sl_pts, disaster_cap_pts)
-                else:
-                    worst_sl_pts = est_sl_pts
+                worst_sl_pts, est_sl_pts = self.compute_structural_hard_sl_dist(
+                    est_px,
+                    opt_delta_entry,
+                    atr_entry,
+                    tight_mode=bool(is_expiry_dte or is_scalp_setup),
+                    structural_index_stop=struct_idx_entry,
+                    entry_spot=spot_entry_px,
+                    exit_profile=validated_sig.get("exit_plan") if isinstance(validated_sig, dict) else None,
+                )
 
                 try:
                     ai_sl_chk = float(decision.get("stop_loss") or 0.0)
@@ -2030,6 +2068,10 @@ class RiskManager:
                 sqz_entry_ok = (
                     (raw_action == "ENTER_CALL" and oi_unw_entry == "CALL_WRITERS_UNWINDING")
                     or (raw_action == "ENTER_PUT" and oi_unw_entry == "PUT_WRITERS_UNWINDING")
+                )
+                rev_entry_ok = (
+                    str(decision.get("setup") or "").upper() in ("FAILED_AUCTION_REVERSAL", "REVERSAL_TOP_FADE_PUT", "REVERSAL_BOTTOM_FADE_CALL")
+                    or bool((decision.get("_quant_signal") or {}).get("is_reversal_play"))
                 )
                 gamma_be_30m = self.compute_gamma_theta_breakeven_pts(
                     float(greek_entry.get("gamma") or 0.0),
@@ -2078,6 +2120,7 @@ class RiskManager:
                     qi=qi_entry,
                     squeeze_unwind_ok=sqz_entry_ok,
                     sr_levels=sr_entry_levels,
+                    is_reversal_play=rev_entry_ok,
                 )
                 if rr_veto:
                     await self.sync_execution_state()
@@ -2087,7 +2130,8 @@ class RiskManager:
                     )
 
                 per_lot_risk = max(1.0, worst_sl_pts * base_lot)
-                max_single_lot_risk = max(trade_risk_budget * 1.5, min(self.max_daily_loss * 0.45, 2400.0), 1950.0)
+                lot_risk_ceiling = min(self.max_daily_loss * 0.60, 3000.0) if idx_entry_key == "BANKNIFTY" else min(self.max_daily_loss * 0.45, 2400.0)
+                max_single_lot_risk = max(trade_risk_budget * 1.5, lot_risk_ceiling, 1950.0)
                 if avail_capital > 0 and per_lot_risk > max_single_lot_risk:
                     await self.sync_execution_state()
                     return _deny(
@@ -2301,8 +2345,16 @@ class RiskManager:
                     st_live_full = await redis_db.get_json("FULL_MARKET_STATE") or {}
                     idx_init = "BANKNIFTY" if "BANKNIFTY" in symbol.upper() else "NIFTY50"
                     atr_init = float((((st_live_full.get("indices") or {}).get(idx_init) or {}).get("short_term") or {}).get("atr_5m_pts") or (45.0 if idx_init == "BANKNIFTY" else 20.0))
-                    init_sl_dist = self.compute_dynamic_sl_distance(
-                        fill_price, abs(float(greek_init.get("delta") or 0.6)), atr_init, tight_mode=(exp_flag or is_scalp_entry)
+                    spot_init = float((st_live_full.get("indices") or {}).get(idx_init, {}).get("ltp") or 0.0)
+                    struct_init = float((decision.get("_quant_signal") or {}).get("suggested_index_stop") or 0.0)
+                    init_sl_dist, init_r_base = self.compute_structural_hard_sl_dist(
+                        fill_price,
+                        abs(float(greek_init.get("delta") or 0.6)),
+                        atr_init,
+                        tight_mode=(exp_flag or is_scalp_entry),
+                        structural_index_stop=struct_init,
+                        entry_spot=spot_init,
+                        exit_profile=validated_sig.get("exit_plan") if isinstance(validated_sig, dict) else None,
                     )
                     init_sl = round(max(1.0, fill_price - init_sl_dist), 2)
                     try:
@@ -2310,13 +2362,13 @@ class RiskManager:
                     except (TypeError, ValueError):
                         ai_sl_val = 0.0
                     ai_sl_applied = False
-                    if ai_strike_matched and init_sl < ai_sl_val < (fill_price - 0.5):
+                    if struct_init <= 0 and ai_strike_matched and init_sl < ai_sl_val < (fill_price - 0.5):
                         init_sl = round(ai_sl_val, 2)
                         ai_sl_applied = True
                     eff_init_sl_dist = (
                         round(max(1.0, fill_price - init_sl), 2)
                         if ai_sl_applied and fill_price > 0 and init_sl
-                        else init_sl_dist
+                        else init_r_base
                     )
                     live_doc = await redis_db.get_json("LIVE_POSITIONS") or {}
                     live_pos = {
@@ -2472,21 +2524,31 @@ class RiskManager:
                     st_p_full = await redis_db.get_json("FULL_MARKET_STATE") or {}
                     idx_p = "BANKNIFTY" if "BANKNIFTY" in symbol.upper() else "NIFTY50"
                     atr_p = float((((st_p_full.get("indices") or {}).get(idx_p) or {}).get("short_term") or {}).get("atr_5m_pts") or (45.0 if idx_p == "BANKNIFTY" else 20.0))
+                    spot_p = float((st_p_full.get("indices") or {}).get(idx_p, {}).get("ltp") or 0.0)
+                    struct_p = float((decision.get("_quant_signal") or {}).get("suggested_index_stop") or 0.0)
                     g_p = await redis_db.get_json(f"GREEKS:{symbol}") or {}
-                    init_sl_dist = self.compute_dynamic_sl_distance(avg_p, abs(float(g_p.get("delta") or 0.6)), atr_p, tight_mode=(exp_flag or is_scalp_entry))
+                    init_sl_dist, init_r_p = self.compute_structural_hard_sl_dist(
+                        avg_p,
+                        abs(float(g_p.get("delta") or 0.6)),
+                        atr_p,
+                        tight_mode=(exp_flag or is_scalp_entry),
+                        structural_index_stop=struct_p,
+                        entry_spot=spot_p,
+                        exit_profile=validated_sig.get("exit_plan") if isinstance(validated_sig, dict) else None,
+                    )
                     init_sl = round(max(1.0, avg_p - init_sl_dist), 2) if avg_p > 0 else None
                     try:
                         ai_sl_val = float(decision.get("stop_loss") or 0.0)
                     except (TypeError, ValueError):
                         ai_sl_val = 0.0
                     ai_sl_applied = False
-                    if ai_strike_matched and init_sl and avg_p > 0 and init_sl < ai_sl_val < (avg_p - 0.5):
+                    if struct_p <= 0 and ai_strike_matched and init_sl and avg_p > 0 and init_sl < ai_sl_val < (avg_p - 0.5):
                         init_sl = round(ai_sl_val, 2)
                         ai_sl_applied = True
                     eff_init_sl_dist = (
                         round(max(1.0, avg_p - init_sl), 2)
                         if ai_sl_applied and avg_p > 0 and init_sl
-                        else init_sl_dist
+                        else init_r_p
                     )
                     pos_doc[symbol]["is_expiry_dte"] = exp_flag
                     pos_doc[symbol]["is_scalp"] = is_scalp_entry
@@ -2718,7 +2780,7 @@ class RiskManager:
             has_cvd=has_cvd,
             dcvd=dcvd,
             of=of,
-            qi=qi_opt,
+            qi=(qi_opt or {"smt_divergence": qi.get("smt_divergence"), "hw_momentum_15m_pct": qi.get("hw_momentum_15m_pct")}) if is_bn else qi,
             bn_st=bn_st,
         )
 
@@ -2786,7 +2848,7 @@ class RiskManager:
             is_put=is_put,
             orb_state=orb_state,
             st=st,
-            qi=(qi_opt or {"smt_divergence": qi.get("smt_divergence")}) if is_bn else qi,
+            qi=(qi_opt or {"smt_divergence": qi.get("smt_divergence"), "hw_momentum_15m_pct": qi.get("hw_momentum_15m_pct")}) if is_bn else qi,
             mom_5m_signed=mom_5m_signed,
             mom_15m_signed=mom_15m_signed,
             dcvd=dcvd,
@@ -3283,12 +3345,21 @@ class RiskManager:
 
         qi_itm = decision.get("_quant_intel") if isinstance(decision.get("_quant_intel"), dict) else {}
         iv_rv_itm = qi_itm.get("iv_to_rv_ratio")
+        is_rev_itm = (
+            str(decision.get("setup") or "").upper() in ("FAILED_AUCTION_REVERSAL", "REVERSAL_TOP_FADE_PUT", "REVERSAL_BOTTOM_FADE_CALL")
+            or bool((decision.get("_quant_signal") or {}).get("is_reversal_play"))
+        )
         prefer_convexity = (
             idx_key == "NIFTY"
-            and not is_expiry
-            and str(qi_itm.get("gamma_regime") or "").upper() == "SHORT_GAMMA_ACCELERATOR"
-            and iv_rv_itm is not None
-            and float(iv_rv_itm) <= 1.05
+            and (
+                is_rev_itm
+                or (
+                    not is_expiry
+                    and str(qi_itm.get("gamma_regime") or "").upper() == "SHORT_GAMMA_ACCELERATOR"
+                    and iv_rv_itm is not None
+                    and float(iv_rv_itm) <= 1.05
+                )
+            )
         )
         ordered_cands = []
         cand_pair = (itm1, itm2) if prefer_convexity else (itm2, itm1)
@@ -3561,20 +3632,17 @@ class RiskManager:
                     tight_mode = await self._is_symbol_expiry_dte(symbol)
 
                 struct_idx_stop = float(pos.get("structural_index_stop") or 0.0)
-                sl_dist_base = self.compute_dynamic_sl_distance(avg_price, opt_delta, atr_5m, tight_mode=tight_mode)
-                if struct_idx_stop > 0:
-                    if pos.get("exit_profile"):
-                        sl_dist = max(sl_dist_base, self.structural_disaster_sl_pts(avg_price))
-                    else:
-                        struct_sl_cap = min(
-                            self.structural_disaster_sl_pts(avg_price),
-                            max(round(sl_dist_base * 1.24, 2), round(avg_price * 0.165, 2)),
-                        )
-                        sl_dist = max(sl_dist_base, round(struct_sl_cap, 2))
-                else:
-                    sl_dist = sl_dist_base
-                init_r_raw = float(pos.get("initial_sl_dist") or sl_dist_base)
-                init_r_dist = min(init_r_raw, round(sl_dist_base * 1.15, 2)) if struct_idx_stop > 0 else float(pos.get("initial_sl_dist") or sl_dist)
+                sl_dist, base_r_dist = self.compute_structural_hard_sl_dist(
+                    avg_price,
+                    opt_delta,
+                    atr_5m,
+                    tight_mode=tight_mode,
+                    structural_index_stop=struct_idx_stop,
+                    entry_spot=float(pos.get("entry_spot") or 0.0),
+                    exit_profile=pos.get("exit_profile"),
+                )
+                init_r_raw = float(pos.get("initial_sl_dist") or base_r_dist)
+                init_r_dist = min(init_r_raw, base_r_dist) if (struct_idx_stop > 0 and pos.get("initial_sl_dist") is None) else init_r_raw
                 tsl_trigger_pts, tsl_trail_pts = self.compute_dynamic_tsl_params(
                     avg_price, opt_delta, atr_5m, tight_mode=tight_mode
                 )
@@ -3601,11 +3669,12 @@ class RiskManager:
                         elif sym_u_run.endswith("PE") and sp_run <= (e9_f - 3.0 * sc_run):
                             ema9_hold_runner = True
 
-                # Universal ~+Rs 1,000+ per lot Breakeven Cost-Lock: NEVER turn a solid green winner into a loss
-                be_lock_r = float(getattr(settings, "BREAKEVEN_LOCK_R", 1.1) or 1.1)
-                be_pct = 0.145 if (ema9_hold_runner and struct_idx_stop <= 0) else 0.11
-                be_min_pts = 32.0 if is_bank else 15.5
-                be_cap_inr = 1075.0 if (ema9_hold_runner and struct_idx_stop <= 0) else 1020.0
+                # Universal >= 1.15R Breakeven Cost-Lock: only lock BE after clearing >=1.15R real risk
+                # so winners aren't choked inside ordinary 1m/5m pullback noise.
+                be_lock_r = max(1.15, float(getattr(settings, "BREAKEVEN_LOCK_R", 1.15) or 1.15))
+                be_pct = 0.115 if (ema9_hold_runner or struct_idx_stop > 0) else 0.105
+                be_min_pts = 38.0 if is_bank else 19.5
+                be_cap_inr = 1950.0 if (ema9_hold_runner or struct_idx_stop > 0) else 1700.0
                 be_cap_pts = max(be_min_pts, round(be_cap_inr / max(1, base_lot), 2))
                 be_trigger_pts = min(
                     be_cap_pts,
@@ -3618,14 +3687,14 @@ class RiskManager:
                     pos["trailing_sl"] = locked_be
                     hard_sl = max(hard_sl, locked_be)
 
-                # Stage-2 Intermediate Profit Step-Lock: close the +15.5pt BE -> +36pt Runner dead-zone
-                # so +21.5..+35pt swings retain ~42% of MFE instead of retracing to flat +6pt BE
+                # Stage-2 Profit-Step Lock (>= 1.60R): wait until +1.60R MFE so normal pullback waves
+                # can develop into real trend runners before ratcheting SL to ~42% of peak gain (+0.55R min).
                 step2_trig = max(
-                    45.0 if is_bank else 21.5,
-                    min(50.0 if is_bank else 23.5, round(init_r_dist * 1.08, 2)),
+                    58.0 if is_bank else 28.0,
+                    min(72.0 if is_bank else 34.0, round(init_r_dist * 1.60, 2)),
                 )
                 if profit_pts >= step2_trig and not pos.get("manual_override"):
-                    step2_min_pad = be_fee_pad + (6.0 if is_bank else 3.0)
+                    step2_min_pad = max(be_fee_pad + (6.0 if is_bank else 3.0), round(init_r_dist * 0.55, 2))
                     step2_floor = round(avg_price + max(step2_min_pad, profit_pts * 0.42), 2)
                     prev_step2_val = float(pos.get("trailing_sl") or 0.0)
                     locked_step2 = max(prev_step2_val, step2_floor)
@@ -3717,8 +3786,11 @@ class RiskManager:
                         "reason": f"Partial Target Scale-Out (+₹{ltp - avg_price:.1f}/pt profit locked)",
                     }
 
-                eff_tsl_trig = max(round(init_r_dist * 1.55, 2), round(tsl_trigger_pts * 1.25, 2) if ema9_hold_runner else tsl_trigger_pts)
-                struct_runner_trig = max(round(eff_tsl_trig * 1.05, 2), round(avg_price * 0.15, 2))
+                eff_tsl_trig = max(
+                    round(init_r_dist * 1.85, 2),
+                    round(tsl_trigger_pts * 1.25, 2) if ema9_hold_runner else round(tsl_trigger_pts * 1.15, 2),
+                )
+                struct_runner_trig = max(round(eff_tsl_trig * 1.05, 2), round(avg_price * 0.16, 2))
                 run_tsl_active = (profit_pts >= eff_tsl_trig) if struct_idx_stop <= 0 else (profit_pts >= struct_runner_trig)
                 if pos.get("manual_override") and custom_sl > 0:
                     run_tsl_active = False
@@ -3734,12 +3806,14 @@ class RiskManager:
                     else:
                         trail_dist = round(base_trail * 1.30, 2) if (ema9_hold_runner and not pos.get("custom_trailing_offset")) else base_trail
                     if profit_pts >= init_r_dist * 2.2:
-                        lock_ratio = 0.50 if (struct_idx_stop > 0 or (is_short_gamma_accel and ema9_hold_runner)) else (0.56 if ema9_hold_runner else 0.62)
-                        r_floor = avg_price + max(be_fee_pad, init_r_dist * (1.05 if struct_idx_stop > 0 else 1.25))
-                        trail_dist = min(trail_dist, max(6.0, round(0.85 * opt_delta * atr_5m, 2)))
+                        lock_ratio = 0.48 if (struct_idx_stop > 0 or ema9_hold_runner or is_short_gamma_accel) else 0.55
+                        r_floor = avg_price + max(be_fee_pad, init_r_dist * (1.05 if (struct_idx_stop > 0 or ema9_hold_runner) else 1.15))
+                        min_atr_trail = max(24.0 if is_bank else 11.0, round((1.45 if ema9_hold_runner else 1.20) * opt_delta * atr_5m, 2))
+                        if not pos.get("custom_trailing_offset"):
+                            trail_dist = max(trail_dist, min_atr_trail)
                     else:
-                        lock_ratio = 0.36 if struct_idx_stop > 0 else (0.42 if ema9_hold_runner else 0.48)
-                        r_floor = avg_price + max(be_fee_pad, init_r_dist * (0.42 if struct_idx_stop > 0 else 0.55))
+                        lock_ratio = 0.36 if struct_idx_stop > 0 else (0.40 if ema9_hold_runner else 0.44)
+                        r_floor = avg_price + max(be_fee_pad, init_r_dist * (0.45 if struct_idx_stop > 0 else 0.55))
                     pct_lock = round(avg_price + max(be_fee_pad, profit_pts * lock_ratio), 2)
                     trailing_sl = max(be_floor, r_floor, round(float(pos["highest_price"]) - trail_dist, 2), pct_lock)
                     prev_tsl = float(pos.get("trailing_sl") or 0.0)

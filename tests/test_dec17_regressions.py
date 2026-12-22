@@ -304,7 +304,8 @@ class TestDec17Regressions(unittest.TestCase):
     def test_be_fee_pad_covers_brokerage_and_minor_slippage(self):
         async def _run():
             rm = RiskManager(mode="PAPER")
-            pos = {
+            # Sub-1R move (+17.16pt < 1.15R BE trigger) stays alive instead of choking prematurely
+            pos_sub1r = {
                 "OPT:NIFTY:25600PE": {
                     "net_qty": 65, "avg_price": 213.19, "initial_sl_dist": 19.45,
                     "highest_price": 230.35, "entry_time": time.time() - 600.0,
@@ -312,9 +313,19 @@ class TestDec17Regressions(unittest.TestCase):
             }
             await redis_db.set_json("LTP:OPT:NIFTY:25600PE", {"ltp": 217.50, "bid": 217.30, "ask": 217.70, "timestamp": time.time()})
             await redis_db.set_json("FULL_MARKET_STATE", {})
-            cmd = await rm._evaluate_position_risk_rules(pos, _open_ctx(9, 57))
+            cmd_sub = await rm._evaluate_position_risk_rules(pos_sub1r, _open_ctx(9, 57))
+            self.assertIsNone(cmd_sub)
+
+            # Once >= 1.15R & >= 12% MFE (+26.81pt), BE fee pad locks >= 219.19 cleanly
+            pos_be = {
+                "OPT:NIFTY:25600PE": {
+                    "net_qty": 65, "avg_price": 213.19, "initial_sl_dist": 19.45,
+                    "highest_price": 240.00, "entry_time": time.time() - 600.0,
+                }
+            }
+            cmd = await rm._evaluate_position_risk_rules(pos_be, _open_ctx(9, 57))
             self.assertIsNotNone(cmd)
-            self.assertGreaterEqual(float(pos["OPT:NIFTY:25600PE"]["trailing_sl"]), 219.19)
+            self.assertGreaterEqual(float(pos_be["OPT:NIFTY:25600PE"]["trailing_sl"]), 219.19)
 
         asyncio.run(_run())
 

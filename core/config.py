@@ -48,16 +48,13 @@ class Config:
         or "deepseek/deepseek-v4.1-flash-1017-free"
     ).strip()
     _raw_tr_fb = os.getenv("TOKENROUTER_FALLBACK_MODEL")
-    if _raw_tr_fb is None or (
-        not _raw_tr_fb.strip()
-        and TOKENROUTER_MODEL in ("deepseek/deepseek-v4.1-flash-1214-free", "deepseek/deepseek-v4.1-flash-1017-free")
-    ):
+    if _raw_tr_fb is None:
         TOKENROUTER_FALLBACK_MODEL = (
-            "deepseek/deepseek-v4.1-flash-1017-free"
-            if TOKENROUTER_MODEL == "deepseek/deepseek-v4.1-flash-1214-free"
-            else "deepseek/deepseek-v4.1-flash-1214-free"
+            "deepseek/deepseek-v4.1-flash-1214-free"
+            if TOKENROUTER_MODEL == "deepseek/deepseek-v4.1-flash-1017-free"
+            else ""
         )
-    elif _raw_tr_fb.strip().lower() in ("none", "off", "disabled"):
+    elif _raw_tr_fb.strip().lower() in ("", "none", "off", "disabled"):
         TOKENROUTER_FALLBACK_MODEL = ""
     else:
         TOKENROUTER_FALLBACK_MODEL = _raw_tr_fb.strip()

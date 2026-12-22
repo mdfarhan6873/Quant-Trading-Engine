@@ -849,6 +849,20 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         and (not has_cvd or abs(eff_cvd) >= 3000)
         and (reversal_score >= 95 or smt_div != "NONE" or rsi_div != "NONE" or l2_abs_str >= 70)
     )
+    # Anti-spike guard for counter-trend reversals: avoid fading *after* a vertical >=1.35 ATR / >=34pt impulse spike
+    rev_entry_call_ok = not_chasing_call and (dist_ema9_atr <= 1.35) and (abs(mom5) < 34.0 * sc)
+    rev_entry_put_ok = not_chasing_put and (dist_ema9_atr >= -1.35) and (abs(mom5) < 34.0 * sc)
+    # Symmetric 0-DTE trend continuation bypass: allow strong institutional trend days (ADX >= 23, aligned VWAP/EMA/CVD)
+    # while keeping AVOID_0DTE_LONG_ENTRIES=true blocking choppy/low-ADX expiry theta traps
+    trend_0dte_ok = dte_trend_ok or (
+        not in_initial_balance
+        and adx_f >= 23.0
+        and (not has_cvd or abs(eff_cvd) >= 2200)
+        and (
+            (dist_vwap >= 18.0 * sc and mom15 >= 22.0 * sc and ema_cross == "BULLISH")
+            or (dist_vwap <= -18.0 * sc and mom15 <= -22.0 * sc and ema_cross == "BEARISH")
+        )
+    )
     squeeze_0dte_ok = dte_trend_ok or extreme_momentum_override or (
         adx_f >= 22.0 and (not has_cvd or abs(eff_cvd) >= 5000) and abs(mom5) >= 20.0 * sc
     )
@@ -869,13 +883,13 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             f"ORB15_NARROW(w={orb_doc.get('or_width')}<=p40 {orb_doc.get('width_threshold')}, "
             f"break {orb_doc.get('breakout_time')}, stop {orb_doc.get('index_stop')})"
         )
-    elif reversal_detected == "BEARISH_TOP_REVERSAL" and bear_trend_lock_ok and rev_0dte_ok and (bn_aligned_bear or prem_exhaust == "CALL_EXHAUSTION_TOP") and not_chasing_put and not in_opening_hour and (not in_lunch_chop or (reversal_score >= 95 and adx_f >= 25.0)):
+    elif reversal_detected == "BEARISH_TOP_REVERSAL" and bear_trend_lock_ok and rev_0dte_ok and (bn_aligned_bear or prem_exhaust == "CALL_EXHAUSTION_TOP") and rev_entry_put_ok and not in_opening_hour and (not in_lunch_chop or (reversal_score >= 95 and adx_f >= 25.0)):
         playbook = "FAILED_AUCTION_REVERSAL"
         rec_action = "ENTER_PUT"
         rec_dir = "BEARISH"
         sig_conf = min(96, max(90, int(74 + reversal_score * 0.22)))
         is_reversal_play = True
-    elif reversal_detected == "BULLISH_BOTTOM_REVERSAL" and bull_trend_lock_ok and rev_0dte_ok and (bn_aligned_bull or prem_exhaust == "PUT_EXHAUSTION_BOTTOM") and not_chasing_call and not in_opening_hour and (not in_lunch_chop or (reversal_score >= 95 and adx_f >= 25.0)):
+    elif reversal_detected == "BULLISH_BOTTOM_REVERSAL" and bull_trend_lock_ok and rev_0dte_ok and (bn_aligned_bull or prem_exhaust == "PUT_EXHAUSTION_BOTTOM") and rev_entry_call_ok and not in_opening_hour and (not in_lunch_chop or (reversal_score >= 95 and adx_f >= 25.0)):
         playbook = "FAILED_AUCTION_REVERSAL"
         rec_action = "ENTER_CALL"
         rec_dir = "BULLISH"
@@ -941,7 +955,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (not in_lunch_chop or (adx_f >= 23.0 and mom15 >= 18.0 * sc))
             and (not in_afternoon_window or bn_aligned_bull or mom15 >= 24.0 * sc)
             and (not in_late_chop or (bn_aligned_bull and adx_f >= 25.0 and mom15 >= 28.0 * sc))
-            and dte_trend_ok
+            and trend_0dte_ok
             and vix_trend_ok
             and bn_vwap_bull_ok
             and (adx_f >= 16.5 or mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH"))
@@ -970,7 +984,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (not in_lunch_chop or (adx_f >= 23.0 and mom15 <= -18.0 * sc))
             and (not in_afternoon_window or bn_aligned_bear or mom15 <= -24.0 * sc)
             and (not in_late_chop or (bn_aligned_bear and adx_f >= 25.0 and mom15 <= -28.0 * sc))
-            and dte_trend_ok
+            and trend_0dte_ok
             and vix_trend_ok
             and bn_vwap_bear_ok
             and (adx_f >= 16.5 or mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH"))
@@ -1007,7 +1021,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and ema9 is not None and ema9_dist_f >= 3.0 * sc and ema_cross == "BULLISH"
             and bn_aligned_bull
             and bull_flow_ok
-            and dte_trend_ok
+            and trend_0dte_ok
             and vix_trend_ok
             and bn_vwap_bull_ok
             and not_chasing_call
@@ -1037,7 +1051,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and ema9 is not None and ema9_dist_f <= -3.0 * sc and ema_cross == "BEARISH"
             and bn_aligned_bear
             and bear_flow_ok
-            and dte_trend_ok
+            and trend_0dte_ok
             and vix_trend_ok
             and bn_vwap_bear_ok
             and not_chasing_put
@@ -1063,7 +1077,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (bn_aligned_bull or hw_mom_15m >= 0.14)
             and bull_flow_ok
             and orb_state == "ABOVE_ORB_HIGH"
-            and dte_trend_ok
+            and trend_0dte_ok
             and vix_trend_ok
             and bn_vwap_bull_ok
             and not_chasing_call
@@ -1089,7 +1103,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (bn_aligned_bear or hw_mom_15m <= -0.14)
             and bear_flow_ok
             and orb_state == "BELOW_ORB_LOW"
-            and dte_trend_ok
+            and trend_0dte_ok
             and vix_trend_ok
             and bn_vwap_bear_ok
             and not_chasing_put
