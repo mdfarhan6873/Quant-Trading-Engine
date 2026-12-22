@@ -404,6 +404,97 @@ class TestStructuralPayoffAndSync(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg_mod.settings.TOKENROUTER_FALLBACK_MODEL, "")
         importlib.reload(cfg_mod)
 
+    async def test_index_split_be_protects_nifty_pops_and_gives_banknifty_room(self):
+        rm = RiskManager(mode="PAPER")
+        rm._is_symbol_expiry_dte = AsyncMock(return_value=False)
+        fake_redis = MagicMock()
+        fake_redis.get = AsyncMock(return_value=None)
+
+        # 1) NIFTY @ 197.59 pops +18.2pt (215.79) then reverses to 198.0 -> Stage-1 BE (203.59) saves it cleanly
+        pos_n = {
+            "OPT:NIFTY:25650CE": {
+                "net_qty": 65,
+                "avg_price": 197.59,
+                "highest_price": 215.79,
+                "lowest_price": 197.0,
+                "entry_time": time.time() - 600.0,
+                "initial_sl_dist": 21.0,
+                "structural_index_stop": 25720.0,
+                "entry_spot": 25758.0,
+            }
+        }
+        state_n = {"indices": {"NIFTY50": {"ltp": 25755.0, "short_term": {"atr_5m_pts": 20.0, "ema9_5m": 25750.0}}}}
+
+        async def _fake_get_n(key):
+            if key == "FULL_MARKET_STATE":
+                return state_n
+            if str(key).startswith("GREEKS:"):
+                return {"delta": 0.60}
+            return None
+
+        rm.paper_trader.get_live_quote = AsyncMock(return_value={"ltp": 198.0, "timestamp": time.time()})
+        with patch("strategy_engine.risk_manager.redis_db.get_json", side_effect=_fake_get_n), \
+             patch("strategy_engine.risk_manager.redis_db.redis", fake_redis):
+            res_n = await rm._evaluate_position_risk_rules(
+                pos_n, {"is_market_open": True, "market_time": "11:50:00", "square_off_window": False}
+            )
+        self.assertIsNotNone(res_n)
+        self.assertIn("Breakeven Cost-Lock", res_n["reason"])
+        self.assertAlmostEqual(pos_n["OPT:NIFTY:25650CE"]["trailing_sl"], 203.59, places=2)
+
+        # 2) BANKNIFTY @ 580.0 pops +42pt (622.0) then dips to 586.0 -> keeps 65pt BE breathing room (no premature BE lock at 39pt)
+        pos_b = {
+            "OPT:BANKNIFTY:62700PE": {
+                "net_qty": 30,
+                "avg_price": 580.0,
+                "highest_price": 622.0,
+                "lowest_price": 575.0,
+                "entry_time": time.time() - 600.0,
+                "initial_sl_dist": 60.0,
+                "structural_index_stop": 62600.0,
+                "entry_spot": 62469.6,
+            }
+        }
+        state_b = {"indices": {"BANKNIFTY": {"ltp": 62475.0, "short_term": {"atr_5m_pts": 92.0, "ema9_5m": 62524.0}}}}
+
+        async def _fake_get_b(key):
+            if key == "FULL_MARKET_STATE":
+                return state_b
+            if str(key).startswith("GREEKS:"):
+                return {"delta": -0.47}
+            return None
+
+        rm.paper_trader.get_live_quote = AsyncMock(return_value={"ltp": 586.0, "timestamp": time.time()})
+        with patch("strategy_engine.risk_manager.redis_db.get_json", side_effect=_fake_get_b), \
+             patch("strategy_engine.risk_manager.redis_db.redis", fake_redis):
+            res_b = await rm._evaluate_position_risk_rules(
+                pos_b, {"is_market_open": True, "market_time": "10:30:00", "square_off_window": False}
+            )
+        self.assertIsNone(res_b)
+        self.assertFalse(pos_b["OPT:BANKNIFTY:62700PE"].get("breakeven_locked", False))
+
+    def test_quant_alpha_oi_wall_exempts_5m_short_covering_in_sync_with_risk(self):
+        # Put trade 16.6pt above static 25400PE wall passes QuantAlpha when 5m PE OI shifts <= -500k (synced with RiskManager)
+        s_unw = _make_state(
+            spot=25416.6, vwap=25459.4, ema9=25432.0, ema21=25445.0,
+            ema_cross="BEARISH", mkt_struct="LH_LL_DOWNTREND", orb_state="BELOW_ORB_LOW",
+            mom5=-17.9, mom15=-34.5, adx=25.1, dte_nifty=0.005, cvd_1m=-3510, cvd_3m=-9000,
+            extra_qi={"put_wall_strike": 25400.0, "oi_unwind_signal": "NONE", "pe_oi_shift_5m": -1_770_000},
+        )
+        qa_unw = evaluate_quant_alpha(s_unw, "NIFTY50")
+        self.assertEqual(qa_unw["recommended_action"], "ENTER_PUT")
+
+        # Negative control: intact Put wall with zero unwinding stays blocked in QuantAlpha
+        s_wall = _make_state(
+            spot=25416.6, vwap=25459.4, ema9=25432.0, ema21=25445.0,
+            ema_cross="BEARISH", mkt_struct="LH_LL_DOWNTREND", orb_state="BELOW_ORB_LOW",
+            mom5=-17.9, mom15=-34.5, adx=25.1, dte_nifty=0.005, cvd_1m=-3510, cvd_3m=-9000,
+            extra_qi={"put_wall_strike": 25400.0, "oi_unwind_signal": "NONE", "pe_oi_shift_5m": 100_000},
+        )
+        qa_wall = evaluate_quant_alpha(s_wall, "NIFTY50")
+        self.assertEqual(qa_wall["recommended_action"], "OBSERVE")
+        self.assertIn("GAMMA_WALL_FLOOR:25400", qa_wall["evidence"])
+
 
 if __name__ == "__main__":
     unittest.main()

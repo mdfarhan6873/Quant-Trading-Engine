@@ -1178,6 +1178,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and not is_reversal_play
             and rec_action == "ENTER_CALL"
             and oi_unwind != "CALL_WRITERS_UNWINDING"
+            and ce_shift_5m > -500_000
             and spot > 0
             and any(float(w or 0.0) > spot and 0.0 < (float(w) - spot) < min_wall_runway for w in (qi.get("call_wall_strike"), qi.get("call_wall"), call_gamma_wall))
         ):
@@ -1192,6 +1193,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and not is_reversal_play
             and rec_action == "ENTER_PUT"
             and oi_unwind != "PUT_WRITERS_UNWINDING"
+            and pe_shift_5m > -500_000
             and spot > 0
             and any(0.0 < float(w or 0.0) < spot and 0.0 < (spot - float(w)) < min_wall_runway for w in (qi.get("put_wall_strike"), qi.get("put_wall"), put_gamma_wall))
         ):

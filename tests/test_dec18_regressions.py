@@ -316,13 +316,13 @@ class TestDec18Regressions(unittest.IsolatedAsyncioTestCase):
         return res, pos
 
     async def test_dec18_stage2_intermediate_profit_step_lock_and_tightened_runner(self):
-        # At +23.96pt (below 1.60R Stage-2 threshold 28.8pt), Stage-1 BE (+6.0 = 189.54) protects zero loss without choking pullback at 192.0
+        # At +23.96pt (below Stage-2 threshold 27.0pt), Stage-1 BE (+6.0 = 189.54) protects zero loss without choking pullback at 192.0
         res2, pos2 = await self._run_exit_eval(avg=183.54, highest=207.50, ltp=192.0, init_sl_dist=18.0)
         self.assertIsNone(res2)
         self.assertTrue(pos2["breakeven_locked"])
         self.assertAlmostEqual(pos2["trailing_sl"], 189.54, places=2)
 
-        # Once MFE clears Stage-2 (>= 1.60R = +28.80pt on avg=195.44, peak=226.00 +30.56pt), Stage-2 protects 42% (208.28)
+        # Once MFE clears Stage-2 (>= 1.50R / >= 26.0pt = 27.00pt on avg=195.44, peak=226.00 +30.56pt), Stage-2 protects 42% (208.28)
         res_mid, pos_mid = await self._run_exit_eval(avg=195.44, highest=226.00, ltp=207.50, init_sl_dist=18.0)
         self.assertIsNotNone(res_mid)
         self.assertIn("Dynamic Profit-Lock SL Hit", res_mid["reason"])
@@ -334,13 +334,13 @@ class TestDec18Regressions(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Trailing SL Hit", res_run["reason"])
         self.assertAlmostEqual(pos_run["trailing_sl"], 214.91, places=2)
 
-        # Negative control: +19.0pt peak stays below >=1.15R BE (20.7pt) on avg=125.0, letting trade breathe
-        res_sub, pos_sub = await self._run_exit_eval(avg=125.0, highest=144.0, ltp=129.0, init_sl_dist=18.0, struct_stop=25980.0)
+        # Negative control: +15.5pt peak stays below NIFTY BE floor/cap (16.0..18.0pt) on avg=125.0, letting trade breathe
+        res_sub, pos_sub = await self._run_exit_eval(avg=125.0, highest=140.5, ltp=129.0, init_sl_dist=18.0, struct_stop=25980.0)
         self.assertIsNone(res_sub)
         self.assertFalse(pos_sub.get("breakeven_locked", False))
 
-        # +23.0pt peak (>= 1.15R BE 20.7pt, < 1.60R Step-2 28.8pt) locks Stage-1 Breakeven Cost-Lock (+6.0 -> 131.0)
-        res_be, pos_be = await self._run_exit_eval(avg=125.0, highest=148.0, ltp=129.0, init_sl_dist=18.0, struct_stop=25980.0)
+        # +19.0pt peak (>= 18.0pt NIFTY BE cap, < 27.0pt Step-2) locks Stage-1 Breakeven Cost-Lock (+6.0 -> 131.0)
+        res_be, pos_be = await self._run_exit_eval(avg=125.0, highest=144.0, ltp=129.0, init_sl_dist=18.0, struct_stop=25980.0)
         self.assertIsNotNone(res_be)
         self.assertIn("Breakeven Cost-Lock", res_be["reason"])
         self.assertAlmostEqual(pos_be["trailing_sl"], 131.0, places=2)

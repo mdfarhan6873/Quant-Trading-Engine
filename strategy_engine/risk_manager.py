@@ -3669,12 +3669,20 @@ class RiskManager:
                         elif sym_u_run.endswith("PE") and sp_run <= (e9_f - 3.0 * sc_run):
                             ema9_hold_runner = True
 
-                # Universal >= 1.15R Breakeven Cost-Lock: only lock BE after clearing >=1.15R real risk
-                # so winners aren't choked inside ordinary 1m/5m pullback noise.
-                be_lock_r = max(1.15, float(getattr(settings, "BREAKEVEN_LOCK_R", 1.15) or 1.15))
-                be_pct = 0.115 if (ema9_hold_runner or struct_idx_stop > 0) else 0.105
-                be_min_pts = 38.0 if is_bank else 19.5
-                be_cap_inr = 1950.0 if (ema9_hold_runner or struct_idx_stop > 0) else 1700.0
+                # Index-split Stage-1 Breakeven Cost-Lock:
+                # - BankNifty (wide swings / ₹450-650 premiums): keep ₹1,700-₹1,950 (38-65pt) breathing room
+                # - NIFTY (lot=65): cap BE trigger at ₹1,170 (18.0pt) / floor 16.0pt so +16..22pt moves
+                #   lock zero-loss BE before reversals, while Stage-2 waits until >=26.0pt to avoid choking runners.
+                if is_bank:
+                    be_lock_r = max(1.15, float(getattr(settings, "BREAKEVEN_LOCK_R", 1.15) or 1.15))
+                    be_pct = 0.115 if (ema9_hold_runner or struct_idx_stop > 0) else 0.105
+                    be_min_pts = 38.0
+                    be_cap_inr = 1950.0 if (ema9_hold_runner or struct_idx_stop > 0) else 1700.0
+                else:
+                    be_lock_r = max(1.0, float(getattr(settings, "BREAKEVEN_LOCK_R", 1.0) or 1.0))
+                    be_pct = 0.10
+                    be_min_pts = 16.0
+                    be_cap_inr = 1170.0
                 be_cap_pts = max(be_min_pts, round(be_cap_inr / max(1, base_lot), 2))
                 be_trigger_pts = min(
                     be_cap_pts,
@@ -3687,11 +3695,11 @@ class RiskManager:
                     pos["trailing_sl"] = locked_be
                     hard_sl = max(hard_sl, locked_be)
 
-                # Stage-2 Profit-Step Lock (>= 1.60R): wait until +1.60R MFE so normal pullback waves
-                # can develop into real trend runners before ratcheting SL to ~42% of peak gain (+0.55R min).
+                # Stage-2 Profit-Step Lock (>= 1.50R): wait until +26pt+ (NIFTY) / +58pt+ (BN) so normal pullback
+                # waves can develop into real trend runners before ratcheting SL to ~42% of peak gain (+0.55R min).
                 step2_trig = max(
-                    58.0 if is_bank else 28.0,
-                    min(72.0 if is_bank else 34.0, round(init_r_dist * 1.60, 2)),
+                    58.0 if is_bank else 26.0,
+                    min(72.0 if is_bank else 32.0, round(init_r_dist * 1.50, 2)),
                 )
                 if profit_pts >= step2_trig and not pos.get("manual_override"):
                     step2_min_pad = max(be_fee_pad + (6.0 if is_bank else 3.0), round(init_r_dist * 0.55, 2))
