@@ -72,6 +72,75 @@ class StrategyBrain:
         decision["symbol"] = ""
         return skip_dup
 
+    @staticmethod
+    def _extract_index_spots(state_dict: Optional[Dict[str, Any]]) -> Dict[str, float]:
+        """Captures current NIFTY50 and BANKNIFTY spot prices prior to an async LLM call."""
+        indices = (state_dict or {}).get("indices") if isinstance(state_dict, dict) else {}
+        if not isinstance(indices, dict):
+            return {}
+        spots: Dict[str, float] = {}
+        for k in ("NIFTY50", "BANKNIFTY"):
+            try:
+                val = float((indices.get(k) or {}).get("ltp") or 0.0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if val > 0:
+                spots[k] = val
+        return spots
+
+    @staticmethod
+    def _evaluate_llm_entry_freshness(
+        decision: Dict[str, Any],
+        orig_action: str,
+        req_ts: float,
+        req_spots: Dict[str, float],
+        live_state: Optional[Dict[str, Any]],
+        max_latency_s: float = 50.0,
+    ) -> Optional[str]:
+        """
+        Rejects new LLM entry signals whose reasoning exceeded safe latency or whose underlying
+        index moved materially away from the prompt snapshot while waiting for failover.
+        """
+        if req_ts <= 0:
+            return None
+        entry_actions = {
+            "ENTER_CALL", "ENTER_PUT", "BUY",
+            "SELL_CALL", "SELL_PUT", "SELL_TO_OPEN", "CREDIT_SPREAD", "IRON_CONDOR",
+        }
+        if orig_action not in entry_actions:
+            return None
+        prov = str(decision.get("provider") or "").lower()
+        if prov in ("quant_alpha_fasttrack", "orb_trend_day", "system"):
+            return None
+
+        elapsed_s = max(0.0, time.time() - req_ts)
+        if elapsed_s > max_latency_s:
+            return f"STALE_LLM_TIMEOUT:{int(elapsed_s)}s>{int(max_latency_s)}s"
+
+        sym_u = (str(decision.get("symbol") or "") + " " + str(decision.get("instrument") or "")).upper()
+        idx_k = "BANKNIFTY" if "BANK" in sym_u else "NIFTY50"
+        scale = 2.5 if idx_k == "BANKNIFTY" else 1.0
+        spot_before = float(req_spots.get(idx_k) or 0.0)
+        try:
+            spot_after = float((((live_state or {}).get("indices") or {}).get(idx_k) or {}).get("ltp") or 0.0)
+        except (TypeError, ValueError):
+            spot_after = 0.0
+        if spot_before > 0 and spot_after > 0:
+            drift = spot_after - spot_before
+            adverse_cap = 12.0 * scale
+            chase_cap = 18.0 * scale
+            if orig_action in ("ENTER_CALL", "BUY"):
+                if drift <= -adverse_cap:
+                    return f"STALE_LLM_ADVERSE_DRIFT:{spot_before:.1f}->{spot_after:.1f}"
+                if drift >= chase_cap:
+                    return f"STALE_LLM_CHASE_DRIFT:{spot_before:.1f}->{spot_after:.1f}"
+            elif orig_action == "ENTER_PUT":
+                if drift >= adverse_cap:
+                    return f"STALE_LLM_ADVERSE_DRIFT:{spot_before:.1f}->{spot_after:.1f}"
+                if drift <= -chase_cap:
+                    return f"STALE_LLM_CHASE_DRIFT:{spot_before:.1f}->{spot_after:.1f}"
+        return None
+
     def _build_quant_fasttrack_decision(
         self,
         state_dict: Dict[str, Any],
@@ -438,6 +507,8 @@ class StrategyBrain:
                 tz = pytz.timezone("Asia/Kolkata")
                 now_ist = datetime.datetime.now(tz)
                 today_str = session_ctx.get("trade_date") or now_ist.date().isoformat()
+                llm_req_ts = 0.0
+                llm_req_spots: Dict[str, float] = {}
 
                 if analysis_window:
                     ran_key = f"ANALYSIS_RAN:{analysis_window}:{today_str}"
@@ -455,6 +526,7 @@ class StrategyBrain:
                             server_factor_audit=server_factor_audit,
                             has_open_position=has_open_positions,
                             position_age_seconds=pos_age_s,
+                            max_total_wait_s=75.0,
                         )
                         self.last_llm_call = time.time()
                         if decision:
@@ -525,6 +597,7 @@ class StrategyBrain:
                             server_factor_audit=server_factor_audit,
                             has_open_position=has_open_positions,
                             position_age_seconds=pos_age_s,
+                            max_total_wait_s=90.0,
                         )
                         self.last_llm_call = time.time()
                         if decision:
@@ -588,6 +661,8 @@ class StrategyBrain:
                         else:
                             should_call_llm = True
                             llm_fast: Optional[Dict[str, Any]] = None
+                            llm_req_ts = time.time()
+                            llm_req_spots = self._extract_index_spots(state_dict)
                             try:
                                 llm_fast = await asyncio.wait_for(
                                     self.llm_client.get_decision(
@@ -597,6 +672,7 @@ class StrategyBrain:
                                         server_factor_audit=server_factor_audit,
                                         has_open_position=False,
                                         position_age_seconds=None,
+                                        max_total_wait_s=max(4.0, self.fasttrack_llm_timeout_s + 2.0),
                                     ),
                                     timeout=self.fasttrack_llm_timeout_s,
                                 )
@@ -621,7 +697,9 @@ class StrategyBrain:
                     elif decision_stale or time_since_last_call >= eval_interval or just_ignited:
                         should_call_llm = True
                         self.last_state_hash = state_hash
-                        self.last_llm_call = time.time()
+                        llm_req_ts = time.time()
+                        llm_req_spots = self._extract_index_spots(state_dict)
+                        self.last_llm_call = llm_req_ts
                         decision = await self.llm_client.get_decision(
                             system_prompt,
                             tripartite_payload,
@@ -629,6 +707,7 @@ class StrategyBrain:
                             server_factor_audit=server_factor_audit,
                             has_open_position=has_open_positions,
                             position_age_seconds=pos_age_s,
+                            max_total_wait_s=48.0,
                         )
                         self.last_llm_call = time.time()
                     else:
@@ -637,52 +716,84 @@ class StrategyBrain:
                 if decision:
                     skip_persist_duplicate_open = False
                     if is_open and not is_analysis_call:
-                        # Run Risk Gauntlet BEFORE finalizing persistence so risk_controls reflect final approval
+                        # Refresh live state post-LLM so slow failover latency cannot push stale metrics or slipped entries through RiskManager
                         orig_action = str(decision.get("action") or "OBSERVE").upper()
-                        idx_k = "BANKNIFTY" if "BANK" in (str(decision.get("symbol") or "") + str(decision.get("instrument") or "")).upper() else "NIFTY50"
-                        vix_st_doc = (state_dict.get("indices") or {}).get("INDIAVIX") or {}
-                        decision["_session_ctx"] = session_ctx
-                        decision["_data_age_seconds"] = (state_dict.get("data_sources") or {}).get("data_age_seconds")
-                        decision["_ref_opt_quotes"] = ref_opt_quotes
-                        decision["_short_term"] = ((state_dict.get("indices") or {}).get(idx_k) or {}).get("short_term") or {}
-                        decision["_bn_short_term"] = ((state_dict.get("indices") or {}).get("BANKNIFTY") or {}).get("short_term") or {}
-                        decision["_quant_intel"] = state_dict.get("quant_intel") or {}
-                        decision["_quant_signal"] = state_dict.get("quant_signal_banknifty" if idx_k == "BANKNIFTY" else "quant_signal") or {}
-                        decision["_macro_embargo"] = state_dict.get("macro_embargo") or {}
-                        decision["_orderflow"] = state_dict.get("orderflow") or {}
-                        decision["_prev_ohlc"] = state_dict.get("prev_ohlc") or {}
-                        decision["_multi_day_memory"] = state_dict.get("multi_day_memory") or {}
-                        decision["_spot_px"] = float(((state_dict.get("indices") or {}).get(idx_k) or {}).get("ltp") or 0.0)
-                        if vix_st_doc.get("ltp") is not None:
-                            decision["_vix_ltp"] = float(vix_st_doc["ltp"])
-                        if vix_st_doc.get("pct_change") is not None:
-                            decision["_vix_chg_pct"] = float(vix_st_doc["pct_change"])
-                        exp_dte_key = "dte_banknifty" if idx_k == "BANKNIFTY" else "dte_nifty"
-                        exp_ctx_doc = state_dict.get("expiry_context") or {}
-                        if exp_ctx_doc.get(exp_dte_key) is not None:
-                            decision["_dte"] = float(exp_ctx_doc[exp_dte_key])
-                        await self.risk_manager.process_decision(decision)
-                        log_ft_exec = bool(decision.pop("_log_fasttrack_exec", False))
-                        for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_bn_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_prev_ohlc", "_multi_day_memory", "_spot_px", "_vix_ltp", "_vix_chg_pct", "_dte"):
-                            decision.pop(tmp_k, None)
-                        rc_after = decision.get("risk_controls") or {}
-                        exec_auth = bool(rc_after.get("execution_authorized"))
-                        blk_after = list(rc_after.get("block_reasons") or [])
-                        if exec_auth and orig_action in (
-                            "ENTER_CALL", "ENTER_PUT", "BUY", "SELL", "EXIT", "REDUCE", "CLOSE_ALL",
-                            "SELL_CALL", "SELL_PUT", "SELL_TO_OPEN", "CREDIT_SPREAD", "IRON_CONDOR", "CLOSE_SPREAD",
-                        ):
-                            self._latest_state_dict = {}
-                            self._latest_state_ts = 0.0
-                        if log_ft_exec and exec_auth:
-                            logger.info(
-                                f"Fast-Track QuantAlpha Zero-Drift Execution: {orig_action} {decision.get('symbol')} "
-                                f"({decision.get('confidence')}%) executed cleanly."
+                        active_state = state_dict
+                        if llm_req_ts > 0:
+                            if self._latest_state_dict and self._latest_state_ts > llm_req_ts:
+                                active_state = self._latest_state_dict
+                            else:
+                                try:
+                                    latest_redis_state = await redis_db.get_json("FULL_MARKET_STATE")
+                                    if isinstance(latest_redis_state, dict) and latest_redis_state:
+                                        active_state = latest_redis_state
+                                except Exception:
+                                    pass
+                        stale_code = self._evaluate_llm_entry_freshness(
+                            decision,
+                            orig_action,
+                            llm_req_ts,
+                            llm_req_spots,
+                            active_state,
+                        )
+                        if stale_code:
+                            logger.warning(
+                                f"Stale LLM Entry Rejected ({stale_code}): cancelling delayed {orig_action} {decision.get('symbol')} before execution."
                             )
-                        if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not exec_auth:
+                            rc_doc = decision.setdefault("risk_controls", {})
+                            rc_doc["execution_authorized"] = False
+                            rc_doc["max_lots_permitted"] = 0
+                            rc_doc["block_reasons"] = [stale_code]
+                            decision["reason"] = f"[STALE LLM ENTRY BLOCKED: {stale_code}] {decision.get('reason', '')}"
                             skip_persist_duplicate_open = self._normalize_blocked_entry_decision(
-                                decision, orig_action, blk_after
+                                decision, orig_action, [stale_code]
                             )
+                        else:
+                            # Run Risk Gauntlet BEFORE finalizing persistence so risk_controls reflect final approval
+                            idx_k = "BANKNIFTY" if "BANK" in (str(decision.get("symbol") or "") + str(decision.get("instrument") or "")).upper() else "NIFTY50"
+                            vix_st_doc = (active_state.get("indices") or {}).get("INDIAVIX") or {}
+                            decision["_session_ctx"] = (active_state.get("session_context") if isinstance(active_state.get("session_context"), dict) else None) or session_ctx
+                            decision["_data_age_seconds"] = (active_state.get("data_sources") or {}).get("data_age_seconds")
+                            decision["_ref_opt_quotes"] = ref_opt_quotes
+                            decision["_short_term"] = ((active_state.get("indices") or {}).get(idx_k) or {}).get("short_term") or {}
+                            decision["_bn_short_term"] = ((active_state.get("indices") or {}).get("BANKNIFTY") or {}).get("short_term") or {}
+                            decision["_quant_intel"] = active_state.get("quant_intel") or {}
+                            decision["_quant_signal"] = active_state.get("quant_signal_banknifty" if idx_k == "BANKNIFTY" else "quant_signal") or {}
+                            decision["_macro_embargo"] = active_state.get("macro_embargo") or {}
+                            decision["_orderflow"] = active_state.get("orderflow") or {}
+                            decision["_prev_ohlc"] = active_state.get("prev_ohlc") or {}
+                            decision["_multi_day_memory"] = active_state.get("multi_day_memory") or {}
+                            decision["_spot_px"] = float(((active_state.get("indices") or {}).get(idx_k) or {}).get("ltp") or 0.0)
+                            if vix_st_doc.get("ltp") is not None:
+                                decision["_vix_ltp"] = float(vix_st_doc["ltp"])
+                            if vix_st_doc.get("pct_change") is not None:
+                                decision["_vix_chg_pct"] = float(vix_st_doc["pct_change"])
+                            exp_dte_key = "dte_banknifty" if idx_k == "BANKNIFTY" else "dte_nifty"
+                            exp_ctx_doc = active_state.get("expiry_context") or {}
+                            if exp_ctx_doc.get(exp_dte_key) is not None:
+                                decision["_dte"] = float(exp_ctx_doc[exp_dte_key])
+                            await self.risk_manager.process_decision(decision)
+                            log_ft_exec = bool(decision.pop("_log_fasttrack_exec", False))
+                            for tmp_k in ("_session_ctx", "_data_age_seconds", "_ref_opt_quotes", "_short_term", "_bn_short_term", "_quant_intel", "_quant_signal", "_macro_embargo", "_orderflow", "_prev_ohlc", "_multi_day_memory", "_spot_px", "_vix_ltp", "_vix_chg_pct", "_dte"):
+                                decision.pop(tmp_k, None)
+                            rc_after = decision.get("risk_controls") or {}
+                            exec_auth = bool(rc_after.get("execution_authorized"))
+                            blk_after = list(rc_after.get("block_reasons") or [])
+                            if exec_auth and orig_action in (
+                                "ENTER_CALL", "ENTER_PUT", "BUY", "SELL", "EXIT", "REDUCE", "CLOSE_ALL",
+                                "SELL_CALL", "SELL_PUT", "SELL_TO_OPEN", "CREDIT_SPREAD", "IRON_CONDOR", "CLOSE_SPREAD",
+                            ):
+                                self._latest_state_dict = {}
+                                self._latest_state_ts = 0.0
+                            if log_ft_exec and exec_auth:
+                                logger.info(
+                                    f"Fast-Track QuantAlpha Zero-Drift Execution: {orig_action} {decision.get('symbol')} "
+                                    f"({decision.get('confidence')}%) executed cleanly."
+                                )
+                            if orig_action in ("ENTER_CALL", "ENTER_PUT", "BUY") and not exec_auth:
+                                skip_persist_duplicate_open = self._normalize_blocked_entry_decision(
+                                    decision, orig_action, blk_after
+                                )
 
                     # Never allow a slow in-flight LLM HOLD response to overwrite flat post-SL state
                     if str(decision.get("action") or "").upper() == "HOLD":

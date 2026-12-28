@@ -260,6 +260,28 @@ class RiskManager:
         return None
 
     @staticmethod
+    def resolve_ai_entry_stop_loss(
+        entry_px: float,
+        dyn_floor_sl: float,
+        ai_sl_val: float,
+        ai_strike_matched: bool,
+        struct_idx_stop: float = 0.0,
+    ) -> Optional[float]:
+        """
+        Accepts a tighter AI-proposed entry stop-loss only when no structural index stop exists,
+        the traded strike matches the AI strike, and the stop stays outside a volatility noise floor.
+        Prevents stale/delayed fills from accepting hair-trigger stops (< ~6% or < ₹8 below fill).
+        """
+        if struct_idx_stop > 0 or not ai_strike_matched or entry_px <= 0 or dyn_floor_sl <= 0 or ai_sl_val <= 0:
+            return None
+        struct_dist = max(1.0, entry_px - dyn_floor_sl)
+        min_safe_dist = max(8.0, round(entry_px * 0.06, 2), round(struct_dist * 0.45, 2))
+        max_allowed_sl = round(entry_px - min_safe_dist, 2)
+        if dyn_floor_sl < ai_sl_val <= max_allowed_sl:
+            return round(ai_sl_val, 2)
+        return None
+
+    @staticmethod
     def validate_pretrade_rr_and_runway(
         raw_action: str,
         est_px: float,
@@ -285,7 +307,14 @@ class RiskManager:
         """
         if not has_validated_sig and not has_struct_stop and est_px > 0 and ai_tp_val > est_px:
             dyn_floor_sl = max(1.0, round(est_px - est_sl_pts, 2))
-            planned_sl = ai_sl_val if (ai_strike_matched and dyn_floor_sl < ai_sl_val < (est_px - 0.5)) else dyn_floor_sl
+            vetted_ai_sl = RiskManager.resolve_ai_entry_stop_loss(
+                est_px,
+                dyn_floor_sl,
+                ai_sl_val,
+                ai_strike_matched=ai_strike_matched,
+                struct_idx_stop=0.0,
+            )
+            planned_sl = vetted_ai_sl if vetted_ai_sl is not None else dyn_floor_sl
             risk_pts = max(1.0, est_px - planned_sl)
             reward_pts = ai_tp_val - est_px
             rr = reward_pts / risk_pts
@@ -2361,10 +2390,16 @@ class RiskManager:
                         ai_sl_val = float(decision.get("stop_loss") or 0.0)
                     except (TypeError, ValueError):
                         ai_sl_val = 0.0
-                    ai_sl_applied = False
-                    if struct_init <= 0 and ai_strike_matched and init_sl < ai_sl_val < (fill_price - 0.5):
-                        init_sl = round(ai_sl_val, 2)
-                        ai_sl_applied = True
+                    vetted_sl = self.resolve_ai_entry_stop_loss(
+                        fill_price,
+                        init_sl,
+                        ai_sl_val,
+                        ai_strike_matched=ai_strike_matched,
+                        struct_idx_stop=struct_init,
+                    )
+                    ai_sl_applied = vetted_sl is not None
+                    if ai_sl_applied:
+                        init_sl = vetted_sl
                     eff_init_sl_dist = (
                         round(max(1.0, fill_price - init_sl), 2)
                         if ai_sl_applied and fill_price > 0 and init_sl
@@ -2541,10 +2576,20 @@ class RiskManager:
                         ai_sl_val = float(decision.get("stop_loss") or 0.0)
                     except (TypeError, ValueError):
                         ai_sl_val = 0.0
-                    ai_sl_applied = False
-                    if struct_p <= 0 and ai_strike_matched and init_sl and avg_p > 0 and init_sl < ai_sl_val < (avg_p - 0.5):
-                        init_sl = round(ai_sl_val, 2)
-                        ai_sl_applied = True
+                    vetted_sl = (
+                        self.resolve_ai_entry_stop_loss(
+                            avg_p,
+                            init_sl,
+                            ai_sl_val,
+                            ai_strike_matched=ai_strike_matched,
+                            struct_idx_stop=struct_p,
+                        )
+                        if init_sl and avg_p > 0
+                        else None
+                    )
+                    ai_sl_applied = vetted_sl is not None
+                    if ai_sl_applied:
+                        init_sl = vetted_sl
                     eff_init_sl_dist = (
                         round(max(1.0, avg_p - init_sl), 2)
                         if ai_sl_applied and avg_p > 0 and init_sl
@@ -3712,7 +3757,8 @@ class RiskManager:
 
                 pos["stop_loss"] = hard_sl
 
-                if (hold_time >= 10.0 or custom_sl > 0) and ltp <= hard_sl:
+                is_manual_sl = bool(pos.get("manual_override")) and custom_sl > 0
+                if (hold_time >= 10.0 or is_manual_sl) and ltp <= hard_sl:
                     is_be_exit = bool(pos.get("breakeven_locked")) and hard_sl >= avg_price
                     is_profit_ratchet_exit = is_be_exit and (
                         int(pos.get("tp_extensions") or 0) > 0

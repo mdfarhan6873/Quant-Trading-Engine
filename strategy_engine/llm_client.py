@@ -274,6 +274,10 @@ class LLMClient:
         await redis_db.set_json("SYSTEM:LLM_STATUS", payload)
         return payload
 
+    @staticmethod
+    def _monotonic() -> float:
+        return time.monotonic()
+
     async def get_decision(
         self,
         system_prompt: str,
@@ -283,11 +287,18 @@ class LLMClient:
         server_factor_audit: Optional[Dict[str, Any]] = None,
         has_open_position: Optional[bool] = None,
         position_age_seconds: Optional[float] = None,
+        max_total_wait_s: Optional[float] = 52.0,
     ) -> Optional[Dict[str, Any]]:
         """
         Queries all configured cloud LLM providers concurrently (with local Ollama fallback).
-        Enforces Contract 1 audit checks and deterministic multi-brain consensus.
+        Enforces Contract 1 audit checks, deterministic multi-brain consensus, and a bounded
+        wall-clock cascade budget so multi-model timeouts never execute stale market snapshots.
         """
+        deadline_ts = (
+            (self._monotonic() + float(max_total_wait_s))
+            if (max_total_wait_s is not None and float(max_total_wait_s) > 0)
+            else None
+        )
         # Support both pre-formatted Tripartite JSON and legacy callers passing state + previous_decision_json
         if '"part_b_current_market_state"' in market_state_json:
             user_content = market_state_json
@@ -304,7 +315,7 @@ class LLMClient:
 
         tasks: List[tuple[str, Any]] = []
         if (self.tokenrouter_keys or self.tokenrouter_key) and not self._is_provider_cooling("tokenrouter"):
-            tasks.append(("tokenrouter", self._call_tokenrouter(system_prompt, user_content)))
+            tasks.append(("tokenrouter", self._call_tokenrouter(system_prompt, user_content, deadline_ts=deadline_ts)))
         if self.groq_key and not self._is_provider_cooling("groq"):
             tasks.append((
                 "groq",
@@ -368,13 +379,19 @@ class LLMClient:
 
         # Tier-2 Backup Failover (FreeModel): activate ONLY when ALL primary cloud providers/TokenRouter keys failed or are cooling down
         if not valid_decisions and self.freemodel_key and not self._is_provider_cooling("freemodel"):
-            logger.info(
-                f"Primary LLM unavailable/cooling down — failing over immediately to FreeModel backup ({self.freemodel_model})."
-            )
-            fm_res = await self._call_freemodel(system_prompt, user_content)
-            if isinstance(fm_res, dict):
-                fm_res["provider"] = "freemodel"
-                valid_decisions.append(fm_res)
+            rem_budget = (deadline_ts - self._monotonic()) if deadline_ts is not None else None
+            if rem_budget is not None and rem_budget < 12.0:
+                logger.warning(
+                    f"Skipping FreeModel backup this cycle: remaining cascade budget {rem_budget:.1f}s < 12.0s; letting next fresh tick retry."
+                )
+            else:
+                logger.info(
+                    f"Primary LLM unavailable/cooling down — failing over immediately to FreeModel backup ({self.freemodel_model})."
+                )
+                fm_res = await self._call_freemodel(system_prompt, user_content, deadline_ts=deadline_ts)
+                if isinstance(fm_res, dict):
+                    fm_res["provider"] = "freemodel"
+                    valid_decisions.append(fm_res)
 
         # Tier-3 Backup: Local Ollama ONLY if no cloud or FreeModel backup returned a valid decision
         if not valid_decisions and self.ollama_base_url:
@@ -844,17 +861,25 @@ class LLMClient:
         decision["risk_controls"] = rc_doc
         return decision
 
-    async def _call_tokenrouter(self, system_prompt: str, user_content: str) -> Optional[Dict[str, Any]]:
+    async def _call_tokenrouter(
+        self,
+        system_prompt: str,
+        user_content: str,
+        deadline_ts: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Calls TokenRouter OpenAI-compatible free models with automatic failover across:
         1) Configured API keys (primary -> secondary on HTTP 429 limit / 401 / 403), and
-        2) Optional secondary allowed model.
+        2) Optional secondary allowed model within a bounded wall-clock cascade budget.
         """
         keys = list(self.tokenrouter_keys)
         if self.tokenrouter_key and self.tokenrouter_key not in keys:
             keys.insert(0, self.tokenrouter_key)
         if not keys:
             return None
+
+        if deadline_ts is None:
+            deadline_ts = self._monotonic() + 42.0
 
         url = f"{self.tokenrouter_base_url}/chat/completions"
         models = self._get_tokenrouter_models()
@@ -870,6 +895,7 @@ class LLMClient:
         earliest_resume = float("inf")
         auth_failed_slots: set[int] = set()
         key_429_hits: Dict[int, float] = {}
+        attempts_made = 0
 
         for m_idx, model_name in enumerate(active_models):
             check_ts = time.time()
@@ -885,7 +911,17 @@ class LLMClient:
                 break
 
             slots_429_on_model: List[tuple[int, float]] = []
+            budget_exhausted = False
             for s_pos, slot_idx in enumerate(candidate_slots):
+                rem_budget = deadline_ts - self._monotonic()
+                if attempts_made > 0 and rem_budget < 12.0:
+                    logger.warning(
+                        f"TOKENROUTER cascade budget exhausted ({rem_budget:.1f}s remaining < 12.0s); halting retries this cycle."
+                    )
+                    budget_exhausted = True
+                    break
+                attempts_made += 1
+                req_timeout = min(28.0, max(8.0, rem_budget))
                 api_key = keys[slot_idx]
                 self.provider_status["tokenrouter"]["model"] = model_name
                 self.provider_status["tokenrouter"]["active_key_slot"] = f"{slot_idx + 1}/{n_keys}"
@@ -897,6 +933,7 @@ class LLMClient:
                     system_prompt,
                     user_content,
                     defer_error_status=True,
+                    request_timeout=req_timeout,
                 )
                 if isinstance(res, dict):
                     self._clear_model_failure("tokenrouter", model_name)
@@ -942,11 +979,21 @@ class LLMClient:
                     self._tokenrouter_model_cooldowns[model_name] = time.time() + model_cd
                     earliest_resume = min(earliest_resume, time.time() + 60.0)
                     if m_idx < len(active_models) - 1:
+                        rem_next = deadline_ts - self._monotonic()
+                        if rem_next < 12.0:
+                            logger.warning(
+                                f"TOKENROUTER cascade budget exhausted ({rem_next:.1f}s remaining < 12.0s); halting retries this cycle."
+                            )
+                            budget_exhausted = True
+                            break
                         err_lbl = code or meta.get("err_txt") or "ERR"
                         logger.warning(
                             f"TOKENROUTER model {model_name} unavailable ({err_lbl}): shifting to failover model {active_models[m_idx + 1]}..."
                         )
                     break
+
+            if budget_exhausted:
+                break
 
             if slots_429_on_model and len(slots_429_on_model) >= len(candidate_slots):
                 model_wait = max(w for _, w in slots_429_on_model)
@@ -983,10 +1030,18 @@ class LLMClient:
             })
         return None
 
-    async def _call_freemodel(self, system_prompt: str, user_content: str) -> Optional[Dict[str, Any]]:
-        """Calls FreeModel backup with automatic model failover when the primary model is overloaded (503/5xx/timeout)."""
+    async def _call_freemodel(
+        self,
+        system_prompt: str,
+        user_content: str,
+        deadline_ts: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Calls FreeModel backup with automatic model failover bounded by wall-clock budget."""
         if not self.freemodel_key:
             return None
+
+        if deadline_ts is None:
+            deadline_ts = self._monotonic() + 50.0
 
         url = f"{self.freemodel_base_url}/chat/completions"
         all_models: List[str] = [self.freemodel_model]
@@ -1003,6 +1058,13 @@ class LLMClient:
         earliest_resume = float("inf")
 
         for idx, model_name in enumerate(active_models):
+            rem_budget = deadline_ts - self._monotonic()
+            if idx > 0 and rem_budget < 12.0:
+                logger.warning(
+                    f"FREEMODEL failover cascade budget exhausted ({rem_budget:.1f}s remaining < 12.0s); halting remaining models this cycle."
+                )
+                break
+            req_timeout = min(42.0, max(10.0, rem_budget))
             self.provider_status["freemodel"]["model"] = model_name
             res = await self._call_openai_compatible(
                 "freemodel",
@@ -1012,6 +1074,7 @@ class LLMClient:
                 system_prompt,
                 user_content,
                 defer_error_status=True,
+                request_timeout=req_timeout,
             )
             if isinstance(res, dict):
                 self._clear_model_failure("freemodel", model_name)
@@ -1039,6 +1102,12 @@ class LLMClient:
                 self._freemodel_model_cooldowns[model_name] = cd_until
                 earliest_resume = min(earliest_resume, cd_until)
             if idx < len(active_models) - 1:
+                rem_next = deadline_ts - self._monotonic()
+                if rem_next < 12.0:
+                    logger.warning(
+                        f"FREEMODEL model {model_name} unavailable ({code or 'ERR'}); cascade budget exhausted ({rem_next:.1f}s remaining < 12.0s), halting retries this cycle."
+                    )
+                    break
                 logger.warning(
                     f"FREEMODEL model {model_name} unavailable ({code or 'ERR'}): shifting to backup model {active_models[idx + 1]}..."
                 )
@@ -1071,6 +1140,7 @@ class LLMClient:
         user_content: str,
         extra_headers: Optional[Dict[str, str]] = None,
         defer_error_status: bool = False,
+        request_timeout: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Shared caller for OpenAI-compatible free/paid endpoints (TokenRouter, Groq, OpenRouter, Cerebras)."""
         headers = {
@@ -1102,9 +1172,13 @@ class LLMClient:
             payload["thinking"] = {"type": "disabled"}
 
         post_kwargs: Dict[str, Any] = {"headers": headers, "json": payload}
-        if provider_name == "tokenrouter":
+        if request_timeout is not None:
+            post_kwargs["timeout"] = max(4.0, float(request_timeout))
+        elif provider_name == "tokenrouter":
             # Allow 28s for rich 32-factor DeepSeek reasoning while still capping stalled workers
             post_kwargs["timeout"] = 28.0
+        elif provider_name == "freemodel":
+            post_kwargs["timeout"] = 42.0
 
         t0 = time.time()
         try:
