@@ -21,6 +21,7 @@ from strategy_engine.orb_trend_day import (
     exit_reason as orb_exit_reason,
 )
 from strategy_engine.quant_alpha import (
+    can_break_intraday_swing,
     evaluate_iv_envelope_exhaustion,
     evaluate_structural_sr_runway,
     extract_structural_sr_levels,
@@ -299,11 +300,13 @@ class RiskManager:
         squeeze_unwind_ok: bool,
         sr_levels: Optional[Dict[str, Any]] = None,
         is_reversal_play: bool = False,
+        prev_5m_close: Optional[float] = None,
+        allow_intraday_breakout: bool = False,
     ) -> Optional[str]:
         """
         Validates planned Reward:Risk ratio on explicit-target discretionary entries, blocks entries
-        trapped against unbroken PDH/PDL/Prior-3D Support-Resistance barriers, and blocks entries
-        trapped immediately below/above an intact Call/Put OI wall without breakout unwinding.
+        trapped against unbroken PDH/PDL/Prior-3D/ORB/5D-VWAP/tested-Day Support-Resistance barriers,
+        and blocks entries trapped immediately below/above an intact Call/Put OI wall unless active 5m writers are unwinding.
         """
         if not has_validated_sig and not has_struct_stop and est_px > 0 and ai_tp_val > est_px:
             dyn_floor_sl = max(1.0, round(est_px - est_sl_pts, 2))
@@ -328,17 +331,18 @@ class RiskManager:
                 atr_5m=atr_entry,
                 idx_scale=idx_scale,
                 sr_levels=sr_levels,
+                prev_5m_close=prev_5m_close,
+                allow_intraday_breakout=allow_intraday_breakout,
             )
             if sr_block:
                 return sr_block
 
-        if not has_validated_sig and not is_reversal_play and spot_now > 0 and not squeeze_unwind_ok and idx_scale <= 1.05:
+        if not has_validated_sig and not is_reversal_play and spot_now > 0 and idx_scale <= 1.05:
             qi_d = qi if isinstance(qi, dict) else {}
-            oi_unwind = str(qi_d.get("oi_unwind_signal") or "").upper()
             ce_shift_5m = int(qi_d.get("ce_oi_shift_5m") or 0)
             pe_shift_5m = int(qi_d.get("pe_oi_shift_5m") or 0)
-            min_runway = max(15.0 * idx_scale, round(atr_entry * 0.85, 1))
-            if raw_action == "ENTER_CALL" and oi_unwind != "CALL_WRITERS_UNWINDING" and ce_shift_5m > -500_000:
+            min_runway = max(18.0 * idx_scale, round(atr_entry * 0.85, 1))
+            if raw_action == "ENTER_CALL" and ce_shift_5m > -1_250_000:
                 walls_c = [
                     float(w) for w in (qi_d.get("call_wall_strike"), qi_d.get("call_wall"), qi_d.get("call_gamma_wall"))
                     if float(w or 0.0) > spot_now
@@ -347,7 +351,7 @@ class RiskManager:
                     c_wall = min(walls_c)
                     if 0.0 < (c_wall - spot_now) < min_runway:
                         return f"OI_WALL_RUNWAY_CAPPED:CE_{int(c_wall)}({c_wall - spot_now:.1f}pt<{min_runway:.1f}pt)"
-            elif raw_action == "ENTER_PUT" and oi_unwind != "PUT_WRITERS_UNWINDING" and pe_shift_5m > -500_000:
+            elif raw_action == "ENTER_PUT" and pe_shift_5m > -1_250_000:
                 walls_p = [
                     float(w) for w in (qi_d.get("put_wall_strike"), qi_d.get("put_wall"), qi_d.get("put_gamma_wall"))
                     if 0.0 < float(w or 0.0) < spot_now
@@ -2121,6 +2125,7 @@ class RiskManager:
                         f"GAMMA_THETA_SPEED_INSUFFICIENT:{gamma_be_30m:.1f}",
                         f"Convexity Guard: 30m Gamma/Theta breakeven move ({gamma_be_30m:.1f} pts) exceeds index momentum in {gamma_reg_e}.",
                     )
+                sr_st_entry = st_dec_entry if st_dec_entry else st_live_sub
                 sr_entry_levels = extract_structural_sr_levels(
                     {
                         "prev_ohlc": decision.get("_prev_ohlc") or st_entry_full.get("prev_ohlc") or {},
@@ -2131,8 +2136,13 @@ class RiskManager:
                     index_key=idx_entry_key,
                     day_high=float(st_dec_entry.get("day_high") or st_live_sub.get("day_high") or idx_entry_live.get("high") or 0.0),
                     day_low=float(st_dec_entry.get("day_low") or st_live_sub.get("day_low") or idx_entry_live.get("low") or 0.0),
+                    spot=spot_entry_px,
+                    short_term=sr_st_entry,
                 )
                 min_rr_cfg = float(getattr(settings, "MIN_PRETRADE_RR", 1.4) or 1.4)
+                p5_entry = sr_st_entry.get("prev_5m_close") if isinstance(sr_st_entry, dict) else None
+                adx_e_sr = sr_st_entry.get("adx14_5m") if isinstance(sr_st_entry, dict) else None
+                m15_e_sr = float((sr_st_entry or {}).get("momentum_15m_pts") or 0.0) if isinstance(sr_st_entry, dict) else 0.0
                 rr_veto = self.validate_pretrade_rr_and_runway(
                     raw_action=raw_action,
                     est_px=est_px,
@@ -2150,6 +2160,8 @@ class RiskManager:
                     squeeze_unwind_ok=sqz_entry_ok,
                     sr_levels=sr_entry_levels,
                     is_reversal_play=rev_entry_ok,
+                    prev_5m_close=p5_entry,
+                    allow_intraday_breakout=can_break_intraday_swing(raw_action, adx_e_sr, m15_e_sr, gamma_reg_e, idx_scale_entry),
                 )
                 if rr_veto:
                     await self.sync_execution_state()
@@ -3224,13 +3236,18 @@ class RiskManager:
                 index_key=idx_sr_k,
                 day_high=float(st.get("day_high") or 0.0),
                 day_low=float(st.get("day_low") or 0.0),
+                spot=spot_sr,
+                short_term=st,
             )
+            gamma_reg_chk = str((qi_opt or {}).get("gamma_regime") or "").upper()
             sr_veto = evaluate_structural_sr_runway(
                 raw_action,
                 spot=spot_sr,
                 atr_5m=atr_st_chk,
                 idx_scale=idx_scale_v,
                 sr_levels=sr_lvls_chk,
+                prev_5m_close=st.get("prev_5m_close"),
+                allow_intraday_breakout=can_break_intraday_swing(raw_action, adx_val, mom_15m_signed, gamma_reg_chk, idx_scale_v),
             )
             if sr_veto:
                 return sr_veto

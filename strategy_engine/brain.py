@@ -42,7 +42,8 @@ class StrategyBrain:
         self._last_fasttrack_ts: float = 0.0
         self._last_eval_completed_ts: float = 0.0
         self.fasttrack_enabled: bool = bool(settings.QUANT_FASTTRACK_ENABLED)
-        self.fasttrack_llm_timeout_s: float = 1.5
+        self.fasttrack_require_llm: bool = bool(getattr(settings, "QUANT_FASTTRACK_REQUIRE_LLM", True))
+        self.fasttrack_llm_timeout_s: float = 30.0 if self.fasttrack_require_llm else 1.5
 
         self.state_builder = StateBuilder()
         self.llm_client = LLMClient()
@@ -140,6 +141,109 @@ class StrategyBrain:
                 if drift <= -chase_cap:
                     return f"STALE_LLM_CHASE_DRIFT:{spot_before:.1f}->{spot_after:.1f}"
         return None
+
+    async def _resolve_fasttrack_with_llm(
+        self,
+        fast_cand: Dict[str, Any],
+        system_prompt: str,
+        tripartite_payload: str,
+        *,
+        session_ctx: Dict[str, Any],
+        server_factor_audit: Optional[Dict[str, Any]],
+        req_spots: Dict[str, float],
+    ) -> tuple[Dict[str, Any], bool, float, Dict[str, float]]:
+        """
+        Resolves a QuantAlpha Fast-Track candidate through the LLM confirmation gate.
+        When QUANT_FASTTRACK_REQUIRE_LLM=True (and cloud LLM keys exist), every non-validated
+        Fast-Track signal asks the live LLM and strictly respects any LLM OBSERVE/opposite veto
+        or timeout instead of executing blind bypass entries.
+        """
+        if fast_cand.get("validated_playbook"):
+            return fast_cand, False, 0.0, {}
+
+        require_llm = bool(getattr(settings, "QUANT_FASTTRACK_REQUIRE_LLM", True))
+        has_cloud_llm = bool(getattr(self.llm_client, "has_any_cloud_key", lambda: False)())
+        timeout_s = float(getattr(self, "fasttrack_llm_timeout_s", 30.0 if require_llm else 1.5) or 0.0)
+        if require_llm and timeout_s < 10.0 and has_cloud_llm:
+            timeout_s = 30.0
+
+        if (not require_llm) and (int(fast_cand.get("confidence") or 0) >= 92 or timeout_s <= 0.0):
+            dec_bypass = dict(fast_cand)
+            dec_bypass["_log_fasttrack_exec"] = True
+            return dec_bypass, False, 0.0, {}
+
+        llm_fast: Optional[Dict[str, Any]] = None
+        llm_req_ts = time.time()
+        llm_wait_budget = max(4.0, timeout_s - 2.0) if timeout_s >= 10.0 else max(4.0, timeout_s + 2.0)
+        try:
+            llm_fast = await asyncio.wait_for(
+                self.llm_client.get_decision(
+                    system_prompt,
+                    tripartite_payload,
+                    session_ctx=session_ctx,
+                    server_factor_audit=server_factor_audit,
+                    has_open_position=False,
+                    position_age_seconds=None,
+                    max_total_wait_s=llm_wait_budget,
+                ),
+                timeout=timeout_s,
+            )
+        except asyncio.TimeoutError:
+            if not (require_llm and has_cloud_llm):
+                logger.info(
+                    f"Fast-Track QuantAlpha: LLM > {timeout_s:.1f}s — executing verified "
+                    f"{fast_cand['action']} {fast_cand['symbol']} ({fast_cand['confidence']}%) without latency drift!"
+                )
+        except Exception as ft_err:
+            logger.debug(f"Fast-Track LLM confirmation notice: {ft_err}")
+
+        if llm_fast:
+            llm_act = str(llm_fast.get("action") or "OBSERVE").upper()
+            llm_auth = bool((llm_fast.get("risk_controls") or {}).get("execution_authorized"))
+            if llm_act == fast_cand["action"] and llm_auth:
+                logger.info(
+                    f"Fast-Track QuantAlpha Confirmed by LLM: {llm_act} {llm_fast.get('symbol') or fast_cand.get('symbol')} "
+                    f"(conf={llm_fast.get('confidence')}%)"
+                )
+                return llm_fast, True, llm_req_ts, dict(req_spots or {})
+
+            # LLM vetoed (OBSERVE / opposite direction / sub-threshold confidence): ALWAYS respect LLM!
+            veto_dec = dict(llm_fast)
+            veto_dec["blocked_action"] = fast_cand["action"]
+            rc_v = veto_dec.setdefault("risk_controls", {})
+            rc_v["execution_authorized"] = False
+            rc_v["max_lots_permitted"] = 0
+            blks_v = list(rc_v.get("block_reasons") or [])
+            if "RESPECT_LLM_VETO" not in blks_v:
+                blks_v.append("RESPECT_LLM_VETO")
+            rc_v["block_reasons"] = blks_v
+            veto_dec["reason"] = f"[RESPECT-LLM VETO of {fast_cand.get('setup')}] {veto_dec.get('reason', '')}"
+            logger.info(
+                f"Fast-Track Cancelled (Respect-LLM Veto): LLM returned {llm_act} "
+                f"({veto_dec.get('setup')}: {str(llm_fast.get('reason', ''))[:110]})"
+            )
+            return veto_dec, True, llm_req_ts, dict(req_spots or {})
+
+        if require_llm and has_cloud_llm:
+            held_dec = dict(fast_cand)
+            orig_act = str(held_dec.get("action") or "")
+            rc_h = held_dec.setdefault("risk_controls", {})
+            rc_h["execution_authorized"] = False
+            rc_h["max_lots_permitted"] = 0
+            rc_h["block_reasons"] = ["AWAITING_LLM_CONFIRMATION"]
+            held_dec["reason"] = (
+                f"[FAST-TRACK HELD: Awaiting LLM confirmation — timeout/unavailable] {held_dec.get('reason', '')}"
+            )
+            self._normalize_blocked_entry_decision(held_dec, orig_act, ["AWAITING_LLM_CONFIRMATION"])
+            logger.warning(
+                f"Fast-Track Held (Respect-LLM Gate): LLM unavailable/timeout > {timeout_s:.1f}s; "
+                f"skipping unconfirmed {orig_act} {fast_cand.get('symbol')}."
+            )
+            return held_dec, True, llm_req_ts, dict(req_spots or {})
+
+        dec_fb = dict(fast_cand)
+        dec_fb["_log_fasttrack_exec"] = True
+        return dec_fb, False, 0.0, {}
 
     def _build_quant_fasttrack_decision(
         self,
@@ -629,7 +733,7 @@ class StrategyBrain:
                         not has_open_positions
                         and cd_rem_now <= 0
                         and eval_gap_ok
-                        and (time.time() - self._last_fasttrack_ts) >= 20.0
+                        and (time.time() - self._last_fasttrack_ts) >= 30.0
                     ):
                         fast_cand = self._build_quant_fasttrack_decision(
                             state_dict,
@@ -654,46 +758,17 @@ class StrategyBrain:
                         self.last_state_hash = state_hash
                         self.last_llm_call = time.time()
                         self._last_fasttrack_ts = time.time()
-                        if int(fast_cand.get("confidence") or 0) >= 92 or self.fasttrack_llm_timeout_s <= 0.0:
-                            should_call_llm = False
-                            decision = fast_cand
-                            decision["_log_fasttrack_exec"] = True
-                        else:
-                            should_call_llm = True
-                            llm_fast: Optional[Dict[str, Any]] = None
-                            llm_req_ts = time.time()
-                            llm_req_spots = self._extract_index_spots(state_dict)
-                            try:
-                                llm_fast = await asyncio.wait_for(
-                                    self.llm_client.get_decision(
-                                        system_prompt,
-                                        tripartite_payload,
-                                        session_ctx=session_ctx,
-                                        server_factor_audit=server_factor_audit,
-                                        has_open_position=False,
-                                        position_age_seconds=None,
-                                        max_total_wait_s=max(4.0, self.fasttrack_llm_timeout_s + 2.0),
-                                    ),
-                                    timeout=self.fasttrack_llm_timeout_s,
-                                )
-                            except asyncio.TimeoutError:
-                                logger.info(
-                                    f"Fast-Track QuantAlpha: LLM > {self.fasttrack_llm_timeout_s:.1f}s — executing verified "
-                                    f"{fast_cand['action']} {fast_cand['symbol']} ({fast_cand['confidence']}%) without latency drift!"
-                                )
-                            except Exception as ft_err:
-                                logger.debug(f"Fast-Track LLM confirmation notice: {ft_err}")
-
-                            if (
-                                llm_fast
-                                and str(llm_fast.get("action") or "").upper() == fast_cand["action"]
-                                and (llm_fast.get("risk_controls") or {}).get("execution_authorized")
-                            ):
-                                decision = llm_fast
-                            elif llm_fast is None or int(fast_cand.get("confidence") or 0) >= 92:
-                                decision = fast_cand
-                            else:
-                                decision = llm_fast
+                        req_spots_ft = self._extract_index_spots(state_dict)
+                        decision, should_call_llm, llm_req_ts, llm_req_spots = await self._resolve_fasttrack_with_llm(
+                            fast_cand,
+                            system_prompt,
+                            tripartite_payload,
+                            session_ctx=session_ctx,
+                            server_factor_audit=server_factor_audit,
+                            req_spots=req_spots_ft,
+                        )
+                        if should_call_llm:
+                            self.last_llm_call = time.time()
                     elif decision_stale or time_since_last_call >= eval_interval or just_ignited:
                         should_call_llm = True
                         self.last_state_hash = state_hash

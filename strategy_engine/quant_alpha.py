@@ -28,24 +28,35 @@ def extract_structural_sr_levels(
     *,
     day_high: float = 0.0,
     day_low: float = 0.0,
+    spot: float = 0.0,
+    short_term: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, List[Tuple[str, float]]]:
     """
-    Collects fixed prior-session structural Support & Resistance barriers (PDL, PDH, and
-    completed prior 3-day High/Low) while ignoring today's moving live intraday extremes.
+    Collects prior-session & tested intraday structural Support/Resistance barriers (PDL, PDH,
+    prior 3-day High/Low, 5-day VWAP, ORB High/Low, and tested Day High/Low >=10m old).
     """
     sd = state_dict if isinstance(state_dict, dict) else {}
     idx_u = "BANKNIFTY" if "BANK" in str(index_key or "").upper() else "NIFTY50"
+    sc = 2.5 if idx_u == "BANKNIFTY" else 1.0
     supports: List[Tuple[str, float]] = []
     resistances: List[Tuple[str, float]] = []
+
+    def _add_res(label: str, val: float) -> None:
+        if val > 0 and all(abs(val - existing) > (1.5 * sc) for _, existing in resistances):
+            resistances.append((label, float(val)))
+
+    def _add_sup(label: str, val: float) -> None:
+        if val > 0 and all(abs(val - existing) > (1.5 * sc) for _, existing in supports):
+            supports.append((label, float(val)))
 
     prev_ohlc = (sd.get("prev_ohlc") or {}).get(idx_u) or {}
     if isinstance(prev_ohlc, dict):
         pdh = float(prev_ohlc.get("pdh") or prev_ohlc.get("high") or 0.0)
         pdl = float(prev_ohlc.get("pdl") or prev_ohlc.get("low") or 0.0)
         if pdh > 0:
-            resistances.append(("PDH", pdh))
+            _add_res("PDH", pdh)
         if pdl > 0:
-            supports.append(("PDL", pdl))
+            _add_sup("PDL", pdl)
 
     mdm = sd.get("multi_day_memory") or {}
     market_date = str(sd.get("market_date") or (sd.get("session_context") or {}).get("trade_date") or "")
@@ -58,20 +69,48 @@ def extract_structural_sr_levels(
     p_highs = [float(s[h_field]) for s in prior_sessions if float(s.get(h_field) or 0.0) > 0]
     p_lows = [float(s[l_field]) for s in prior_sessions if float(s.get(l_field) or 0.0) > 0]
     if p_highs:
-        resistances.append(("3D_HIGH", max(p_highs)))
+        _add_res("3D_HIGH", max(p_highs))
     if p_lows:
-        supports.append(("3D_LOW", min(p_lows)))
+        _add_sup("3D_LOW", min(p_lows))
 
     # Fallback to precomputed anchors only when prior_sessions aren't attached AND anchor differs from today's extreme
     anchors = mdm.get("anchors") or {}
     if not p_highs:
         a_hi = float(anchors.get("banknifty_3d_high" if idx_u == "BANKNIFTY" else "nifty_3d_high") or 0.0)
         if a_hi > 0 and (day_high <= 0 or abs(a_hi - day_high) > 0.5):
-            resistances.append(("3D_HIGH", a_hi))
+            _add_res("3D_HIGH", a_hi)
     if not p_lows:
         a_lo = float(anchors.get("banknifty_3d_low" if idx_u == "BANKNIFTY" else "nifty_3d_low") or 0.0)
         if a_lo > 0 and (day_low <= 0 or abs(a_lo - day_low) > 0.5):
-            supports.append(("3D_LOW", a_lo))
+            _add_sup("3D_LOW", a_lo)
+
+    spot_f = float(spot or 0.0)
+    if spot_f > 0:
+        w_vwap = float(anchors.get("banknifty_weekly_vwap" if idx_u == "BANKNIFTY" else "nifty_weekly_vwap") or 0.0)
+        if w_vwap > 0:
+            if w_vwap >= (spot_f - 2.0 * sc):
+                _add_res("5D_VWAP", w_vwap)
+            if w_vwap <= (spot_f + 2.0 * sc):
+                _add_sup("5D_VWAP", w_vwap)
+
+        st_doc = short_term if isinstance(short_term, dict) else (((sd.get("indices") or {}).get(idx_u) or {}).get("short_term") or {})
+        if isinstance(st_doc, dict):
+            orb_h = float(st_doc.get("orb_high") or 0.0)
+            orb_l = float(st_doc.get("orb_low") or 0.0)
+            if orb_h > 0:
+                _add_res("ORB_HIGH", orb_h)
+            if orb_l > 0:
+                _add_sup("ORB_LOW", orb_l)
+
+            dh_age = st_doc.get("day_high_age_mins")
+            dh_val = float(day_high or st_doc.get("day_high") or 0.0)
+            if dh_val > 0 and dh_age is not None and int(dh_age) >= 15 and spot_f < (dh_val + round(20.0 * sc, 1)):
+                _add_res("DAY_HIGH", dh_val)
+
+            dl_age = st_doc.get("day_low_age_mins")
+            dl_val = float(day_low or st_doc.get("day_low") or 0.0)
+            if dl_val > 0 and dl_age is not None and int(dl_age) >= 15 and spot_f > (dl_val - round(20.0 * sc, 1)):
+                _add_sup("DAY_LOW", dl_val)
 
     return {"supports": supports, "resistances": resistances}
 
@@ -82,37 +121,116 @@ def evaluate_structural_sr_runway(
     atr_5m: float,
     idx_scale: float = 1.0,
     sr_levels: Optional[Dict[str, List[Tuple[str, float]]]] = None,
+    *,
+    prev_5m_close: Optional[float] = None,
+    allow_intraday_breakout: bool = False,
 ) -> Optional[str]:
     """
-    Blocks ENTER_PUT directly above unbroken Support (PDL / Prior 3D Low) and ENTER_CALL
-    directly below unbroken Resistance (PDH / Prior 3D High) without >= 18pt / 0.90 ATR runway.
-    Allows confirmed breakouts/breakdowns once spot clears >= 3pt beyond the barrier.
+    Blocks ENTER_PUT directly above unbroken Support (PDL / Prior 3D Low / ORB Low / 5D VWAP / tested Day Low)
+    and ENTER_CALL directly below unbroken Resistance (PDH / Prior 3D High / ORB High / 5D VWAP / tested Day High)
+    without >= 24pt / 1.15 ATR runway (14-20pt on intraday Day High/Low swings unless strong trend acceleration).
+    When live prev_5m_close is present, requires an accepted 5m candle close beyond the barrier.
     """
     if spot <= 0 or not isinstance(sr_levels, dict):
         return None
     act_u = str(action or "").upper()
     sc = max(1.0, float(idx_scale or 1.0))
     atr_eff = max(8.0 * sc, float(atr_5m or (20.0 * sc)))
-    min_runway = min(round(26.0 * sc, 1), max(round(18.0 * sc, 1), round(atr_eff * 0.90, 1)))
+    macro_runway = min(round(32.0 * sc, 1), max(round(24.0 * sc, 1), round(atr_eff * 1.15, 1)))
+    intraday_runway = min(round(20.0 * sc, 1), max(round(16.0 * sc, 1), round(atr_eff * 0.85, 1)))
     break_confirm_buf = round(3.0 * sc, 1)
+    accept_buf = round(2.0 * sc, 1)
+    unconfirmed_band = round(22.0 * sc, 1)
+    p5_close = float(prev_5m_close) if (prev_5m_close is not None and float(prev_5m_close or 0.0) > 0) else None
 
     if act_u == "ENTER_PUT":
         for label, sup in sr_levels.get("supports") or []:
             sup_f = float(sup or 0.0)
             if sup_f <= 0:
                 continue
+            is_intra = label in ("DAY_HIGH", "DAY_LOW")
+            if is_intra and allow_intraday_breakout:
+                continue
+            req_r = intraday_runway if is_intra else macro_runway
             dist = spot - sup_f
-            if -break_confirm_buf < dist < min_runway:
-                return f"SR_FLOOR_CAP:{label}_{int(round(sup_f))}({dist:+.1f}pt<{min_runway:.1f}pt)"
+            if -break_confirm_buf < dist < req_r:
+                return f"SR_FLOOR_CAP:{label}_{int(round(sup_f))}({dist:+.1f}pt<{req_r:.1f}pt)"
+            if (not is_intra) and p5_close is not None and -unconfirmed_band <= dist <= -break_confirm_buf and p5_close >= (sup_f - accept_buf):
+                return f"SR_UNCONFIRMED_BREAKDOWN:{label}_{int(round(sup_f))}(5m_close_{p5_close:.1f}>={sup_f:.1f})"
     elif act_u == "ENTER_CALL":
         for label, res in sr_levels.get("resistances") or []:
             res_f = float(res or 0.0)
             if res_f <= 0:
                 continue
+            is_intra = label in ("DAY_HIGH", "DAY_LOW")
+            if is_intra and allow_intraday_breakout:
+                continue
+            req_r = intraday_runway if is_intra else macro_runway
             dist = res_f - spot
-            if -break_confirm_buf < dist < min_runway:
-                return f"SR_CEILING_CAP:{label}_{int(round(res_f))}({dist:+.1f}pt<{min_runway:.1f}pt)"
+            if -break_confirm_buf < dist < req_r:
+                return f"SR_CEILING_CAP:{label}_{int(round(res_f))}({dist:+.1f}pt<{req_r:.1f}pt)"
+            if (not is_intra) and p5_close is not None and -unconfirmed_band <= dist <= -break_confirm_buf and p5_close <= (res_f + accept_buf):
+                return f"SR_UNCONFIRMED_BREAKOUT:{label}_{int(round(res_f))}(5m_close_{p5_close:.1f}<={res_f:.1f})"
     return None
+
+
+def can_break_intraday_swing(
+    action: str,
+    adx_val: Any,
+    mom15: float,
+    gamma_regime: str = "",
+    idx_scale: float = 1.0,
+) -> bool:
+    """Allows trend continuation through prior same-day highs/lows when ADX>=25 and 15m momentum accelerates."""
+    try:
+        adx_f = float(adx_val) if adx_val is not None else 0.0
+    except (TypeError, ValueError):
+        adx_f = 0.0
+    if adx_f < 25.0:
+        return False
+    sc = max(1.0, float(idx_scale or 1.0))
+    act_u = str(action or "").upper()
+    short_gamma = str(gamma_regime or "").upper() == "SHORT_GAMMA_ACCELERATOR"
+    req_m15 = (32.0 if short_gamma else 40.0) * sc
+    if act_u == "ENTER_CALL":
+        return float(mom15 or 0.0) >= req_m15
+    if act_u == "ENTER_PUT":
+        return float(mom15 or 0.0) <= -req_m15
+    return False
+
+
+def summarize_structural_sr_barriers(
+    spot: float,
+    atr_5m: float,
+    idx_scale: float = 1.0,
+    sr_levels: Optional[Dict[str, List[Tuple[str, float]]]] = None,
+) -> Dict[str, Any]:
+    """Summarizes closest structural resistance/support and required minimum runway for telemetry and LLM sync."""
+    sc = max(1.0, float(idx_scale or 1.0))
+    atr_eff = max(8.0 * sc, float(atr_5m or (20.0 * sc)))
+    min_runway = min(round(32.0 * sc, 1), max(round(24.0 * sc, 1), round(atr_eff * 1.15, 1)))
+    res_candidates = []
+    sup_candidates = []
+    if spot > 0 and isinstance(sr_levels, dict):
+        for label, r_val in sr_levels.get("resistances") or []:
+            if float(r_val or 0.0) > 0:
+                d = round(float(r_val) - spot, 1)
+                if d >= -round(3.0 * sc, 1):
+                    res_candidates.append((d, f"{label}:{round(float(r_val), 2)}"))
+        for label, s_val in sr_levels.get("supports") or []:
+            if float(s_val or 0.0) > 0:
+                d = round(spot - float(s_val), 1)
+                if d >= -round(3.0 * sc, 1):
+                    sup_candidates.append((d, f"{label}:{round(float(s_val), 2)}"))
+    nearest_res = min(res_candidates, key=lambda x: x[0]) if res_candidates else None
+    nearest_sup = min(sup_candidates, key=lambda x: x[0]) if sup_candidates else None
+    return {
+        "nearest_resistance": nearest_res[1] if nearest_res else None,
+        "res_runway_pts": nearest_res[0] if nearest_res else None,
+        "nearest_support": nearest_sup[1] if nearest_sup else None,
+        "sup_runway_pts": nearest_sup[0] if nearest_sup else None,
+        "min_runway_pts": min_runway,
+    }
 
 
 def evaluate_iv_envelope_exhaustion(
@@ -863,7 +981,8 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             or (dist_vwap <= -18.0 * sc and mom15 <= -22.0 * sc and ema_cross == "BEARISH")
         )
     )
-    squeeze_0dte_ok = dte_trend_ok or extreme_momentum_override or (
+    # On 0-DTE expiry days, require genuine ADX>=22 trend + >=5000 CVD + >=20pt 5m velocity (never waive low-ADX spikes)
+    squeeze_0dte_ok = dte_trend_ok or (
         adx_f >= 22.0 and (not has_cvd or abs(eff_cvd) >= 5000) and abs(mom5) >= 20.0 * sc
     )
 
@@ -900,6 +1019,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         if (
             oi_unwind == "CALL_WRITERS_UNWINDING"
             and (orb_state == "ABOVE_ORB_HIGH" or dist_vwap >= 18.0 * sc)
+            and (gamma_reg == "SHORT_GAMMA_ACCELERATOR" or dist_vwap <= 115.0 * sc)
             and (-1.20 <= dist_ema9_atr <= 1.65)
             and (dist_ema9_atr <= 1.35 or mom5 >= 18.0 * sc)
             and 9.0 * sc <= mom5 < 52.0 * sc
@@ -920,6 +1040,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         elif (
             oi_unwind == "PUT_WRITERS_UNWINDING"
             and (orb_state == "BELOW_ORB_LOW" or dist_vwap <= -18.0 * sc)
+            and (gamma_reg == "SHORT_GAMMA_ACCELERATOR" or dist_vwap >= -115.0 * sc)
             and (-1.65 <= dist_ema9_atr <= 1.20)
             and (dist_ema9_atr >= -1.35 or mom5 <= -18.0 * sc)
             and -52.0 * sc < mom5 <= -9.0 * sc
@@ -1142,7 +1263,16 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
                 evidence.append("SHORT_GAMMA_ACCEL")
 
         # Apply VIX, IV-Crush, Volatility-Drag & Gamma-Wall Runway safety filters
-        min_wall_runway = max(15.0, atr_5m * 0.85)
+        min_wall_runway = max(18.0, atr_5m * 0.85)
+        sr_levels = extract_structural_sr_levels(
+            state_dict,
+            index_key,
+            day_high=float(st.get("day_high") or idx_doc.get("high") or 0.0),
+            day_low=float(st.get("day_low") or idx_doc.get("low") or 0.0),
+            spot=spot,
+            short_term=st,
+        )
+        sr_barriers = summarize_structural_sr_barriers(spot=spot, atr_5m=atr_5m, idx_scale=sc, sr_levels=sr_levels)
         if rec_action == "ENTER_PUT" and vix_chg <= -5.5 and abs(mom5) < 22.0 * sc:
             rec_action = "OBSERVE"
             playbook = "NO_EDGE_WAIT"
@@ -1177,8 +1307,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             not is_bn
             and not is_reversal_play
             and rec_action == "ENTER_CALL"
-            and oi_unwind != "CALL_WRITERS_UNWINDING"
-            and ce_shift_5m > -500_000
+            and ce_shift_5m > -1_250_000
             and spot > 0
             and any(float(w or 0.0) > spot and 0.0 < (float(w) - spot) < min_wall_runway for w in (qi.get("call_wall_strike"), qi.get("call_wall"), call_gamma_wall))
         ):
@@ -1192,8 +1321,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             not is_bn
             and not is_reversal_play
             and rec_action == "ENTER_PUT"
-            and oi_unwind != "PUT_WRITERS_UNWINDING"
-            and pe_shift_5m > -500_000
+            and pe_shift_5m > -1_250_000
             and spot > 0
             and any(0.0 < float(w or 0.0) < spot and 0.0 < (spot - float(w)) < min_wall_runway for w in (qi.get("put_wall_strike"), qi.get("put_wall"), put_gamma_wall))
         ):
@@ -1205,18 +1333,14 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             evidence.insert(0, f"GAMMA_WALL_FLOOR:{int(p_wall_blk)}")
 
         if rec_action in ("ENTER_CALL", "ENTER_PUT"):
-            sr_levels = extract_structural_sr_levels(
-                state_dict,
-                index_key,
-                day_high=float(st.get("day_high") or idx_doc.get("high") or 0.0),
-                day_low=float(st.get("day_low") or idx_doc.get("low") or 0.0),
-            )
             sr_block = evaluate_structural_sr_runway(
                 rec_action,
                 spot=spot,
                 atr_5m=atr_5m,
                 idx_scale=sc,
                 sr_levels=sr_levels,
+                prev_5m_close=st.get("prev_5m_close"),
+                allow_intraday_breakout=can_break_intraday_swing(rec_action, adx_f, mom15, gamma_reg, sc),
             )
             if sr_block:
                 rec_action = "OBSERVE"
@@ -1250,6 +1374,17 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
                 playbook = "NO_EDGE_WAIT"
                 sig_conf = 0
                 evidence.insert(0, env_block)
+
+    else:
+        sr_levels = extract_structural_sr_levels(
+            state_dict,
+            index_key,
+            day_high=float(st.get("day_high") or idx_doc.get("high") or 0.0),
+            day_low=float(st.get("day_low") or idx_doc.get("low") or 0.0),
+            spot=spot,
+            short_term=st,
+        )
+        sr_barriers = summarize_structural_sr_barriers(spot=spot, atr_5m=atr_5m, idx_scale=sc, sr_levels=sr_levels)
 
     suggested_idx_stop = None
     if not validated_playbook:
@@ -1289,5 +1424,6 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         "vol_regime": vol_regime,
         "exit_plan": exit_plan,
         "orb_status": orb_doc.get("status") if orb_doc else None,
+        "sr_barriers": sr_barriers,
         "evidence": ((evidence + rev_notes) if validated_playbook else (rev_notes + evidence))[:10],
     }

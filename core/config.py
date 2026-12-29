@@ -77,9 +77,10 @@ class Config:
     CEREBRAS_MODEL = os.getenv("CEREBRAS_MODEL", "llama-3.3-70b")
     # Unified Institutional Sniper conviction floor across BOTH PAPER and LIVE
     LLM_MIN_CONFIDENCE = max(90, int(os.getenv("LLM_MIN_CONFIDENCE", "90") or 90))
-    # QuantAlpha fast-track executes high-conviction deterministic setups directly through RiskManager;
-    # set false only to run passive advisory mode.
+    # QuantAlpha fast-track detects high-conviction setups deterministically every second;
+    # QUANT_FASTTRACK_REQUIRE_LLM=true (recommended) requires live LLM confirmation before entry so S/R/wall vetoes are respected.
     QUANT_FASTTRACK_ENABLED = (os.getenv("QUANT_FASTTRACK_ENABLED", "true") or "").strip().lower() in ("1", "true", "yes", "on")
+    QUANT_FASTTRACK_REQUIRE_LLM = (os.getenv("QUANT_FASTTRACK_REQUIRE_LLM", "true") or "").strip().lower() in ("1", "true", "yes", "on")
     # true: the validated NARROW_ORB_TREND_DAY playbook trades by itself with its fixed exit plan;
     # false: it is only a signal and the LLM must confirm every entry
     ORB_AUTO_EXECUTE = (os.getenv("ORB_AUTO_EXECUTE", "false") or "").strip().lower() in ("1", "true", "yes", "on")

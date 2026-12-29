@@ -489,14 +489,28 @@ def compute_short_term_technicals(
         highs.append(float(tick_high))
     if bar_spot > 0:
         highs.append(float(bar_spot))
-    day_high = round(max(highs), 2) if highs else 0.0
+    day_high = 0.0
+    day_high_age_mins: Optional[int] = None
+    if highs:
+        day_high = round(max(highs), 2)
+        hi_ts = max((b["timestamp"] for b in today_bars if round(b["high"], 2) == day_high and b["timestamp"] > 0), default=0)
+        latest_ts_hi = int(today_bars[-1]["timestamp"] or 0) if today_bars else 0
+        if hi_ts > 0 and latest_ts_hi >= hi_ts:
+            day_high_age_mins = int((latest_ts_hi - hi_ts) // 60)
 
     lows = [b["low"] for b in today_bars if b["low"] > 0]
     if tick_low > 0 and not (is_pre_open and is_prior_session_bars):
         lows.append(float(tick_low))
     if bar_spot > 0:
         lows.append(float(bar_spot))
-    day_low = round(min(lows), 2) if lows else 0.0
+    day_low = 0.0
+    day_low_age_mins: Optional[int] = None
+    if lows:
+        day_low = round(min(lows), 2)
+        lo_ts = max((b["timestamp"] for b in today_bars if round(b["low"], 2) == day_low and b["timestamp"] > 0), default=0)
+        latest_ts_lo = int(today_bars[-1]["timestamp"] or 0) if today_bars else 0
+        if lo_ts > 0 and latest_ts_lo >= lo_ts:
+            day_low_age_mins = int((latest_ts_lo - lo_ts) // 60)
 
     drop_from_day_high = round(day_high - bar_spot, 2) if (day_high > 0 and bar_spot > 0) else 0.0
     bounce_from_day_low = round(bar_spot - day_low, 2) if (day_low > 0 and bar_spot > 0) else 0.0
@@ -577,6 +591,20 @@ def compute_short_term_technicals(
     today_5m_ohlc = _agg_5m_ohlc(today_bars) if (today_bars and n_prior > 0) else bars_5m_ohlc
 
     bars_5m = [b["close"] for b in bars_5m_ohlc]
+    # Capture completed 5m closes BEFORE overwriting [-1] with live bar_spot.
+    # If the latest 1m bar closes a 5m bucket (:X4/:X9 IST -> ts % 300 == 240) and
+    # the next 1m bar hasn't arrived yet, today_5m_ohlc[-1] IS the latest closed 5m candle.
+    raw_last_5m_close = (
+        today_5m_ohlc[-1]["close"] if today_5m_ohlc else (bars_5m[-1] if bars_5m else None)
+    )
+    raw_prev_5m_close = (
+        today_5m_ohlc[-2]["close"]
+        if len(today_5m_ohlc) >= 2
+        else (bars_5m[-2] if len(bars_5m) >= 2 else None)
+    )
+    last_today_ts = int(today_bars[-1].get("timestamp") or 0) if today_bars else 0
+    last_5m_just_closed = last_today_ts > 0 and (last_today_ts % 300) == 240
+
     if bars_5m and bar_spot > 0:
         bars_5m[-1] = bar_spot
         bars_5m_ohlc[-1]["close"] = bar_spot
@@ -588,6 +616,11 @@ def compute_short_term_technicals(
             today_5m_ohlc[-1]["low"] = min(today_5m_ohlc[-1]["low"], bar_spot)
 
     ema9 = _calc_ema(bars_5m, 9)
+    prev_5m_close = (
+        round(float(raw_last_5m_close), 2)
+        if (last_5m_just_closed and raw_last_5m_close is not None)
+        else (round(float(raw_prev_5m_close), 2) if raw_prev_5m_close is not None else None)
+    )
     ema9_prev1 = _calc_ema(bars_5m[:-1], 9) if len(bars_5m) >= 6 else None
     ema9_prev2 = _calc_ema(bars_5m[:-2], 9) if len(bars_5m) >= 7 else None
     ema9_prev3 = _calc_ema(bars_5m[:-3], 9) if len(bars_5m) >= 8 else None
@@ -946,7 +979,10 @@ def compute_short_term_technicals(
         "bounce_from_30m_low_pts": bounce_30m_low,
         "drop_from_30m_high_pts": drop_30m_high,
         "day_high": day_high,
+        "day_high_age_mins": day_high_age_mins,
         "day_low": day_low,
+        "day_low_age_mins": day_low_age_mins,
+        "prev_5m_close": prev_5m_close,
         "drop_from_day_high_pts": drop_from_day_high,
         "bounce_from_day_low_pts": bounce_from_day_low,
         "runway_to_vwap_pts": runway_to_vwap,
@@ -3325,7 +3361,8 @@ class StateBuilder:
                     "NEVER trigger ENTER_PUT when `late_put_chase == true` or ENTER_CALL when `late_call_chase == true` (waived only on verified `SQUEEZE_WRITER_UNWIND` breakouts outside ORB with `<= 1.65` ATR EMA9 stretch and `>= 4000` CVD) or `|mom5| >= 50`. At `envelope_position` `AT_EXPECTED_UPPER` (for CALL) or `AT_EXPECTED_LOWER` (for PUT), avoid weak/low-ADX fake breakouts (`IV_ENVELOPE_EXHAUSTION`) unless ADX>=21+velocity, explosive >=22/35pt+>=4000 CVD, or accelerating `SQUEEZE_WRITER_UNWIND` confirms real 2-sigma expansion. Conversely, when `late_call_chase==false` (or `late_put_chase==false`) on a fresh breakout/writer-unwind squeeze, do not fabricate a z-score override while `|mom5|<55`."
                 ),
                 "hold_vs_observe_rule": (
-                    f"STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP; fixed-target entries MUST offer >= {min_rr}:1 R:R, >= 15pt / 0.85 ATR runway before intact `call_wall_strike`/`put_wall_strike`, and >= 18pt / 0.90 ATR runway before unbroken `prev_ohlc` PDH/PDL or prior 3-day High/Low support/resistance barriers, respecting `remaining_daily_loss_headroom`). "
+                    f"STRICT: When flat output OBSERVE or ENTER_CALL/ENTER_PUT (with option-premium `stop_loss` below LTP and `take_profit` above LTP; fixed-target entries MUST offer >= {min_rr}:1 R:R, >= 18pt / 0.85 ATR runway before intact `call_wall_strike`/`put_wall_strike`, and >= 24pt / 1.15 ATR runway before unbroken `prev_ohlc` PDH/PDL, prior 3-day High/Low, `5D_VWAP`, `ORB_HIGH/LOW`, or tested intraday High/Low barriers with a confirmed 5m candle close beyond any broken level, respecting `remaining_daily_loss_headroom` and `quant_signal.sr_barriers`). "
+                    "When `quant_signal.recommended_action` proposes ENTER_CALL/ENTER_PUT, independently verify S/R barriers (`PDH/PDL`, `OR High/Low`, `MaxPain`, `call_wall`/`put_wall`, 0-DTE ADX) and output OBSERVE to veto if resistance/support or pin risk invalidates it. "
                     "Output HOLD ONLY when `part_c.open_positions` is non-empty (server 1s RiskManager handles all exits via Hard SL, +1.1R BE lock, Trailing SL/TP & Chandelier unless AI_EXIT_ENABLED=true). On every HOLD, monitor R-multiple progress (`avg_price`, `current_ltp`, `highest_price`, `stop_loss`, `trailing_sl`, `take_profit`, `unrealized_pnl`) plus live orderflow/depth: "
                     "NEVER tighten `stop_loss` to breakeven before +1.1R open profit (+20 to +25 pts); tighten `stop_loss` above `avg_price` ONLY once +1.1R+ profit locks profit (never lower it), use extended >= +4.5R `take_profit` on structural Spot Chandelier trends, and state the SL/profit-lock plan in `reason`."
                 ),
@@ -3407,7 +3444,7 @@ class StateBuilder:
             "CORE RULES:\n"
             "- OPTION CHAIN & VOLATILITY EDGE: Track `atm_ce_trend`/`atm_pe_trend` (`LB`/`SB`/`SC`/`LU`), OI & Gamma walls (`call_wall_strike`/`call_gamma_wall`, `put_wall_strike`/`put_gamma_wall`), `zero_gamma_strike`, `premium_exhaustion_signal`, `strike_vol_surge_ratio` (`>= 1.8x`), live 5m/15m OI shifts, `tbq`/`tsq`, `iv_to_rv_ratio` / `vol_regime` (prefer option buying when `iv_to_rv_ratio <= 0.95` or `SHORT_GAMMA_ACCELERATOR`; avoid trend chases into `OVERPRICED_IV_CRUSH`, `HIGH_VAR_WHIPSAW_DRAG`, or weak low-ADX continuation breakouts at `AT_EXPECTED_UPPER`/`AT_EXPECTED_LOWER` `IV_ENVELOPE_EXHAUSTION` without real 2-sigma expansion/squeeze), `NIFTY_DELTA_IV_5M`, `synthetic_basis_5m`, and Black-76 Greeks. PCR < 0.85 = Call-heavy resistance; PCR > 1.15 = Put-heavy support.\n"
             "- VWAP COORDINATES: Compare Cash Spot strictly against `spot_eq_vwap` (`indices.*.vwap` / `dist_to_vwap`), NEVER `futures_vwap`.\n"
-            f"- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM; avoid illiquid high-premium 10+ DTE Monthly contracts on small accounts), check `part_c.remaining_daily_loss_headroom`, `call_wall_strike`/`put_wall_strike` runway (>= 15pt / 0.85 ATR unless writers are unwinding), and unbroken `prev_ohlc` PDH/PDL / prior 3-day High/Low support-resistance barriers (NEVER short PUT directly above unbroken PDL/3D-low or buy CALL directly below unbroken PDH/3D-high with < 18pt / 0.90 ATR runway — wait for confirmed breakout/breakdown), and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` offering >= {min_rr_prompt}:1 R:R (or an extended >= +4.5R stretch `take_profit` on structural trends so server +1.1R Option BE, Dynamic TSL/TP & +4.0 ATR Spot Chandelier trail runners automatically). Output `HOLD` when `part_c.open_positions` is non-empty (and `OBSERVE` when flat); server RiskManager handles all exits deterministically (`AI_EXIT_ENABLED=false`). When proposing SL updates on `HOLD`, NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R raise `stop_loss` above `avg_price` to lock profit (never lower it).\n"
+            f"- POSITION MANAGEMENT: Active mode is Deep ITM Option BUYING (`ENTER_CALL` / `ENTER_PUT`, never shorting when `OPTION_SELLING_ENABLED=false`). Always pick liquid 1-2 strike Deep ITM contracts (never OTM; avoid illiquid high-premium 10+ DTE Monthly contracts on small accounts), check `part_c.remaining_daily_loss_headroom`, `call_wall_strike`/`put_wall_strike` runway (>= 18pt / 0.85 ATR unless active 5m writers are unwinding <= -1.25M), and unbroken `prev_ohlc` PDH/PDL / prior 3-day High/Low / 5D-VWAP / OR-High-Low support-resistance barriers (NEVER short PUT directly above unbroken PDL/3D-low or buy CALL directly below unbroken PDH/3D-high/tested Day-High with < 24pt / 1.15 ATR runway — wait for a confirmed 5m close beyond the barrier, and check `quant_signal.sr_barriers`), and include option-premium `stop_loss` and `take_profit` on every `ENTER_*` offering >= {min_rr_prompt}:1 R:R (or an extended >= +4.5R stretch `take_profit` on structural trends so server +1.1R Option BE, Dynamic TSL/TP & +4.0 ATR Spot Chandelier trail runners automatically). Output `HOLD` when `part_c.open_positions` is non-empty (and `OBSERVE` when flat); server RiskManager handles all exits deterministically (`AI_EXIT_ENABLED=false`). When proposing SL updates on `HOLD`, NEVER drag `stop_loss` to breakeven before +1.1R open profit; once >= +1.1R raise `stop_loss` above `avg_price` to lock profit (never lower it).\n"
             "- IGNORE `advisory_only=true` N=1 RAG anecdotes. Set situational `cooldown_seconds` (0..1800).\n"
             "OUTPUT STRICTLY ONE valid JSON object (no markdown fences):\n"
             '{"decision_id":"DEC_<HHMMSS>","timestamp":"<IST_ISO>","instrument":"NIFTY50|BANKNIFTY","timeframe":"1m",'
