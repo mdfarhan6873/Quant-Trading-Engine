@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import sqlite3
 import os
 import datetime
@@ -10,14 +11,20 @@ from core.database import DB_PATH
 
 logger = logging.getLogger(__name__)
 
+# Incremented whenever strategy/risk rules shift materially so legacy pre-fix rewards never distort current Bandit nudges.
+CURRENT_POLICY_EPOCH = "2026.12.30"
+
+
 class QuantEpisodicMemoryRAG:
     """
-    Sub-millisecond Quant Episodic Vector Memory (RAG) for Indian Index Options (Nifty 50 & Bank Nifty).
-    
-    Transforms the live 32 market data dimensions into a normalized 12-dimensional 
-    microstructure vector, executes cosine similarity retrieval against canonical 
-    Indian market auction regimes and past engine trade reflections, and returns 
-    empirical precedents to prevent the LLM from hallucinating or repeating historical traps.
+    Sub-millisecond Quant Episodic Vector Memory (RAG) & Regime Bandit Engine for NSE Index Options.
+
+    Combines:
+    1. 12-D normalized cosine similarity lookup across canonical market regimes & live episodes.
+    2. Regime-clustered statistical scorecards (playbook x direction x ORB x GEX) with Beta-binomial
+       shrinkage (requiring N >= 5 before surfacing guidance and N >= 8 before bounded bandit nudges).
+    3. Post-market autopsy classifications separating real PROCESS_MISTAKE / EXIT_TIMING_LEAK from
+       normal GOOD_ENTRY_MARKET_FLIP variance, plus missed-opportunity counters.
     """
 
     def __init__(self):
@@ -25,8 +32,48 @@ class QuantEpisodicMemoryRAG:
         self._init_sqlite_episodes()
         self.canonical_archetypes = self._get_canonical_archetypes()
 
+    @staticmethod
+    def compute_regime_cluster(
+        state_dict: Optional[Dict[str, Any]],
+        setup_tag: str = "",
+        trade_dir: str = "",
+    ) -> str:
+        """Builds a compact 4-part cluster key (`PLAYBOOK|DIR|ORB|GEX`) for empirical N>=5/8 stats."""
+        sd = state_dict if isinstance(state_dict, dict) else {}
+        qsig = sd.get("quant_signal") or {}
+        qi = sd.get("quant_intel") or {}
+        indices = sd.get("indices") or {}
+        st = (indices.get("NIFTY50") or {}).get("short_term") or {}
+        opt = sd.get("options_data") or {}
+
+        pb = str(setup_tag or qsig.get("playbook") or "UNKNOWN").strip().upper() or "UNKNOWN"
+        td_raw = str(trade_dir or qsig.get("recommended_action") or "").strip().upper()
+        if "CALL" in td_raw or td_raw.endswith("CE"):
+            side = "CALL"
+        elif "PUT" in td_raw or td_raw.endswith("PE"):
+            side = "PUT"
+        else:
+            side = "NEUTRAL"
+
+        orb_raw = str(st.get("orb_state") or qi.get("orb_state") or "").upper()
+        if orb_raw in ("ABOVE_ORB_HIGH", "BELOW_ORB_LOW"):
+            orb_b = orb_raw
+        elif orb_raw == "INSIDE_ORB":
+            orb_b = "INSIDE_ORB"
+        else:
+            orb_b = "ORB_NA"
+
+        gamma_raw = str(qi.get("gamma_regime") or "").upper()
+        if gamma_raw in ("SHORT_GAMMA_ACCELERATOR", "LONG_GAMMA_PIN", "NEUTRAL_GAMMA"):
+            gex_b = gamma_raw
+        else:
+            gex_v = float(opt.get("NIFTY_GEX") or 0.0)
+            gex_bil = (gex_v / 1e9) if abs(gex_v) > 1e6 else gex_v
+            gex_b = "SHORT_GAMMA_ACCELERATOR" if gex_bil <= -25.0 else ("LONG_GAMMA_PIN" if gex_bil >= 25.0 else "NEUTRAL_GAMMA")
+        return f"{pb}|{side}|{orb_b}|{gex_b}"
+
     def _init_sqlite_episodes(self):
-        """Ensures the episodic memory vector database table exists in SQLite."""
+        """Ensures episodic memory, autopsy fields, and missed-opportunity tables exist in SQLite."""
         try:
             conn = sqlite3.connect(DB_PATH, timeout=5.0)
             conn.execute('PRAGMA busy_timeout=5000')
@@ -45,6 +92,21 @@ class QuantEpisodicMemoryRAG:
                     quant_directive TEXT
                 )
             ''')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS missed_opportunities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT,
+                    trade_date TEXT,
+                    time_hhmm TEXT,
+                    direction TEXT,
+                    move_pts REAL,
+                    spot_start REAL,
+                    spot_end REAL,
+                    block_reason TEXT,
+                    lesson_note TEXT,
+                    UNIQUE(trade_date, time_hhmm, direction)
+                )
+            ''')
             conn.commit()
 
             # Check if empty, seed with canonical Indian market regimes
@@ -53,13 +115,25 @@ class QuantEpisodicMemoryRAG:
             if count == 0:
                 self._seed_canonical_episodes(cursor, conn)
 
-            # Non-destructive schema evolution for direction/sample-size/entry-vector provenance
+            # Non-destructive schema evolution for provenance, MFE/MAE, autopsy, and regime clustering
             for col_sql in (
                 "ALTER TABLE historical_episodes ADD COLUMN trade_dir TEXT DEFAULT ''",
                 "ALTER TABLE historical_episodes ADD COLUMN setup_tag TEXT DEFAULT ''",
                 "ALTER TABLE historical_episodes ADD COLUMN symbol TEXT DEFAULT ''",
                 "ALTER TABLE historical_episodes ADD COLUMN sample_count INTEGER DEFAULT 1",
                 "ALTER TABLE historical_episodes ADD COLUMN is_entry_vector INTEGER DEFAULT 0",
+                "ALTER TABLE historical_episodes ADD COLUMN regime_cluster TEXT DEFAULT ''",
+                "ALTER TABLE historical_episodes ADD COLUMN mistake_category TEXT DEFAULT ''",
+                "ALTER TABLE historical_episodes ADD COLUMN root_cause_tag TEXT DEFAULT ''",
+                "ALTER TABLE historical_episodes ADD COLUMN entry_price REAL DEFAULT 0.0",
+                "ALTER TABLE historical_episodes ADD COLUMN exit_price REAL DEFAULT 0.0",
+                "ALTER TABLE historical_episodes ADD COLUMN mfe_pts REAL DEFAULT 0.0",
+                "ALTER TABLE historical_episodes ADD COLUMN mae_pts REAL DEFAULT 0.0",
+                "ALTER TABLE historical_episodes ADD COLUMN entry_spot REAL DEFAULT 0.0",
+                "ALTER TABLE historical_episodes ADD COLUMN exit_spot REAL DEFAULT 0.0",
+                "ALTER TABLE historical_episodes ADD COLUMN pnl_inr REAL DEFAULT 0.0",
+                "ALTER TABLE historical_episodes ADD COLUMN autopsy_done INTEGER DEFAULT 0",
+                "ALTER TABLE historical_episodes ADD COLUMN policy_epoch TEXT DEFAULT 'LEGACY'",
             ):
                 try:
                     cursor.execute(col_sql)
@@ -419,7 +493,262 @@ class QuantEpisodicMemoryRAG:
         """Beta-binomial smoothed win rate preventing N=1 0%/100% overconfidence or panic bias."""
         return round(((wins + prior_wins) / (max(0, total) + prior_n)) * 100.0, 1)
 
-    def search_similar_regimes(self, state_dict: Dict[str, Any], top_k: int = 2) -> Dict[str, Any]:
+    @staticmethod
+    def _infer_cluster_key(row: sqlite3.Row) -> str:
+        """Returns normalized cluster key for exact cluster or `{SETUP}|{DIR}` legacy fallback."""
+        rc = str(row["regime_cluster"] or "").strip().upper() if "regime_cluster" in row.keys() else ""
+        if rc:
+            return rc
+        setup = str(row["setup_tag"] or row["market_phase"] or "UNKNOWN").strip().upper()
+        td = str(row["trade_dir"] or "").strip().upper()
+        if not td:
+            sym = str(row["symbol"] or "").upper() if "symbol" in row.keys() else ""
+            td = "CALL" if sym.endswith("CE") else ("PUT" if sym.endswith("PE") else "NEUTRAL")
+        return f"{setup}|{td}"
+
+    def compute_cluster_bandit_stats(
+        self,
+        min_display_n: int = 5,
+        bandit_min_n: int = 8,
+    ) -> Dict[str, Any]:
+        """
+        Aggregates closed live/paper trade episodes into statistical Regime x Playbook clusters,
+        computes Bayesian win rate, Profit Factor, and strictly bounded Contextual Bandit confidence
+        modifiers ([-4, +3] only when N >= bandit_min_n), and compiles quarantined distilled mistakes.
+        """
+        empty = {
+            "by_cluster": {},
+            "significant_clusters": [],
+            "distilled_mistakes": [],
+            "missed_opportunities_7d": {"count": 0, "top_reasons": {}},
+            "autopsy_summary": {"total_live": 0, "audited": 0, "process_mistakes": 0, "valid_flips": 0, "timing_leaks": 0},
+        }
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT id, timestamp, regime_id, market_phase, win_rate_pct, lesson_learned,
+                           trade_dir, setup_tag, symbol, regime_cluster, mistake_category,
+                           root_cause_tag, mfe_pts, mae_pts, pnl_inr, autopsy_done, policy_epoch
+                    FROM historical_episodes
+                    WHERE regime_id LIKE 'LIVE_TRADE_%'
+                    ORDER BY id DESC LIMIT 250
+                    """
+                )
+                rows = cur.fetchall()
+
+                missed_rows = []
+                try:
+                    cur.execute(
+                        """
+                        SELECT trade_date, time_hhmm, direction, move_pts, block_reason, lesson_note
+                        FROM missed_opportunities
+                        ORDER BY id DESC LIMIT 40
+                        """
+                    )
+                    missed_rows = cur.fetchall()
+                except sqlite3.OperationalError:
+                    pass
+            finally:
+                conn.close()
+
+            agg: Dict[str, Dict[str, Any]] = {}
+            mistake_buckets: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+            autopsy_cnt = {"total_live": 0, "audited": 0, "process_mistakes": 0, "valid_flips": 0, "timing_leaks": 0}
+
+            for r in rows:
+                autopsy_cnt["total_live"] += 1
+                mcat = str(r["mistake_category"] or "").upper()
+                rtag = str(r["root_cause_tag"] or "").upper()
+                if int(r["autopsy_done"] or 0) == 1:
+                    autopsy_cnt["audited"] += 1
+                if mcat == "PROCESS_MISTAKE":
+                    autopsy_cnt["process_mistakes"] += 1
+                elif mcat == "GOOD_ENTRY_MARKET_FLIP":
+                    autopsy_cnt["valid_flips"] += 1
+                elif mcat == "EXIT_TIMING_LEAK":
+                    autopsy_cnt["timing_leaks"] += 1
+
+                pnl_v = float(r["pnl_inr"] or 0.0)
+                wr_raw = float(r["win_rate_pct"] if r["win_rate_pct"] is not None else (100.0 if pnl_v > 0 else 0.0))
+                if pnl_v == 0.0:
+                    m_pnl = re.search(r"([+\-]?[0-9]+(?:\.[0-9]+)?)", str(r["lesson_learned"] or ""))
+                    # Use outcome unit when rupee PnL isn't stored in legacy rows
+                    pnl_unit = 1000.0 if wr_raw >= 50.0 else -1000.0
+                else:
+                    pnl_unit = pnl_v
+
+                is_win = (pnl_v > 0.0) if pnl_v != 0.0 else (wr_raw >= 50.0)
+                is_on_policy = str(r["policy_epoch"] or "LEGACY") == CURRENT_POLICY_EPOCH
+
+                # Accumulate both exact 4-part cluster key and setup|dir rollup so legacy rows enrich rollup too
+                keys = [self._infer_cluster_key(r)]
+                setup = str(r["setup_tag"] or r["market_phase"] or "UNKNOWN").strip().upper()
+                tdir = str(r["trade_dir"] or "").strip().upper()
+                if tdir in ("CALL", "PUT") and f"{setup}|{tdir}" not in keys:
+                    keys.append(f"{setup}|{tdir}")
+
+                for ck in keys:
+                    b = agg.setdefault(ck, {
+                        "cluster": ck, "n": 0, "wins": 0, "gross_win": 0.0, "gross_loss": 0.0,
+                        "net_pnl": 0.0, "mfe_sum": 0.0, "mae_sum": 0.0, "mfe_n": 0,
+                        "process_mistakes": 0, "timing_leaks": 0, "valid_flips": 0,
+                        "op_n": 0, "op_wins": 0, "op_gw": 0.0, "op_gl": 0.0,
+                    })
+                    b["n"] += 1
+                    if is_win:
+                        b["wins"] += 1
+                        b["gross_win"] += max(0.0, pnl_unit)
+                    else:
+                        b["gross_loss"] += abs(min(0.0, pnl_unit))
+                    if is_on_policy:
+                        b["op_n"] += 1
+                        if is_win:
+                            b["op_wins"] += 1
+                            b["op_gw"] += max(0.0, pnl_unit)
+                        else:
+                            b["op_gl"] += abs(min(0.0, pnl_unit))
+                    b["net_pnl"] += pnl_v
+                    mfe_v = float(r["mfe_pts"] or 0.0)
+                    mae_v = float(r["mae_pts"] or 0.0)
+                    if mfe_v > 0 or mae_v > 0:
+                        b["mfe_sum"] += mfe_v
+                        b["mae_sum"] += mae_v
+                        b["mfe_n"] += 1
+                    if mcat == "PROCESS_MISTAKE":
+                        b["process_mistakes"] += 1
+                    elif mcat == "EXIT_TIMING_LEAK":
+                        b["timing_leaks"] += 1
+                    elif mcat == "GOOD_ENTRY_MARKET_FLIP":
+                        b["valid_flips"] += 1
+
+                # Distill actionable mistakes (QUARANTINE GOOD_ENTRY_MARKET_FLIP!)
+                if mcat in ("PROCESS_MISTAKE", "EXIT_TIMING_LEAK") and rtag:
+                    mk = (rtag, tdir or "REGIME", setup)
+                    mb = mistake_buckets.setdefault(mk, {
+                        "root_cause_tag": rtag,
+                        "mistake_category": mcat,
+                        "trade_dir": tdir or "REGIME",
+                        "setup_tag": setup,
+                        "count": 0,
+                        "sample_lesson": str(r["lesson_learned"] or ""),
+                    })
+                    mb["count"] += 1
+
+            by_cluster: Dict[str, Dict[str, Any]] = {}
+            significant: List[Dict[str, Any]] = []
+            for ck, b in agg.items():
+                n = b["n"]
+                op_n = b["op_n"]
+                b_wr = self._bayesian_win_rate(b["wins"], n)
+                pf = round(b["gross_win"] / b["gross_loss"], 2) if b["gross_loss"] > 0 else (3.0 if b["gross_win"] > 0 else 1.0)
+                op_bwr = self._bayesian_win_rate(b["op_wins"], op_n) if op_n > 0 else b_wr
+                op_pf = round(b["op_gw"] / b["op_gl"], 2) if b["op_gl"] > 0 else (3.0 if b["op_gw"] > 0 else 1.0)
+                adj = 0
+                status = "WARMUP"
+                # Bandit confidence nudges activate ONLY from on-policy trades so legacy pre-fix bugs never sabotage updated rules
+                if op_n >= bandit_min_n:
+                    if op_pf < 0.65 and op_bwr < 42.0:
+                        adj = -4
+                        status = "BANDIT_CAUTION"
+                    elif op_pf < 0.85 and op_bwr < 48.0:
+                        adj = -2
+                        status = "BANDIT_MILD_CAUTION"
+                    elif op_n >= 12 and op_pf >= 1.80 and op_bwr >= 60.0:
+                        adj = +3
+                        status = "BANDIT_STRONG_BOOST"
+                    elif op_pf >= 1.45 and op_bwr >= 57.0:
+                        adj = +2
+                        status = "BANDIT_BOOST"
+                    else:
+                        status = "NEUTRAL_VALIDATED"
+
+                entry_doc = {
+                    "cluster": ck,
+                    "n": n,
+                    "on_policy_n": op_n,
+                    "wins": b["wins"],
+                    "raw_wr": round((b["wins"] / n) * 100.0, 1),
+                    "bayes_wr": b_wr,
+                    "pf": pf,
+                    "net_pnl": round(b["net_pnl"], 2),
+                    "avg_mfe": round(b["mfe_sum"] / b["mfe_n"], 1) if b["mfe_n"] else None,
+                    "avg_mae": round(b["mae_sum"] / b["mfe_n"], 1) if b["mfe_n"] else None,
+                    "process_mistakes": b["process_mistakes"],
+                    "timing_leaks": b["timing_leaks"],
+                    "valid_flips": b["valid_flips"],
+                    "bandit_adj": adj,
+                    "status": status,
+                }
+                by_cluster[ck] = entry_doc
+                if n >= min_display_n:
+                    significant.append(entry_doc)
+
+            significant.sort(key=lambda x: (x["n"], abs(x["bandit_adj"])), reverse=True)
+            distilled = sorted(mistake_buckets.values(), key=lambda x: x["count"], reverse=True)[:4]
+
+            m_reasons: Dict[str, int] = {}
+            for mr in missed_rows:
+                br = str(mr["block_reason"] or "UNKNOWN")
+                m_reasons[br] = m_reasons.get(br, 0) + 1
+
+            return {
+                "by_cluster": by_cluster,
+                "significant_clusters": significant[:5],
+                "distilled_mistakes": distilled,
+                "missed_opportunities_7d": {"count": len(missed_rows), "top_reasons": m_reasons},
+                "autopsy_summary": autopsy_cnt,
+            }
+        except Exception as e:
+            logger.debug(f"Cluster bandit aggregation skipped: {e}")
+            return empty
+
+    @staticmethod
+    def adjust_from_bandit_map(
+        state_dict: Optional[Dict[str, Any]],
+        setup_tag: str,
+        direction_or_action: str,
+        bandit_map: Optional[Dict[str, Any]],
+    ) -> tuple[int, Optional[str]]:
+        """
+        Pure in-memory bounded empirical confidence adjustment ([-4, +3]) from precomputed cluster stats.
+        Strictly returns (0, None) when sample count < 8 or no map is supplied (zero DB side effects).
+        """
+        if not isinstance(bandit_map, dict) or not bandit_map:
+            return 0, None
+        full_key = QuantEpisodicMemoryRAG.compute_regime_cluster(
+            state_dict, setup_tag=setup_tag, trade_dir=direction_or_action
+        )
+        pb = str(setup_tag or "").strip().upper()
+        act_u = str(direction_or_action or "").upper()
+        side = "CALL" if ("CALL" in act_u or act_u.endswith("CE")) else ("PUT" if ("PUT" in act_u or act_u.endswith("PE")) else "")
+        doc = bandit_map.get(full_key)
+        if not doc or int(doc.get("n", 0)) < 8:
+            doc = bandit_map.get(f"{pb}|{side}") if side else None
+        if not doc or int(doc.get("n", 0)) < 8:
+            return 0, None
+        adj = int(doc.get("bandit_adj") or 0)
+        if adj == 0:
+            return 0, None
+        tag = f"BANDIT({doc['cluster']}:N={doc['n']},PF={doc['pf']},WR={doc['bayes_wr']}%:{adj:+d})"
+        return adj, tag
+
+    def get_bandit_confidence_adjustment(
+        self,
+        state_dict: Optional[Dict[str, Any]],
+        setup_tag: str,
+        direction_or_action: str,
+        bandit_map: Optional[Dict[str, Any]] = None,
+    ) -> tuple[int, Optional[str]]:
+        """Queries SQLite (unless `bandit_map` is provided) and returns bounded N>=8 adjustment."""
+        bmap = bandit_map if isinstance(bandit_map, dict) else self.compute_cluster_bandit_stats().get("by_cluster", {})
+        return self.adjust_from_bandit_map(state_dict, setup_tag, direction_or_action, bmap)
+
+    def search_similar_regimes(self, state_dict: Dict[str, Any], top_k: int = 2, include_bandit_map: bool = False) -> Dict[str, Any]:
         """
         Executes sub-millisecond cosine similarity search across canonical archetypes
         and past recorded episodes with statistical sample-size weighting, entry-vector
@@ -459,18 +788,21 @@ class QuantEpisodicMemoryRAG:
 
             try:
                 conn = sqlite3.connect(DB_PATH, timeout=5.0)
-                conn.execute('PRAGMA busy_timeout=5000')
-                conn.row_factory = sqlite3.Row
-                cursor = conn.cursor()
-                cursor.execute('''
-                    SELECT regime_id, name, market_phase, feature_vector, outcome_result,
-                           win_rate_pct, lesson_learned, quant_directive,
-                           trade_dir, setup_tag, symbol, sample_count, is_entry_vector
-                    FROM historical_episodes
-                    ORDER BY id DESC LIMIT 100
-                ''')
-                rows = cursor.fetchall()
-                conn.close()
+                try:
+                    conn.execute('PRAGMA busy_timeout=5000')
+                    conn.row_factory = sqlite3.Row
+                    cursor = conn.cursor()
+                    cursor.execute('''
+                        SELECT regime_id, name, market_phase, feature_vector, outcome_result,
+                               win_rate_pct, lesson_learned, quant_directive,
+                               trade_dir, setup_tag, symbol, sample_count, is_entry_vector,
+                               regime_cluster, mistake_category, root_cause_tag
+                        FROM historical_episodes
+                        ORDER BY id DESC LIMIT 100
+                    ''')
+                    rows = cursor.fetchall()
+                finally:
+                    conn.close()
 
                 for r in rows:
                     if not r["feature_vector"]:
@@ -503,6 +835,8 @@ class QuantEpisodicMemoryRAG:
                         "symbol": r["symbol"] or "",
                         "sample_count": int(r["sample_count"] or 1),
                         "is_entry_vector": int(r["is_entry_vector"] or 0),
+                        "mistake_category": str(r["mistake_category"] or "").upper(),
+                        "root_cause_tag": str(r["root_cause_tag"] or "").upper(),
                     })
 
                 for side_k, st_d in cluster_stats.items():
@@ -585,9 +919,17 @@ class QuantEpisodicMemoryRAG:
                     match_pct = round(max(10.0, match_pct - 10.0), 1)
 
                 # Isolate live loss contamination across opposing intraday reversal directions
+                # AND quarantine GOOD_ENTRY_MARKET_FLIP so normal market reversals never create fake vetoes!
                 ep_directive = ep["quant_directive"]
                 is_loss = float(ep["win_rate_pct"]) < 50.0
-                if not is_canon and ep_dir == "PUT" and is_loss and st_is_bull:
+                mcat_ep = str(ep.get("mistake_category") or "").upper()
+                if not is_canon and mcat_ep == "GOOD_ENTRY_MARKET_FLIP":
+                    match_pct = round(max(10.0, match_pct - 20.0), 1)
+                    ep_directive = (
+                        f"[Process-Valid Flip — NOT a mistake] Valid entry caught by normal market reversal; "
+                        f"counts in WR stats only — do NOT veto aligned setups over it. ({ep_directive})"
+                    )
+                elif not is_canon and ep_dir == "PUT" and is_loss and st_is_bull:
                     match_pct = round(max(10.0, match_pct - 35.0), 1)
                     ep_directive = f"[Direction-Isolated] Prior loss was PUT chase only; does NOT block confirmed BULLISH reversal. ({ep_directive})"
                 elif not is_canon and ep_dir == "CALL" and is_loss and st_is_bear:
@@ -650,6 +992,7 @@ class QuantEpisodicMemoryRAG:
             top_matches = scored_episodes[:top_k]
 
             best_match = top_matches[0] if top_matches else {}
+            bandit_stats = self.compute_cluster_bandit_stats()
 
             return {
                 "matched_archetype": best_match.get("name", "NEUTRAL_MARKET_EQUILIBRIUM"),
@@ -658,9 +1001,14 @@ class QuantEpisodicMemoryRAG:
                 "advisory_only": bool(best_match.get("advisory_only", True)),
                 "sample_count": int(best_match.get("sample_count", 0)),
                 "direction_cluster_stats": cluster_stats,
+                "cluster_bandit_summary": bandit_stats.get("significant_clusters", []),
+                "distilled_mistakes": bandit_stats.get("distilled_mistakes", []),
+                "missed_opportunities_summary": bandit_stats.get("missed_opportunities_7d", {}),
+                "autopsy_summary": bandit_stats.get("autopsy_summary", {}),
                 "regimes": top_matches,
                 "key_risk_warning": best_match.get("lesson_learned", "Maintain extreme discipline."),
-                "quant_directive": best_match.get("quant_directive", "OBSERVE until high-conviction trigger occurs.")
+                "quant_directive": best_match.get("quant_directive", "OBSERVE until high-conviction trigger occurs."),
+                **({"_bandit_map": bandit_stats.get("by_cluster", {})} if include_bandit_map else {}),
             }
 
         except Exception as e:
@@ -686,11 +1034,22 @@ class QuantEpisodicMemoryRAG:
         entry_vector: Optional[List[float]] = None,
         setup_tag: str = "",
         hold_seconds: float = 0.0,
+        entry_price: float = 0.0,
+        exit_price: float = 0.0,
+        mfe_pts: float = 0.0,
+        mae_pts: float = 0.0,
+        entry_spot: float = 0.0,
+        exit_spot: float = 0.0,
+        regime_cluster: str = "",
+        mistake_category: str = "",
+        root_cause_tag: str = "",
+        autopsy_done: int = 0,
+        policy_epoch: Optional[str] = None,
     ):
         """
         Records a completed trade episode into SQLite vector memory.
         Prefers the true ENTRY-time microstructure vector when available (avoiding hindsight/exit contamination)
-        and tags explicit CALL vs PUT direction so opposite reversals stay isolated.
+        and tags explicit CALL vs PUT direction, regime cluster, and option MFE/MAE excursion.
         """
         try:
             # Do not contaminate future Quant RAG similarity with short (<45s) churn/confidence-panic artifacts
@@ -722,34 +1081,159 @@ class QuantEpisodicMemoryRAG:
             sym_tag = f" {sym_u}" if sym_u else ""
             setup_str = f" [{setup_tag}]" if setup_tag else ""
             hold_str = f" ({int(hold_seconds // 60)}m held)" if hold_seconds > 0 else ""
-            directive = f"Prior {trade_dir}{sym_tag}{setup_str} outcome: ₹{pnl:+.1f}{hold_str}. {lesson}"
+            cluster_key = regime_cluster or self.compute_regime_cluster(state_dict, setup_tag=setup_tag, trade_dir=trade_dir)
+            mcat = mistake_category or ("WIN_CLEAN" if pnl > 0 else "")
+            lesson_clean = str(lesson or "").strip()
+            dir_prefix = f"[{trade_dir}]"
+            lesson_tagged = lesson_clean if lesson_clean.upper().startswith(dir_prefix) else f"{dir_prefix} {lesson_clean}"
+            directive = f"Prior {trade_dir}{sym_tag}{setup_str} outcome: ₹{pnl:+.1f}{hold_str}. {lesson_clean}"
 
             conn = sqlite3.connect(DB_PATH, timeout=5.0)
-            conn.execute('PRAGMA busy_timeout=5000')
-            cursor = conn.cursor()
-            cursor.execute('''
-                INSERT INTO historical_episodes 
-                (timestamp, regime_id, name, market_phase, feature_vector, outcome_result,
-                 win_rate_pct, lesson_learned, quant_directive, trade_dir, setup_tag, symbol, sample_count, is_entry_vector)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                now_iso,
-                f"LIVE_TRADE_{trade_dir}_{now_iso}",
-                f"Live Execution Episode ({trade_dir})",
-                setup_tag or "INTRADAY_COMPLETED",
-                json.dumps(vector.tolist()),
-                f"Realized P&L: ₹{pnl:+.2f}{hold_str}",
-                win_pct,
-                f"[{trade_dir}] {lesson}",
-                directive,
-                trade_dir,
-                setup_tag,
-                sym_u,
-                1,
-                is_entry_vec,
-            ))
-            conn.commit()
-            conn.close()
-            logger.info(f"Recorded live {trade_dir} episode into Quant RAG vector memory (PnL: ₹{pnl:+.2f}, entry_vec={bool(is_entry_vec)}).")
+            try:
+                conn.execute('PRAGMA busy_timeout=5000')
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT INTO historical_episodes 
+                    (timestamp, regime_id, name, market_phase, feature_vector, outcome_result,
+                     win_rate_pct, lesson_learned, quant_directive, trade_dir, setup_tag, symbol,
+                     sample_count, is_entry_vector, regime_cluster, mistake_category, root_cause_tag,
+                     entry_price, exit_price, mfe_pts, mae_pts, entry_spot, exit_spot, pnl_inr, autopsy_done, policy_epoch)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    now_iso,
+                    f"LIVE_TRADE_{trade_dir}_{now_iso}",
+                    f"Live Execution Episode ({trade_dir})",
+                    setup_tag or "INTRADAY_COMPLETED",
+                    json.dumps(vector.tolist()),
+                    f"Realized P&L: ₹{pnl:+.2f}{hold_str}",
+                    win_pct,
+                    lesson_tagged,
+                    directive,
+                    trade_dir,
+                    setup_tag,
+                    sym_u,
+                    1,
+                    is_entry_vec,
+                    cluster_key,
+                    mcat,
+                    str(root_cause_tag or "").upper(),
+                    round(float(entry_price or 0.0), 2),
+                    round(float(exit_price or 0.0), 2),
+                    round(float(mfe_pts or 0.0), 2),
+                    round(float(mae_pts or 0.0), 2),
+                    round(float(entry_spot or 0.0), 2),
+                    round(float(exit_spot or 0.0), 2),
+                    round(float(pnl or 0.0), 2),
+                    int(autopsy_done or 0),
+                    str(policy_epoch or CURRENT_POLICY_EPOCH),
+                ))
+                conn.commit()
+            finally:
+                conn.close()
+            logger.info(
+                f"Recorded live {trade_dir} episode into Quant RAG vector memory "
+                f"(PnL: ₹{pnl:+.2f}, cluster={cluster_key}, MFE={mfe_pts:+.1f}, entry_vec={bool(is_entry_vec)})."
+            )
         except Exception as e:
             logger.error(f"Failed to record live trade episode: {e}")
+
+    def update_episode_autopsy(
+        self,
+        episode_id: int,
+        mistake_category: str,
+        root_cause_tag: str,
+        lesson_learned: str,
+        mfe_pts: Optional[float] = None,
+        mae_pts: Optional[float] = None,
+        entry_spot: Optional[float] = None,
+        exit_spot: Optional[float] = None,
+        pnl_inr: Optional[float] = None,
+        regime_cluster: Optional[str] = None,
+    ) -> None:
+        """Persists post-market root-cause classification and causal lesson on a closed trade episode."""
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    UPDATE historical_episodes
+                    SET mistake_category = ?,
+                        root_cause_tag = ?,
+                        lesson_learned = ?,
+                        mfe_pts = COALESCE(?, mfe_pts),
+                        mae_pts = COALESCE(?, mae_pts),
+                        entry_spot = COALESCE(?, entry_spot),
+                        exit_spot = COALESCE(?, exit_spot),
+                        pnl_inr = COALESCE(?, pnl_inr),
+                        regime_cluster = COALESCE(NULLIF(?, ''), regime_cluster),
+                        autopsy_done = 1
+                    WHERE id = ?
+                    """,
+                    (
+                        str(mistake_category or "").upper(),
+                        str(root_cause_tag or "").upper(),
+                        str(lesson_learned or "")[:320],
+                        mfe_pts,
+                        mae_pts,
+                        entry_spot,
+                        exit_spot,
+                        pnl_inr,
+                        regime_cluster or "",
+                        int(episode_id),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.debug(f"Failed to update episode autopsy #{episode_id}: {e}")
+
+    def record_missed_opportunity(
+        self,
+        trade_date: str,
+        time_hhmm: str,
+        direction: str,
+        move_pts: float,
+        spot_start: float,
+        spot_end: float,
+        block_reason: str,
+        lesson_note: str,
+    ) -> None:
+        """Idempotently records a missed >=75pt directional move so EOD learning balances fear vs restraint."""
+        try:
+            now_iso = datetime.datetime.now(self.tz).isoformat()
+            conn = sqlite3.connect(DB_PATH, timeout=5.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    INSERT INTO missed_opportunities
+                    (timestamp, trade_date, time_hhmm, direction, move_pts, spot_start, spot_end, block_reason, lesson_note)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(trade_date, time_hhmm, direction) DO UPDATE SET
+                        move_pts=excluded.move_pts,
+                        spot_start=excluded.spot_start,
+                        spot_end=excluded.spot_end,
+                        block_reason=excluded.block_reason,
+                        lesson_note=excluded.lesson_note
+                    """,
+                    (
+                        now_iso,
+                        trade_date,
+                        time_hhmm,
+                        str(direction or "").upper(),
+                        round(float(move_pts), 2),
+                        round(float(spot_start), 2),
+                        round(float(spot_end), 2),
+                        str(block_reason or "")[:120],
+                        str(lesson_note or "")[:300],
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.debug(f"Failed to record missed opportunity: {e}")

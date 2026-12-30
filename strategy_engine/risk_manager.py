@@ -727,6 +727,7 @@ class RiskManager:
         squeeze_unwind_ok: bool,
         mean_rev_fade_ok: bool,
         idx_scale_v: float = 1.0,
+        pullback_curl_chase_ok: bool = False,
     ) -> Optional[str]:
         """Shared EMA21 structure, active EMA9 rollover, SMT/RSI top-trap, EMA9 stretch, 15m writer distribution, and RSI exhaustion shields."""
         st_d = st if isinstance(st, dict) else {}
@@ -742,12 +743,37 @@ class RiskManager:
         drop_day_hi = float(st_d.get("drop_from_day_high_pts") or 0.0)
         bounce_day_lo = float(st_d.get("bounce_from_day_low_pts") or 0.0)
         dist_ema9_atr = st_d.get("dist_from_ema9_atr")
+        exh_ratio = float(st_d.get("exhaustion_ratio") if st_d.get("exhaustion_ratio") is not None else 1.0)
+        candle_pat = str(st_d.get("candle_pattern") or "NONE").upper()
+        candle_bias_s = str(st_d.get("candle_bias") or "NEUTRAL").upper()
+        mom_decel_s = str(st_d.get("momentum_deceleration") or "NONE").upper()
+        prem_exh_s = str(qi_d.get("premium_exhaustion_signal") or "NONE").upper()
+        bear_rev_trap_sig = (
+            (candle_bias_s == "BEARISH" and candle_pat in ("SHOOTING_STAR", "GRAVESTONE_DOJI", "BEARISH_ENGULFING", "EVENING_STAR", "DARK_CLOUD_COVER", "TWEEZER_TOP", "THREE_BLACK_CROWS"))
+            or mom_decel_s == "BEAR_DECEL_TOP"
+            or prem_exh_s == "CALL_EXHAUSTION_TOP"
+        )
+        bull_rev_trap_sig = (
+            (candle_bias_s == "BULLISH" and candle_pat in ("HAMMER", "DRAGONFLY_DOJI", "BULLISH_ENGULFING", "MORNING_STAR", "PIERCING_LINE", "TWEEZER_BOTTOM", "THREE_WHITE_SOLDIERS"))
+            or mom_decel_s == "BULL_DECEL_BOTTOM"
+            or prem_exh_s == "PUT_EXHAUSTION_BOTTOM"
+        )
+        rsi_bear_trap = (
+            not pullback_curl_chase_ok
+            and rsi_div == "BEARISH_DIV"
+            and (mom_5m_signed < (18.0 * idx_scale_v) or mom_15m_signed < (25.0 * idx_scale_v) or exh_ratio < 0.65 or bear_rev_trap_sig)
+        )
+        rsi_bull_trap = (
+            not pullback_curl_chase_ok
+            and rsi_div == "BULLISH_DIV"
+            and (mom_5m_signed > (-18.0 * idx_scale_v) or mom_15m_signed > (-25.0 * idx_scale_v) or exh_ratio < 0.65 or bull_rev_trap_sig)
+        )
 
         # 0. Smart-Money Top/Bottom Divergence Trap Guard (blocks buying CALLs into a double-top while BankNifty diverges!)
         if not squeeze_unwind_ok:
-            if is_call and (smt_div == "BEARISH_SMT_DIVERGENCE" or rsi_div == "BEARISH_DIV") and drop_day_hi <= (25.0 * idx_scale_v) and bounce_day_lo >= (100.0 * idx_scale_v):
+            if is_call and (smt_div == "BEARISH_SMT_DIVERGENCE" or rsi_bear_trap) and drop_day_hi <= (25.0 * idx_scale_v) and bounce_day_lo >= (100.0 * idx_scale_v):
                 return "SMART_MONEY_TOP_TRAP:BEARISH_DIVERGENCE"
-            if is_put and (smt_div == "BULLISH_SMT_DIVERGENCE" or rsi_div == "BULLISH_DIV") and bounce_day_lo <= (25.0 * idx_scale_v) and drop_day_hi >= (100.0 * idx_scale_v):
+            if is_put and (smt_div == "BULLISH_SMT_DIVERGENCE" or rsi_bull_trap) and bounce_day_lo <= (25.0 * idx_scale_v) and drop_day_hi >= (100.0 * idx_scale_v):
                 return "SMART_MONEY_BOTTOM_TRAP:BULLISH_DIVERGENCE"
 
         # 0.5 Overextended EMA9 Chase Guard (stops chasing already-extended rallies >= 2.15 ATR above EMA9 without writer unwind)
@@ -807,15 +833,18 @@ class RiskManager:
             if not (mom_5m_signed <= (-28.0 * idx_scale_v) and (not has_cvd or dcvd <= -5000)):
                 return "SELLER_DISTRIBUTION_TRAP:PUT_WRITERS_SUPPORTING"
 
-        # 4. Parabolic RSI / VWAP Exhaustion Guard (waived only for verified 15m writer-unwinding squeezes)
+        # 4. Parabolic RSI / VWAP Exhaustion Guard (waived for verified 15m writer-unwinding squeezes;
+        # synchronized to 78.0 / 22.0 on verified TREND_PULLBACK_TO_VALUE EMA9 curls)
         rsi_val = st_d.get("rsi14_5m")
         vwap_z = st_d.get("vwap_zscore")
         if not squeeze_unwind_ok and rsi_val is not None:
             rsi_f = float(rsi_val)
             vwap_z_f = float(vwap_z) if vwap_z is not None else None
-            if is_call and rsi_f >= 76.0 and (vwap_z_f is None or vwap_z_f >= 1.8) and float(st_d.get("drop_from_30m_high_pts") or 0.0) <= (12.0 * idx_scale_v):
+            max_call_rsi = 78.0 if pullback_curl_chase_ok else 76.0
+            min_put_rsi = 22.0 if pullback_curl_chase_ok else 24.0
+            if is_call and rsi_f >= max_call_rsi and (vwap_z_f is None or vwap_z_f >= 1.8) and float(st_d.get("drop_from_30m_high_pts") or 0.0) <= (12.0 * idx_scale_v):
                 return "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_HIGH"
-            if is_put and rsi_f <= 24.0 and (vwap_z_f is None or vwap_z_f <= -1.8) and float(st_d.get("bounce_from_30m_low_pts") or 0.0) <= (12.0 * idx_scale_v):
+            if is_put and rsi_f <= min_put_rsi and (vwap_z_f is None or vwap_z_f <= -1.8) and float(st_d.get("bounce_from_30m_low_pts") or 0.0) <= (12.0 * idx_scale_v):
                 return "SNIPER_OVEREXTENDED_EXHAUSTION:RSI_LOW"
 
         return None
@@ -1108,7 +1137,14 @@ class RiskManager:
         await self._update_pnl_state()
         avail = await self._get_available_capital()
         log_trade(symbol, "SELL", prev_qty, round(exit_px, 2), 100, exit_reason, ext_pnl, "LIVE", avail)
-        await self._record_closed_episode("SELL", ext_pnl, exit_reason, symbol=symbol, entry_ctx=entry_ctx)
+        await self._record_closed_episode(
+            "SELL",
+            ext_pnl,
+            exit_reason,
+            symbol=symbol,
+            entry_ctx=entry_ctx,
+            pos_meta={**prev_pos, "exit_price": exit_px},
+        )
         logger.warning(f"EXTERNAL LIVE EXIT RECONCILED: {symbol} qty={prev_qty} @ ₹{exit_px:.2f} | PnL=₹{ext_pnl:+.2f}")
 
     async def _sync_live_positions_from_broker(self, force: bool = False) -> Dict[str, Any]:
@@ -2528,7 +2564,12 @@ class RiskManager:
                         f"Situational cooldown buffer={int(self.post_trade_cooldown_seconds)}s ({self.cooldown_source})."
                     )
                     await self._record_closed_episode(
-                        raw_action, trade_pnl, reason, symbol=symbol, entry_ctx=closed_entry_ctx
+                        raw_action,
+                        trade_pnl,
+                        reason,
+                        symbol=symbol,
+                        entry_ctx=closed_entry_ctx,
+                        pos_meta={**(pos_src or {}), "exit_price": fill_price} if isinstance(pos_src, dict) else {"exit_price": fill_price},
                     )
                 else:
                     logger.info(f"Partial Scale-Out Executed ({qty} {symbol}, PnL: ₹{trade_pnl:+.2f}); trailing runner.")
@@ -2896,9 +2937,75 @@ class RiskManager:
             )
         )
 
-        if is_put and bool(st.get("late_put_chase")) and not validated_orb_llm_ok and not squeeze_unwind_ok and not squeeze_orb_late_ok:
+        rsi_chk = float(st.get("rsi14_5m") if st.get("rsi14_5m") is not None else 50.0)
+        adx_chk_pb = float(st.get("adx14_5m") or 0.0) if st.get("adx14_5m") is not None else 0.0
+        curl_chk = str(st.get("pullback_curl_signal") or "").upper()
+        pullback_curl_chase_ok = False
+        if (
+            setup_tag_raw == "TREND_PULLBACK_TO_VALUE"
+            and dist_e9_atr_chk is not None
+            and adx_chk_pb >= 26.0
+            and (
+                (
+                    is_call
+                    and orb_state == "ABOVE_ORB_HIGH"
+                    and curl_chk == "BULLISH_PULLBACK_CURL"
+                    and -0.45 <= float(dist_e9_atr_chk) <= (0.92 if is_bn else 1.32)
+                    and rsi_chk < 78.0
+                    and mom_5m_signed >= 12.0 * idx_scale_v
+                    and mom_15m_signed >= 18.0 * idx_scale_v
+                    and (not has_cvd or dcvd >= 1800)
+                )
+                or (
+                    is_put
+                    and orb_state == "BELOW_ORB_LOW"
+                    and curl_chk == "BEARISH_PULLBACK_CURL"
+                    and -(0.92 if is_bn else 1.32) <= float(dist_e9_atr_chk) <= 0.45
+                    and rsi_chk > 22.0
+                    and mom_5m_signed <= -12.0 * idx_scale_v
+                    and mom_15m_signed <= -18.0 * idx_scale_v
+                    and (not has_cvd or dcvd <= -1800)
+                )
+            )
+        ):
+            spot_pb = (
+                float(decision.get("_spot_px") or 0.0)
+                or float((decision.get("_short_term") or {}).get("spot") or 0.0)
+                or float((((state_doc or {}).get("indices") or {}).get("BANKNIFTY" if is_bn else "NIFTY50") or {}).get("ltp") or 0.0)
+            )
+            sr_ctx_pb = {
+                "prev_ohlc": decision.get("_prev_ohlc") or (state_doc or {}).get("prev_ohlc") or {},
+                "multi_day_memory": decision.get("_multi_day_memory") or (state_doc or {}).get("multi_day_memory") or {},
+                "session_context": decision.get("_session_ctx") or (state_doc or {}).get("session_context") or {},
+                "market_date": (state_doc or {}).get("market_date"),
+            }
+            if spot_pb > 0 and (sr_ctx_pb["prev_ohlc"] or sr_ctx_pb["multi_day_memory"]):
+                sr_lvls_pb = extract_structural_sr_levels(
+                    sr_ctx_pb,
+                    index_key="BANKNIFTY" if is_bn else "NIFTY50",
+                    day_high=float(st.get("day_high") or 0.0),
+                    day_low=float(st.get("day_low") or 0.0),
+                    spot=spot_pb,
+                    short_term=st,
+                )
+                pullback_curl_chase_ok = (
+                    evaluate_structural_sr_runway(
+                        raw_action,
+                        spot=spot_pb,
+                        atr_5m=atr_st_chk,
+                        idx_scale=idx_scale_v,
+                        sr_levels=sr_lvls_pb,
+                        prev_5m_close=st.get("prev_5m_close"),
+                        allow_intraday_breakout=can_break_intraday_swing(raw_action, adx_chk_pb, mom_15m_signed, str((qi_opt or {}).get("gamma_regime") or "").upper(), idx_scale_v),
+                    )
+                    is None
+                )
+            else:
+                pullback_curl_chase_ok = True
+
+        if is_put and bool(st.get("late_put_chase")) and not validated_orb_llm_ok and not squeeze_unwind_ok and not squeeze_orb_late_ok and not pullback_curl_chase_ok:
             return "ANTI_LATE_CHASE:PUT_AT_EXHAUSTION"
-        if is_call and bool(st.get("late_call_chase")) and not validated_orb_llm_ok and not squeeze_unwind_ok and not squeeze_orb_late_ok:
+        if is_call and bool(st.get("late_call_chase")) and not validated_orb_llm_ok and not squeeze_unwind_ok and not squeeze_orb_late_ok and not pullback_curl_chase_ok:
             return "ANTI_LATE_CHASE:CALL_AT_EXHAUSTION"
         mean_rev_fade_ok = self.is_verified_mean_reversion_fade(
             is_call=is_call,
@@ -3286,6 +3393,7 @@ class RiskManager:
             squeeze_unwind_ok=squeeze_unwind_ok,
             mean_rev_fade_ok=mean_rev_fade_ok,
             idx_scale_v=idx_scale_v,
+            pullback_curl_chase_ok=pullback_curl_chase_ok,
         )
 
     @staticmethod
@@ -3487,11 +3595,16 @@ class RiskManager:
                 if state_dict
                 else None
             )
+            setup_v = str(decision.get("setup") or "")
+            idx_k = "BANKNIFTY" if "BANKNIFTY" in str(symbol or "").upper() else "NIFTY50"
+            entry_spot = float(((state_dict.get("indices") or {}).get(idx_k) or {}).get("ltp") or 0.0) if state_dict else 0.0
             return {
                 "entry_vector": vec,
                 "entry_action": str(raw_action or ""),
-                "setup_tag": str(decision.get("setup") or ""),
+                "setup_tag": setup_v,
                 "symbol": str(symbol or ""),
+                "regime_cluster": QuantEpisodicMemoryRAG.compute_regime_cluster(state_dict, setup_tag=setup_v, trade_dir=raw_action),
+                "entry_spot": entry_spot,
                 "entry_time": time.time(),
             }
         except Exception as e:
@@ -3505,21 +3618,34 @@ class RiskManager:
         lesson: str,
         symbol: str = "",
         entry_ctx: Optional[Dict[str, Any]] = None,
+        pos_meta: Optional[Dict[str, Any]] = None,
     ):
-        """Records completed trade outcomes into Quant RAG SQLite vector memory using true ENTRY vector."""
+        """Records completed trade outcomes into Quant RAG SQLite vector memory using true ENTRY vector & MFE/MAE."""
         try:
             from strategy_engine.episodic_memory import QuantEpisodicMemoryRAG
 
             state_dict = await redis_db.get_json("FULL_MARKET_STATE") or {}
             ctx = entry_ctx or {}
+            pm = pos_meta or {}
             entry_vec = ctx.get("entry_vector")
-            setup_tag = str(ctx.get("setup_tag") or "")
+            setup_tag = str(ctx.get("setup_tag") or pm.get("setup") or "")
             entry_action = str(ctx.get("entry_action") or action)
             hold_secs = (
                 max(0.0, time.time() - float(ctx["entry_time"]))
                 if ctx.get("entry_time")
                 else 0.0
             )
+            avg_p = float(pm.get("avg_price") or pm.get("entry_price") or 0.0)
+            exit_p = float(pm.get("exit_price") or pm.get("current_ltp") or 0.0)
+            hi_p = float(pm.get("highest_price") or avg_p or 0.0)
+            lo_p = float(pm.get("lowest_price") or avg_p or 0.0)
+            mfe_pts = round(max(0.0, hi_p - avg_p), 2) if avg_p > 0 else 0.0
+            mae_pts = round(max(0.0, avg_p - lo_p), 2) if (avg_p > 0 and lo_p > 0) else 0.0
+            idx_k = "BANKNIFTY" if "BANKNIFTY" in str(symbol or "").upper() else "NIFTY50"
+            entry_spot = float(ctx.get("entry_spot") or pm.get("entry_spot") or 0.0)
+            exit_spot = float(((state_dict.get("indices") or {}).get(idx_k) or {}).get("ltp") or 0.0) if state_dict else 0.0
+            regime_cluster = str(ctx.get("regime_cluster") or "")
+
             if state_dict or entry_vec:
                 QuantEpisodicMemoryRAG().record_episode_outcome(
                     state_dict,
@@ -3530,6 +3656,13 @@ class RiskManager:
                     entry_vector=entry_vec,
                     setup_tag=setup_tag,
                     hold_seconds=hold_secs,
+                    entry_price=avg_p,
+                    exit_price=exit_p,
+                    mfe_pts=mfe_pts,
+                    mae_pts=mae_pts,
+                    entry_spot=entry_spot,
+                    exit_spot=exit_spot,
+                    regime_cluster=regime_cluster,
                 )
         except Exception as e:
             logger.debug(f"Could not record closed episode: {e}")

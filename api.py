@@ -1048,7 +1048,7 @@ async def trigger_eod_snapshot(_auth: None = Depends(_require_api_auth)):
     try:
         from data_ingestion.eod_summarizer import EODSummarizer
         summarizer = EODSummarizer()
-        result = await summarizer.generate_and_save_eod_snapshot()
+        result = await summarizer.generate_and_save_eod_snapshot(llm_client=getattr(ai_brain, "llm_client", None))
         return {"status": "success", "result": result}
     except Exception as e:
         logger.error(f"Failed to trigger EOD snapshot: {e}")

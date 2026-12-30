@@ -458,7 +458,10 @@ class StrategyBrain:
         )
         if has_open_positions:
             return breakout_hot, 10.0
-        return breakout_hot, (12.0 if breakout_hot else 45.0)
+        if alpha_action in ("ENTER_CALL", "ENTER_PUT"):
+            return True, 12.0
+        # Preserve free-tier TokenRouter RPM when flat in NO_EDGE_WAIT; Fast-Track still fires immediately on ENTER_*.
+        return breakout_hot, (30.0 if breakout_hot else 55.0)
 
     async def _stamp_closed_llm_ts(self, now_ts: float) -> None:
         """Records off-hours LLM timestamp in memory & Redis so 1-hour spacing survives restarts."""
@@ -665,7 +668,7 @@ class StrategyBrain:
                             try:
                                 from data_ingestion.eod_summarizer import EODSummarizer
 
-                                await EODSummarizer().generate_and_save_eod_snapshot()
+                                await EODSummarizer().generate_and_save_eod_snapshot(llm_client=self.llm_client)
                                 await redis_db.redis.set(eod_key, "1", ex=86400)
                             except Exception as eod_err:
                                 logger.debug(f"Auto EOD snapshot skipped: {eod_err}")
@@ -721,7 +724,7 @@ class StrategyBrain:
                         logger.debug(f"Market closed ({cur_session_name}). Skipping LLM call (next 1h briefing in ~{next_mins}m).")
                 else:
                     breakout_hot, eval_interval = self.compute_live_eval_timing(state_dict, has_open_positions)
-                    just_ignited = (not self._was_breakout_hot) and breakout_hot and time_since_last_call >= 3.0
+                    just_ignited = (not self._was_breakout_hot) and breakout_hot and time_since_last_call >= 10.0
                     self._was_breakout_hot = breakout_hot
 
                     # Deterministic QuantAlpha entries: validated playbooks execute directly only with ORB_AUTO_EXECUTE; the opt-in A++ fast-track
@@ -769,6 +772,7 @@ class StrategyBrain:
                         )
                         if should_call_llm:
                             self.last_llm_call = time.time()
+                            self._last_fasttrack_ts = time.time()
                     elif decision_stale or time_since_last_call >= eval_interval or just_ignited:
                         should_call_llm = True
                         self.last_state_hash = state_hash

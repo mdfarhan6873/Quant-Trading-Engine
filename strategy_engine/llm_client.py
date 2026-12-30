@@ -278,41 +278,13 @@ class LLMClient:
     def _monotonic() -> float:
         return time.monotonic()
 
-    async def get_decision(
+    async def _fetch_raw_cloud_decisions(
         self,
         system_prompt: str,
-        market_state_json: str,
-        previous_decision_json: Optional[str] = None,
-        session_ctx: Optional[Dict[str, Any]] = None,
-        server_factor_audit: Optional[Dict[str, Any]] = None,
-        has_open_position: Optional[bool] = None,
-        position_age_seconds: Optional[float] = None,
-        max_total_wait_s: Optional[float] = 52.0,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Queries all configured cloud LLM providers concurrently (with local Ollama fallback).
-        Enforces Contract 1 audit checks, deterministic multi-brain consensus, and a bounded
-        wall-clock cascade budget so multi-model timeouts never execute stale market snapshots.
-        """
-        deadline_ts = (
-            (self._monotonic() + float(max_total_wait_s))
-            if (max_total_wait_s is not None and float(max_total_wait_s) > 0)
-            else None
-        )
-        # Support both pre-formatted Tripartite JSON and legacy callers passing state + previous_decision_json
-        if '"part_b_current_market_state"' in market_state_json:
-            user_content = market_state_json
-        elif previous_decision_json:
-            user_content = (
-                "=== IMMUTABLE PREVIOUS DECISION RECORD ===\n"
-                f"{previous_decision_json}\n"
-                "==========================================\n\n"
-                "=== LIVE MARKET STATE MATRIX ===\n"
-                f"{market_state_json}"
-            )
-        else:
-            user_content = market_state_json
-
+        user_content: str,
+        deadline_ts: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Runs the configured TokenRouter/cloud -> FreeModel -> Ollama failover cascade and returns parsed raw JSON dicts."""
         tasks: List[tuple[str, Any]] = []
         if (self.tokenrouter_keys or self.tokenrouter_key) and not self._is_provider_cooling("tokenrouter"):
             tasks.append(("tokenrouter", self._call_tokenrouter(system_prompt, user_content, deadline_ts=deadline_ts)))
@@ -373,11 +345,9 @@ class LLMClient:
                     res["provider"] = name
                     valid_decisions.append(res)
 
-        # If primary TokenRouter succeeded, keep FreeModel in silent STANDBY_BACKUP to preserve its token budget
         if valid_decisions and self.freemodel_key and self.provider_status["freemodel"].get("status") == "OK":
             self.provider_status["freemodel"].update({"status": "STANDBY_BACKUP", "last_error": None})
 
-        # Tier-2 Backup Failover (FreeModel): activate ONLY when ALL primary cloud providers/TokenRouter keys failed or are cooling down
         if not valid_decisions and self.freemodel_key and not self._is_provider_cooling("freemodel"):
             rem_budget = (deadline_ts - self._monotonic()) if deadline_ts is not None else None
             if rem_budget is not None and rem_budget < 12.0:
@@ -393,13 +363,66 @@ class LLMClient:
                     fm_res["provider"] = "freemodel"
                     valid_decisions.append(fm_res)
 
-        # Tier-3 Backup: Local Ollama ONLY if no cloud or FreeModel backup returned a valid decision
         if not valid_decisions and self.ollama_base_url:
             ollama_res = await self._call_ollama(system_prompt, user_content)
             if isinstance(ollama_res, dict):
                 ollama_res["provider"] = "ollama"
                 valid_decisions.append(ollama_res)
 
+        return valid_decisions
+
+    async def generate_structured_json(
+        self,
+        system_prompt: str,
+        user_content: str,
+        max_total_wait_s: Optional[float] = 40.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Runs multi-provider LLM failover for offline EOD post-mortem synthesis without Contract-1 trade enforcement."""
+        deadline_ts = (
+            (self._monotonic() + float(max_total_wait_s))
+            if (max_total_wait_s is not None and float(max_total_wait_s) > 0)
+            else None
+        )
+        raw_list = await self._fetch_raw_cloud_decisions(system_prompt, user_content, deadline_ts=deadline_ts)
+        await self.publish_status()
+        return raw_list[0] if raw_list else None
+
+    async def get_decision(
+        self,
+        system_prompt: str,
+        market_state_json: str,
+        previous_decision_json: Optional[str] = None,
+        session_ctx: Optional[Dict[str, Any]] = None,
+        server_factor_audit: Optional[Dict[str, Any]] = None,
+        has_open_position: Optional[bool] = None,
+        position_age_seconds: Optional[float] = None,
+        max_total_wait_s: Optional[float] = 52.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Queries all configured cloud LLM providers concurrently (with local Ollama fallback).
+        Enforces Contract 1 audit checks, deterministic multi-brain consensus, and a bounded
+        wall-clock cascade budget so multi-model timeouts never execute stale market snapshots.
+        """
+        deadline_ts = (
+            (self._monotonic() + float(max_total_wait_s))
+            if (max_total_wait_s is not None and float(max_total_wait_s) > 0)
+            else None
+        )
+        # Support both pre-formatted Tripartite JSON and legacy callers passing state + previous_decision_json
+        if '"part_b_current_market_state"' in market_state_json:
+            user_content = market_state_json
+        elif previous_decision_json:
+            user_content = (
+                "=== IMMUTABLE PREVIOUS DECISION RECORD ===\n"
+                f"{previous_decision_json}\n"
+                "==========================================\n\n"
+                "=== LIVE MARKET STATE MATRIX ===\n"
+                f"{market_state_json}"
+            )
+        else:
+            user_content = market_state_json
+
+        valid_decisions = await self._fetch_raw_cloud_decisions(system_prompt, user_content, deadline_ts=deadline_ts)
         await self.publish_status()
 
         if not valid_decisions:
@@ -921,7 +944,11 @@ class LLMClient:
                     budget_exhausted = True
                     break
                 attempts_made += 1
-                req_timeout = min(28.0, max(8.0, rem_budget))
+                has_next_tr = (m_idx < len(active_models) - 1) or (s_pos < len(candidate_slots) - 1)
+                if has_next_tr and rem_budget >= 25.0:
+                    req_timeout = min(20.0, max(8.0, rem_budget - 12.5))
+                else:
+                    req_timeout = min(28.0, max(8.0, rem_budget))
                 api_key = keys[slot_idx]
                 self.provider_status["tokenrouter"]["model"] = model_name
                 self.provider_status["tokenrouter"]["active_key_slot"] = f"{slot_idx + 1}/{n_keys}"
@@ -1064,7 +1091,12 @@ class LLMClient:
                     f"FREEMODEL failover cascade budget exhausted ({rem_budget:.1f}s remaining < 12.0s); halting remaining models this cycle."
                 )
                 break
-            req_timeout = min(42.0, max(10.0, rem_budget))
+            # When backup models remain and budget >= 25s (e.g. 28s-30s Fast-Track), cap first hung attempt
+            # so >= 12.0s remains to fail over to grok-4.5 / deepseek flash within the same cycle.
+            if (idx < len(active_models) - 1) and rem_budget >= 25.0:
+                req_timeout = min(22.0, max(10.0, rem_budget - 12.5))
+            else:
+                req_timeout = min(42.0, max(10.0, rem_budget))
             self.provider_status["freemodel"]["model"] = model_name
             res = await self._call_openai_compatible(
                 "freemodel",

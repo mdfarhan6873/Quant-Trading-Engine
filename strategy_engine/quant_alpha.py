@@ -349,6 +349,8 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     rsi_div = str(st.get("rsi_divergence") or "NONE").upper()
     mkt_struct = str(st.get("market_structure") or "COMPRESSION").upper()
     orb_state = str(st.get("orb_state") or "INSUFFICIENT_BARS").upper()
+    orb_high = float(st.get("orb_high") or 0.0)
+    orb_low = float(st.get("orb_low") or 0.0)
     gap_type = str(st.get("gap_type") or "BALANCED_OPEN").upper()
     drop_30m = float(st.get("drop_from_30m_high_pts") or 0.0)
     bounce_30m = float(st.get("bounce_from_30m_low_pts") or 0.0)
@@ -844,11 +846,30 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     not_chasing_call = (abs(mom5) < 48.0 * sc) and (dist_ema9_atr <= 1.70) and (not late_call_chase)
     not_chasing_put = (abs(mom5) < 48.0 * sc) and (dist_ema9_atr >= -1.70) and (not late_put_chase)
 
-    # Avoid buying CALL directly into an active Bearish SMT/RSI/L2-Absorption double-top trap!
+    # Avoid buying CALL/PUT directly into an active SMT/L2/VAH-VAL or confirmed RSI reversal trap;
+    # stale RSI-only divergence during an un-decelerated impulse breakout (zero candle/decel/OC reversal) is not a reversal trap.
+    rsi_bear_trap_ok = rsi_div == "BEARISH_DIV" and (
+        mom5 < 18.0 * sc
+        or mom15 < 25.0 * sc
+        or exhaustion_ratio < 0.65
+        or bear_candle_rev
+        or bear_decel_rev
+        or bear_oc_rev
+        or prem_exhaust == "CALL_EXHAUSTION_TOP"
+    )
+    rsi_bull_trap_ok = rsi_div == "BULLISH_DIV" and (
+        mom5 > -18.0 * sc
+        or mom15 > -25.0 * sc
+        or exhaustion_ratio < 0.65
+        or bull_candle_rev
+        or bull_decel_rev
+        or bull_oc_rev
+        or prem_exhaust == "PUT_EXHAUSTION_BOTTOM"
+    )
     top_trap_active = (
         (
             smt_div == "BEARISH_SMT_DIVERGENCE"
-            or rsi_div == "BEARISH_DIV"
+            or rsi_bear_trap_ok
             or (l2_abs_sig == "BEARISH_ABSORPTION" and l2_abs_str >= 70)
             or va_state == "VAH_REJECTION"
         )
@@ -859,7 +880,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     bottom_trap_active = (
         (
             smt_div == "BULLISH_SMT_DIVERGENCE"
-            or rsi_div == "BULLISH_DIV"
+            or rsi_bull_trap_ok
             or (l2_abs_sig == "BULLISH_ABSORPTION" and l2_abs_str >= 70)
             or va_state == "VAL_REJECTION"
         )
@@ -936,7 +957,78 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
     avoid_0dte_long = bool(getattr(settings, "AVOID_0DTE_LONG_ENTRIES", True))
     dte_trend_ok = (not avoid_0dte_long) or (not has_explicit_dte) or (dte_nifty >= 0.7)
     extreme_momentum_override = abs(mom15) >= 38.0 * sc and abs(micro_score) >= 75.0
-    vix_trend_ok = (not has_live_vix) or (vix_min_long <= vix_ltp <= vix_max_long) or extreme_momentum_override
+    strong_orb_adx_override = (
+        not in_initial_balance
+        and orb_state in ("ABOVE_ORB_HIGH", "BELOW_ORB_LOW")
+        and adx_f >= 30.0
+        and abs(micro_score) >= 75.0
+        and abs(mom5) >= 15.0 * sc
+        and abs(mom15) >= 18.0 * sc
+    )
+    vix_trend_ok = (not has_live_vix) or (vix_min_long <= vix_ltp <= vix_max_long) or extreme_momentum_override or strong_orb_adx_override
+    fresh_wide_orb_call = (
+        or_width_pts >= 120.0 * sc
+        and orb_state == "ABOVE_ORB_HIGH"
+        and orb_high > 0.0
+        and 0.0 < (spot - orb_high) <= 45.0 * sc
+        and adx_f >= 24.0
+        and abs(dist_ema9_atr) <= 1.85
+    )
+    fresh_wide_orb_put = (
+        or_width_pts >= 120.0 * sc
+        and orb_state == "BELOW_ORB_LOW"
+        and orb_low > 0.0
+        and 0.0 < (orb_low - spot) <= 45.0 * sc
+        and adx_f >= 24.0
+        and abs(dist_ema9_atr) <= 1.85
+    )
+    sr_levels_pre = extract_structural_sr_levels(
+        state_dict,
+        index_key,
+        day_high=float(st.get("day_high") or idx_doc.get("high") or 0.0),
+        day_low=float(st.get("day_low") or idx_doc.get("low") or 0.0),
+        spot=spot,
+        short_term=st,
+    )
+    prev_5m_c_pre = st.get("prev_5m_close")
+    pullback_curl_ok_call = (
+        orb_state == "ABOVE_ORB_HIGH"
+        and pullback_curl == "BULLISH_PULLBACK_CURL"
+        and (-0.45 <= dist_ema9_atr <= (0.92 if is_bn else 1.32))
+        and adx_f >= 26.0
+        and rsi_f < 78.0
+        and mom5 >= 12.0 * sc
+        and mom15 >= 18.0 * sc
+        and evaluate_structural_sr_runway(
+            "ENTER_CALL",
+            spot=spot,
+            atr_5m=atr_5m,
+            idx_scale=sc,
+            sr_levels=sr_levels_pre,
+            prev_5m_close=prev_5m_c_pre,
+            allow_intraday_breakout=can_break_intraday_swing("ENTER_CALL", adx_val, mom15, gamma_reg, sc),
+        )
+        is None
+    )
+    pullback_curl_ok_put = (
+        orb_state == "BELOW_ORB_LOW"
+        and pullback_curl == "BEARISH_PULLBACK_CURL"
+        and (-(0.92 if is_bn else 1.32) <= dist_ema9_atr <= 0.45)
+        and adx_f >= 26.0
+        and rsi_f > 22.0
+        and mom5 <= -12.0 * sc
+        and mom15 <= -18.0 * sc
+        and evaluate_structural_sr_runway(
+            "ENTER_PUT",
+            spot=spot,
+            atr_5m=atr_5m,
+            idx_scale=sc,
+            sr_levels=sr_levels_pre,
+            prev_5m_close=prev_5m_c_pre,
+            allow_intraday_breakout=can_break_intraday_swing("ENTER_PUT", adx_val, mom15, gamma_reg, sc),
+        )
+        is None
+    )
 
     # Anti-countertrend lock: during active trend above/below VWAP + EMA21, only trigger Failed Auction reversals
     # with overwhelming structural failure (score >= 86) or when VWAP/VAH failure is explicit
@@ -1019,7 +1111,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         if (
             oi_unwind == "CALL_WRITERS_UNWINDING"
             and (orb_state == "ABOVE_ORB_HIGH" or dist_vwap >= 18.0 * sc)
-            and (gamma_reg == "SHORT_GAMMA_ACCELERATOR" or dist_vwap <= 115.0 * sc)
+            and (gamma_reg == "SHORT_GAMMA_ACCELERATOR" or dist_vwap <= (185.0 if fresh_wide_orb_call else 115.0) * sc)
             and (-1.20 <= dist_ema9_atr <= 1.65)
             and (dist_ema9_atr <= 1.35 or mom5 >= 18.0 * sc)
             and 9.0 * sc <= mom5 < 52.0 * sc
@@ -1040,7 +1132,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
         elif (
             oi_unwind == "PUT_WRITERS_UNWINDING"
             and (orb_state == "BELOW_ORB_LOW" or dist_vwap <= -18.0 * sc)
-            and (gamma_reg == "SHORT_GAMMA_ACCELERATOR" or dist_vwap >= -115.0 * sc)
+            and (gamma_reg == "SHORT_GAMMA_ACCELERATOR" or dist_vwap >= -(185.0 if fresh_wide_orb_put else 115.0) * sc)
             and (-1.65 <= dist_ema9_atr <= 1.20)
             and (dist_ema9_atr >= -1.35 or mom5 <= -18.0 * sc)
             and -52.0 * sc < mom5 <= -9.0 * sc
@@ -1082,7 +1174,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (adx_f >= 16.5 or mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH"))
             and bull_flow_ok
             and (rsi_f < 84.0 or dist_ema9_atr <= 1.05)
-            and not_chasing_call
+            and (not_chasing_call or pullback_curl_ok_call)
             and not top_trap_active
             and seller_trap != "HIGH_CALL_WRITER_CAP"
         ):
@@ -1111,7 +1203,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and (adx_f >= 16.5 or mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH"))
             and bear_flow_ok
             and (rsi_f > 16.0 or dist_ema9_atr >= -1.05)
-            and not_chasing_put
+            and (not_chasing_put or pullback_curl_ok_put)
             and not bottom_trap_active
             and seller_trap != "HIGH_PUT_WRITER_FLOOR"
         ):
@@ -1191,7 +1283,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and micro_alignment_pct >= 78.0
             and micro_score >= 54.0
             and ema_cross == "BULLISH" and mkt_struct in ("HH_HL_UPTREND", "BULLISH_CHOCH")
-            and 10.0 * sc <= dist_vwap <= (125.0 * sc if (brk_ovr == "CALL_BREAKOUT_ADX_WAIVED" or (not late_call_chase and dist_ema9_atr <= 1.65)) else 70.0 * sc)
+            and 10.0 * sc <= dist_vwap <= ((185.0 if fresh_wide_orb_call else 125.0) if (brk_ovr == "CALL_BREAKOUT_ADX_WAIVED" or fresh_wide_orb_call or (not late_call_chase and dist_ema9_atr <= 1.65)) else 70.0) * sc
             and ema9 is not None and ema9_dist_f >= 3.0 * sc
             and 10.0 * sc <= mom5 < 42.0 * sc
             and mom15 >= 22.0 * sc
@@ -1217,7 +1309,7 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             and micro_alignment_pct >= 78.0
             and micro_score <= -54.0
             and ema_cross == "BEARISH" and mkt_struct in ("LH_LL_DOWNTREND", "BEARISH_CHOCH")
-            and -(125.0 * sc if (brk_ovr == "PUT_BREAKOUT_ADX_WAIVED" or (not late_put_chase and dist_ema9_atr >= -1.65)) else 70.0 * sc) <= dist_vwap <= -10.0 * sc
+            and -((185.0 if fresh_wide_orb_put else 125.0) if (brk_ovr == "PUT_BREAKOUT_ADX_WAIVED" or fresh_wide_orb_put or (not late_put_chase and dist_ema9_atr >= -1.65)) else 70.0) * sc <= dist_vwap <= -10.0 * sc
             and ema9 is not None and ema9_dist_f <= -3.0 * sc
             and -42.0 * sc < mom5 <= -10.0 * sc
             and mom15 <= -22.0 * sc
@@ -1261,6 +1353,17 @@ def evaluate_quant_alpha(state_dict: Dict[str, Any], index_key: str = "NIFTY50")
             if gamma_reg == "SHORT_GAMMA_ACCELERATOR" and not is_reversal_play:
                 sig_conf = min(97, sig_conf + 1)
                 evidence.append("SHORT_GAMMA_ACCEL")
+
+        # Bounded Empirical Bandit Calibration (strictly N>=8 in state._cluster_bandit_map; -4..+3 pts)
+        if not is_bn and rec_action in ("ENTER_CALL", "ENTER_PUT") and sig_conf > 0:
+            bmap = state_dict.get("_cluster_bandit_map")
+            if isinstance(bmap, dict) and bmap:
+                from strategy_engine.episodic_memory import QuantEpisodicMemoryRAG
+
+                b_adj, b_tag = QuantEpisodicMemoryRAG.adjust_from_bandit_map(state_dict, playbook, rec_action, bmap)
+                if b_adj != 0 and b_tag:
+                    sig_conf = max(85, min(97, sig_conf + b_adj))
+                    evidence.append(b_tag)
 
         # Apply VIX, IV-Crush, Volatility-Drag & Gamma-Wall Runway safety filters
         min_wall_runway = max(18.0, atr_5m * 0.85)

@@ -664,6 +664,8 @@ class PrimaryDataNode:
                 if index_ff:
                     ltpc = index_ff.get("ltpc", {})
                     ltp = self._num(ltpc.get("ltp"), 0.0)
+                    if ltp <= 0.0:
+                        continue
                     prev_close = self._num(ltpc.get("cp"), 0.0)
                     ohlc_list = index_ff.get("marketOHLC", {}).get("ohlc", [])
                     daily_ohlc = next((o for o in ohlc_list if o.get("interval") == "1d"), ohlc_list[0] if ohlc_list else {})
@@ -693,6 +695,8 @@ class PrimaryDataNode:
                 elif market_ff:
                     ltpc = market_ff.get("ltpc", {})
                     ltp = self._num(ltpc.get("ltp"), 0.0)
+                    if ltp <= 0.0:
+                        continue
                     prev_close = self._num(ltpc.get("cp"), 0.0)
                     vol = int(self._num(market_ff.get("vtt"), 0))
                     oi = int(self._num(market_ff.get("oi"), 0))
@@ -759,7 +763,17 @@ class PrimaryDataNode:
                         "ask": best_ask,
                         "bid_ask_spread": spread,
                         "bid_ask": {"depth": norm_depth},
-                        "expiry_date": self.token_manager.option_expiries.get(internal_symbol, "") if internal_symbol.startswith("OPT:") else "",
+                        "expiry_date": (
+                            self.token_manager.option_expiries.get(internal_symbol, "")
+                            if internal_symbol.startswith("OPT:")
+                            else (
+                                self.token_manager.fut_expiries.get(
+                                    "NIFTY" if internal_symbol == "FUT:NIFTY:CURR" else "BANKNIFTY", ""
+                                )
+                                if internal_symbol.startswith("FUT:")
+                                else ""
+                            )
+                        ),
                         "oi_unit": "shares",
                         "source": "upstox_ws",
                         "timestamp": now_ts,
@@ -783,6 +797,8 @@ class PrimaryDataNode:
                         await redis_db.set_json(f"GREEKS:{internal_symbol}", g_payload)
                 else:
                     ltp = self._num(ltpc_only.get("ltp"), 0.0)
+                    if ltp <= 0.0:
+                        continue
                     prev_close = self._num(ltpc_only.get("cp"), 0.0)
                     standardized_tick = {
                         "symbol": internal_symbol,

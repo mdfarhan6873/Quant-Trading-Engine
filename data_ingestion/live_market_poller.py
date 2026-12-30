@@ -687,26 +687,27 @@ class LiveMarketPoller:
                     turnover = float(front.get("totalTurnover", 0.0) or 0.0)
                     vwap = round(turnover / (contracts * lot_sz), 2) if (contracts > 0 and turnover > 0) else 0.0
                     ltp = float(front.get("lastPrice", 0.0) or 0.0)
-                    prev_close = float(front.get("prevClose", ltp) or ltp)
-                    result["futures"] = {
-                        "symbol": f"FUT:{index_name}:CURR",
-                        "ltp": round(ltp, 2),
-                        "close": round(prev_close, 2),
-                        "open": round(float(front.get("openPrice", ltp) or ltp), 2),
-                        "high": round(float(front.get("highPrice", ltp) or ltp), 2),
-                        "low": round(float(front.get("lowPrice", ltp) or ltp), 2),
-                        "change": round(float(front.get("change", ltp - prev_close) or 0.0), 2),
-                        "pct_change": round(float(front.get("pchange", 0.0) or 0.0), 2),
-                        "volume": contracts * lot_sz,
-                        "contracts": contracts,
-                        "oi": int(float(front.get("openInterest", 0) or 0)) * lot_sz,
-                        "delta_oi": int(float(front.get("changeinOpenInterest", 0) or 0)) * lot_sz,
-                        "vwap": vwap if vwap > 0 else round(ltp, 2),
-                        "expiry_date": front.get("expiryDate", ""),
-                        "bid_ask": {"depth": []},
-                        "source": "nse_official",
-                        "timestamp": time.time(),
-                    }
+                    if ltp > 0.0:
+                        prev_close = float(front.get("prevClose", ltp) or ltp)
+                        result["futures"] = {
+                            "symbol": f"FUT:{index_name}:CURR",
+                            "ltp": round(ltp, 2),
+                            "close": round(prev_close, 2),
+                            "open": round(float(front.get("openPrice", ltp) or ltp), 2),
+                            "high": round(float(front.get("highPrice", ltp) or ltp), 2),
+                            "low": round(float(front.get("lowPrice", ltp) or ltp), 2),
+                            "change": round(float(front.get("change", ltp - prev_close) or 0.0), 2),
+                            "pct_change": round(float(front.get("pchange", 0.0) or 0.0), 2),
+                            "volume": contracts * lot_sz,
+                            "contracts": contracts,
+                            "oi": int(float(front.get("openInterest", 0) or 0)) * lot_sz,
+                            "delta_oi": int(float(front.get("changeinOpenInterest", 0) or 0)) * lot_sz,
+                            "vwap": vwap if vwap > 0 else round(ltp, 2),
+                            "expiry_date": front.get("expiryDate", ""),
+                            "bid_ask": {"depth": []},
+                            "source": "nse_official",
+                            "timestamp": time.time(),
+                        }
 
             # 2. Fetch Nearest Active Expiry from contract-info & Option Chain V3 (never cache expired dates!)
             cached_exp = self._expiry_cache.get(index_name, "")
