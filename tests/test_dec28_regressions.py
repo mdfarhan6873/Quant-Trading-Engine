@@ -240,6 +240,8 @@ class TestDec28Regressions(unittest.IsolatedAsyncioTestCase):
         lc.freemodel_key = "fm-key"
         lc.freemodel_model = "grok-4.7"
         lc.freemodel_fallback_models = ["grok-4.5", "deepseek-v4.1-flash-1017", "kimi-k3", "glm-5.3-flash"]
+        lc.xkiro_key = ""
+        lc.opencode_key = ""
         lc.ollama_base_url = ""
 
         tried_models = []
@@ -270,6 +272,8 @@ class TestDec28Regressions(unittest.IsolatedAsyncioTestCase):
         lc2.freemodel_key = "fm-key"
         lc2.freemodel_model = "grok-4.7"
         lc2.freemodel_fallback_models = ["grok-4.5"]
+        lc2.xkiro_key = ""
+        lc2.opencode_key = ""
         lc2.ollama_base_url = ""
         lc2.publish_status = AsyncMock()
 

@@ -768,7 +768,7 @@ class EODSummarizer:
                     "trades": compact_trades,
                     "missed_moves": [{"time": m["time_hhmm"], "dir": m["direction"], "pts": m["move_pts"], "why": m["block_reason"]} for m in missed_opps],
                 }, separators=(",", ":"))
-                llm_res = await asyncio.wait_for(llm_client.generate_structured_json(sys_p, user_p, max_total_wait_s=35.0), timeout=38.0)
+                llm_res = await asyncio.wait_for(llm_client.generate_structured_json(sys_p, user_p, max_total_wait_s=45.0), timeout=48.0)
                 if isinstance(llm_res, dict):
                     daily_lesson = str(llm_res.get("daily_session_lesson") or "").strip()
                     allowed_cats = {"WIN_CLEAN", "PROCESS_MISTAKE", "GOOD_ENTRY_MARKET_FLIP", "EXIT_TIMING_LEAK"}

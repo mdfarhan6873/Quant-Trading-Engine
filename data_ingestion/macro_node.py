@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from urllib.parse import quote
 import feedparser
 import httpx
 from bs4 import BeautifulSoup
@@ -23,6 +24,11 @@ class MacroDataNode:
         self._last_fii_fetch_ts = 0.0
         self._cached_fii_dii: dict = {}
         self._upstox_gift_unsupported_until: float = 0.0
+        self._yf_cooldown_until: dict[str, float] = {}
+        self._yf_logged_fallback: set[str] = set()
+        self._av_cache: dict[str, float] = {}
+        self._av_cache_ts: float = 0.0
+        self._av_cooldown_until: float = 0.0
 
         self.tickers = {
             "DXY": "DX-Y.NYB",
@@ -33,48 +39,159 @@ class MacroDataNode:
 
         self.rss_url = "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"
 
+    def _fetch_yahoo_v8_chart_sync(self, symbol: str) -> dict:
+        """Direct Yahoo v8 chart JSON fallback when yfinance.history() chokes on empty quote bars (e.g. BZ=F)."""
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='')}?range=5d&interval=1d"
+            with httpx.Client(timeout=6.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+                resp = client.get(url)
+            if resp.status_code != 200:
+                return {}
+            result = ((resp.json().get("chart") or {}).get("result") or [None])[0]
+            if not isinstance(result, dict):
+                return {}
+            meta = result.get("meta") or {}
+            raw_closes = ((((result.get("indicators") or {}).get("quote") or [{}])[0]).get("close")) or []
+            closes = [float(c) for c in raw_closes if c is not None]
+            last_close = closes[-1] if closes else (
+                float(meta["regularMarketPrice"]) if meta.get("regularMarketPrice") is not None else None
+            )
+            if last_close is None:
+                return {}
+            if len(closes) >= 2:
+                prev_close = closes[-2]
+            elif meta.get("chartPreviousClose") is not None:
+                prev_close = float(meta["chartPreviousClose"])
+            elif meta.get("previousClose") is not None:
+                prev_close = float(meta["previousClose"])
+            else:
+                prev_close = last_close
+            return {
+                "price": round(last_close, 2),
+                "prev": round(prev_close, 2),
+                "change": round(last_close - prev_close, 2),
+            }
+        except Exception as e:
+            logger.debug(f"Yahoo v8 chart fallback failed for {symbol}: {e}")
+            return {}
+
+    def _fetch_oilprice_crude_sync(self) -> dict:
+        """Zero-key OilPriceAPI demo Brent Crude fallback if Yahoo chart endpoints fail."""
+        try:
+            with httpx.Client(timeout=6.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+                resp = client.get("https://api.oilpriceapi.com/v1/demo/prices/latest")
+            if resp.status_code != 200:
+                return {}
+            prices = ((resp.json().get("data") or {}).get("prices")) or []
+            for item in prices:
+                if str((item or {}).get("code") or "").upper() == "BRENT_CRUDE_USD" and item.get("price") is not None:
+                    px = float(item["price"])
+                    chg = float(item.get("change_24h") or 0.0)
+                    return {
+                        "price": round(px, 2),
+                        "prev": round(px - chg, 2),
+                        "change": round(chg, 2),
+                    }
+        except Exception as e:
+            logger.debug(f"OilPriceAPI Brent fallback failed: {e}")
+        return {}
+
     def _fetch_yahoo_sync(self) -> dict:
         import yfinance as yf
+
+        # Suppress noisy yfinance logger trace on known broken tickers (e.g. BZ=F empty quote array)
+        logging.getLogger("yfinance").setLevel(logging.CRITICAL)
         data = {}
+        now_ts = time.time()
         for name, symbol in self.tickers.items():
-            try:
-                hist = yf.Ticker(symbol).history(period="5d")
-                if not hist.empty:
-                    last_close = float(hist["Close"].iloc[-1])
-                    prev_close = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else last_close
-                    data[name] = round(last_close, 2)
-                    data[f"{name}_prev"] = round(prev_close, 2)
-                    data[f"{name}_change"] = round(last_close - prev_close, 2)
-            except Exception as e:
-                logger.warning(f"Yahoo Finance failed for {name} ({symbol}): {e}")
-                data[name] = None
+            resolved = False
+            if now_ts >= float(self._yf_cooldown_until.get(symbol, 0.0) or 0.0):
+                try:
+                    hist = yf.Ticker(symbol).history(period="5d")
+                    if hist is not None and not hist.empty:
+                        last_close = float(hist["Close"].iloc[-1])
+                        prev_close = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else last_close
+                        data[name] = round(last_close, 2)
+                        data[f"{name}_prev"] = round(prev_close, 2)
+                        data[f"{name}_change"] = round(last_close - prev_close, 2)
+                        self._yf_logged_fallback.discard(symbol)
+                        resolved = True
+                    else:
+                        self._yf_cooldown_until[symbol] = now_ts + 21600.0
+                except Exception:
+                    self._yf_cooldown_until[symbol] = now_ts + 21600.0
+
+            if not resolved:
+                v8 = self._fetch_yahoo_v8_chart_sync(symbol)
+                if not v8 and name == "CRUDE":
+                    v8 = self._fetch_oilprice_crude_sync()
+                if v8 and v8.get("price") is not None:
+                    data[name] = v8["price"]
+                    data[f"{name}_prev"] = v8["prev"]
+                    data[f"{name}_change"] = v8["change"]
+                    if symbol not in self._yf_logged_fallback:
+                        logger.info(
+                            f"Macro {name} ({symbol}) resolved via direct fallback ({v8['price']}); pausing yfinance ticker retries for 6h."
+                        )
+                        self._yf_logged_fallback.add(symbol)
+                else:
+                    data[name] = None
+                    if symbol not in self._yf_logged_fallback:
+                        logger.warning(f"Macro {name} ({symbol}) unavailable across Yahoo/fallback sources; cooling retries.")
+                        self._yf_logged_fallback.add(symbol)
         return data
 
     async def fetch_yahoo_data(self) -> dict:
         """Non-blocking wrapper around Yahoo Finance macro download."""
         return await asyncio.to_thread(self._fetch_yahoo_sync)
 
-    async def fetch_alphavantage_fallback(self) -> dict:
-        """Fallback to AlphaVantage if Yahoo Finance fails."""
+    async def fetch_alphavantage_fallback(self, missing_keys: set[str] | None = None) -> dict:
+        """Rate-limit-safe AlphaVantage daily fallback (cached 4h, 6h quota backoff)."""
         if not settings.ALPHA_VANTAGE_API_KEY:
             return {}
+
+        targets = set(missing_keys) if missing_keys is not None else {"BOND_10Y", "CRUDE"}
+        targets &= {"BOND_10Y", "CRUDE"}
+        if not targets:
+            return {}
+
+        now_ts = time.time()
+        if self._av_cache and (now_ts - self._av_cache_ts) < 14400.0:
+            cached_out = {k: self._av_cache[k] for k in targets if self._av_cache.get(k) is not None}
+            if cached_out:
+                return cached_out
+
+        if now_ts < self._av_cooldown_until:
+            return {k: self._av_cache[k] for k in targets if self._av_cache.get(k) is not None}
 
         data = {}
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
-                url = f"https://www.alphavantage.co/query?function=TREASURY_YIELD&interval=daily&apikey={settings.ALPHA_VANTAGE_API_KEY}"
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    j = resp.json()
-                    if j.get("data"):
-                        data["BOND_10Y"] = round(float(j["data"][0]["value"]), 2)
-
-                url_crude = f"https://www.alphavantage.co/query?function=BRENT&interval=daily&apikey={settings.ALPHA_VANTAGE_API_KEY}"
-                resp_c = await client.get(url_crude)
-                if resp_c.status_code == 200:
-                    j_c = resp_c.json()
-                    if j_c.get("data"):
-                        data["CRUDE"] = round(float(j_c["data"][0]["value"]), 2)
+                endpoint_map = {
+                    "BOND_10Y": f"https://www.alphavantage.co/query?function=TREASURY_YIELD&interval=daily&apikey={settings.ALPHA_VANTAGE_API_KEY}",
+                    "CRUDE": f"https://www.alphavantage.co/query?function=BRENT&interval=daily&apikey={settings.ALPHA_VANTAGE_API_KEY}",
+                }
+                for key_name in ("BOND_10Y", "CRUDE"):
+                    if key_name not in targets:
+                        continue
+                    resp = await client.get(endpoint_map[key_name])
+                    if resp.status_code == 429:
+                        self._av_cooldown_until = now_ts + 21600.0
+                        logger.warning("AlphaVantage rate limit reached (HTTP 429); backing off 6h to preserve daily quota.")
+                        break
+                    if resp.status_code == 200:
+                        j = resp.json()
+                        limit_note = j.get("Information") or j.get("Note") or j.get("Error Message")
+                        if limit_note:
+                            self._av_cooldown_until = now_ts + 21600.0
+                            logger.warning(f"AlphaVantage quota/limit notice ({str(limit_note)[:120]}); backing off 6h.")
+                            break
+                        if j.get("data"):
+                            val = round(float(j["data"][0]["value"]), 2)
+                            data[key_name] = val
+                            self._av_cache[key_name] = val
+                if data:
+                    self._av_cache_ts = now_ts
         except Exception as e:
             logger.error(f"AlphaVantage fallback failed: {e}")
 
@@ -259,8 +376,9 @@ class MacroDataNode:
     async def poll_once(self):
         """Runs a single full refresh of Macros, GIFT Nifty, News, and FII/DII."""
         macro_data = await self.fetch_yahoo_data()
-        if not macro_data.get("DXY") or not macro_data.get("CRUDE"):
-            av = await self.fetch_alphavantage_fallback()
+        missing_av = {k for k in ("BOND_10Y", "CRUDE") if macro_data.get(k) is None}
+        if missing_av:
+            av = await self.fetch_alphavantage_fallback(missing_keys=missing_av)
             for k, v in av.items():
                 if not macro_data.get(k) and v is not None:
                     macro_data[k] = v

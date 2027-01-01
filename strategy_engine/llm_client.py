@@ -48,6 +48,7 @@ class LLMClient:
             or ""
         ).strip()
         self._tokenrouter_model_cooldowns: Dict[str, float] = {}
+        self._tokenrouter_429_streak: int = 0
         self._model_fail_streaks: Dict[str, int] = {}
         self.freemodel_key = (getattr(settings, "FREEMODEL_API_KEY", "") or "").strip()
         self.freemodel_base_url = (
@@ -66,6 +67,42 @@ class LLMClient:
         )
         self.freemodel_fallback_models: List[str] = self._parse_model_list(raw_fm_fallbacks, self.freemodel_model)
         self._freemodel_model_cooldowns: Dict[str, float] = {}
+        self.xkiro_key = (getattr(settings, "XKIRO_API_KEY", "") or "").strip()
+        self.xkiro_base_url = (
+            getattr(settings, "XKIRO_BASE_URL", "https://api.xkiro.com/v1") or "https://api.xkiro.com/v1"
+        ).strip().rstrip("/")
+        self.xkiro_model = (
+            getattr(settings, "XKIRO_MODEL", "qwen/qwen3.8-max:free") or "qwen/qwen3.8-max:free"
+        ).strip()
+        raw_xk_fallbacks = (
+            getattr(
+                settings,
+                "XKIRO_FALLBACK_MODELS",
+                "qwen/qwen3.7-plus:free,qwen/qwen3.8-omni-flash:free,qwen/qwen3.7-max:free,qwen/qwen3.6-max-preview:free,qwen/qwen3.5-397b-a17b:free,qwen/qwen3.5-plus:free",
+            )
+            or ""
+        )
+        self.xkiro_fallback_models: List[str] = self._parse_model_list(raw_xk_fallbacks, self.xkiro_model)
+        self._xkiro_model_cooldowns: Dict[str, float] = {}
+        self.opencode_key = (getattr(settings, "OPENCODE_API_KEY", "") or "").strip()
+        self.opencode_base_url = (
+            getattr(settings, "OPENCODE_BASE_URL", "https://opencode.ai/inference/openai/v1")
+            or "https://opencode.ai/inference/openai/v1"
+        ).strip().rstrip("/")
+        self.opencode_model = (
+            getattr(settings, "OPENCODE_MODEL", "deepseek-v4.1-flash-free") or "deepseek-v4.1-flash-free"
+        ).strip()
+        raw_oc_fallbacks = (
+            getattr(
+                settings,
+                "OPENCODE_FALLBACK_MODELS",
+                "jev-1.13-free,mimo-v2.6-flash-free,big-pickle,crux-alpha-free",
+            )
+            or ""
+        )
+        self.opencode_fallback_models: List[str] = self._parse_model_list(raw_oc_fallbacks, self.opencode_model)
+        self.opencode_session_id = (getattr(settings, "OPENCODE_SESSION_ID", "ses_jini_quant") or "").strip()
+        self._opencode_model_cooldowns: Dict[str, float] = {}
         self.gemini_key = (settings.GEMINI_API_KEY or "").strip()
         self.anthropic_key = (settings.ANTHROPIC_API_KEY or "").strip()
         self.groq_key = (getattr(settings, "GROQ_API_KEY", "") or "").strip()
@@ -158,12 +195,34 @@ class LLMClient:
                 "last_error": None,
                 "latency_ms": None,
             },
+            "xkiro": {
+                "configured": bool(self.xkiro_key),
+                "free_tier": True,
+                "role": "BACKUP_FALLBACK",
+                "model": self.xkiro_model,
+                "status": "STANDBY_BACKUP" if self.xkiro_key else "NOT_CONFIGURED",
+                "last_error": None,
+                "latency_ms": None,
+                "remaining_tokens": None,
+                "token_limit": None,
+            },
             "freemodel": {
                 "configured": bool(self.freemodel_key),
                 "free_tier": True,
                 "role": "BACKUP_FALLBACK",
                 "model": self.freemodel_model,
                 "status": "STANDBY_BACKUP" if self.freemodel_key else "NOT_CONFIGURED",
+                "last_error": None,
+                "latency_ms": None,
+                "remaining_tokens": None,
+                "token_limit": None,
+            },
+            "opencode": {
+                "configured": bool(self.opencode_key),
+                "free_tier": True,
+                "role": "BACKUP_FALLBACK",
+                "model": self.opencode_model,
+                "status": "STANDBY_BACKUP" if self.opencode_key else "NOT_CONFIGURED",
                 "last_error": None,
                 "latency_ms": None,
                 "remaining_tokens": None,
@@ -225,8 +284,31 @@ class LLMClient:
             self._client = httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=6.0))
         return self._client
 
+    def _has_uncooled_backup_provider(self, exclude: Optional[set] = None) -> bool:
+        """Returns True if at least one cloud backup failover provider is configured and not cooling."""
+        ex = exclude or set()
+        backups = (
+            ("xkiro", self.xkiro_key),
+            ("freemodel", self.freemodel_key),
+            ("opencode", self.opencode_key),
+        )
+        return any(name not in ex and bool(key) and not self._is_provider_cooling(name) for name, key in backups)
+
     def has_any_cloud_key(self) -> bool:
-        return any(bool(k) for k in (self.tokenrouter_keys or self.tokenrouter_key, self.freemodel_key, self.groq_key, self.gemini_key, self.openrouter_key, self.cerebras_key, self.anthropic_key))
+        return any(
+            bool(k)
+            for k in (
+                self.tokenrouter_keys or self.tokenrouter_key,
+                self.xkiro_key,
+                self.freemodel_key,
+                self.opencode_key,
+                self.groq_key,
+                self.gemini_key,
+                self.openrouter_key,
+                self.cerebras_key,
+                self.anthropic_key,
+            )
+        )
 
     async def publish_status(self):
         """Persists LLM provider health & actionable setup guidance to SYSTEM:LLM_STATUS in Redis."""
@@ -250,13 +332,13 @@ class LLMClient:
         transient_warning = None
         if not configured and not active_ok:
             action_required = (
-                "No cloud LLM API key configured. Add a FREE TOKENROUTER_API_KEY, FREEMODEL_API_KEY, GROQ_API_KEY, "
-                "GEMINI_API_KEY (AIza...), OPENROUTER_API_KEY, or run local Ollama in .env."
+                "No cloud LLM API key configured. Add a FREE XKIRO_API_KEY, TOKENROUTER_API_KEY, FREEMODEL_API_KEY, "
+                "GROQ_API_KEY, GEMINI_API_KEY (AIza...), OPENROUTER_API_KEY, or run local Ollama in .env."
             )
         elif auth_issues and not active_ok and not transient_issues:
             action_required = (
                 f"LLM quota/key issue ({'; '.join(auth_issues)}). "
-                "Check .env LLM API key / top-up quota (TokenRouter, FreeModel, Groq, or Gemini)."
+                "Check .env LLM API key / top-up quota (xKiro, TokenRouter, FreeModel, Groq, or Gemini)."
             )
         elif transient_issues and not active_ok:
             extra = f"; {'; '.join(auth_issues)}" if auth_issues else ""
@@ -345,23 +427,34 @@ class LLMClient:
                     res["provider"] = name
                     valid_decisions.append(res)
 
-        if valid_decisions and self.freemodel_key and self.provider_status["freemodel"].get("status") == "OK":
-            self.provider_status["freemodel"].update({"status": "STANDBY_BACKUP", "last_error": None})
+        if valid_decisions:
+            for b_name, b_key in (("xkiro", self.xkiro_key), ("freemodel", self.freemodel_key), ("opencode", self.opencode_key)):
+                if b_key and self.provider_status.get(b_name, {}).get("status") == "OK":
+                    self.provider_status[b_name].update({"status": "STANDBY_BACKUP", "last_error": None})
 
-        if not valid_decisions and self.freemodel_key and not self._is_provider_cooling("freemodel"):
+        backup_chain = (
+            ("xkiro", self.xkiro_key, self.xkiro_model, self._call_xkiro),
+            ("freemodel", self.freemodel_key, self.freemodel_model, self._call_freemodel),
+            ("opencode", self.opencode_key, self.opencode_model, self._call_opencode),
+        )
+        for b_name, b_key, b_model, b_fn in backup_chain:
+            if valid_decisions:
+                break
+            if not b_key or self._is_provider_cooling(b_name):
+                continue
             rem_budget = (deadline_ts - self._monotonic()) if deadline_ts is not None else None
             if rem_budget is not None and rem_budget < 12.0:
                 logger.warning(
-                    f"Skipping FreeModel backup this cycle: remaining cascade budget {rem_budget:.1f}s < 12.0s; letting next fresh tick retry."
+                    f"Skipping {b_name.upper()} backup this cycle: remaining cascade budget {rem_budget:.1f}s < 12.0s; letting next fresh tick retry."
                 )
-            else:
-                logger.info(
-                    f"Primary LLM unavailable/cooling down — failing over immediately to FreeModel backup ({self.freemodel_model})."
-                )
-                fm_res = await self._call_freemodel(system_prompt, user_content, deadline_ts=deadline_ts)
-                if isinstance(fm_res, dict):
-                    fm_res["provider"] = "freemodel"
-                    valid_decisions.append(fm_res)
+                break
+            logger.info(
+                f"Primary LLM unavailable/cooling down — failing over immediately to {b_name.upper()} backup ({b_model})."
+            )
+            b_res = await b_fn(system_prompt, user_content, deadline_ts=deadline_ts)
+            if isinstance(b_res, dict):
+                b_res["provider"] = b_name
+                valid_decisions.append(b_res)
 
         if not valid_decisions and self.ollama_base_url:
             ollama_res = await self._call_ollama(system_prompt, user_content)
@@ -945,8 +1038,10 @@ class LLMClient:
                     break
                 attempts_made += 1
                 has_next_tr = (m_idx < len(active_models) - 1) or (s_pos < len(candidate_slots) - 1)
-                if has_next_tr and rem_budget >= 25.0:
-                    req_timeout = min(20.0, max(8.0, rem_budget - 12.5))
+                has_backup = self._has_uncooled_backup_provider()
+                if (has_next_tr or has_backup) and rem_budget >= 25.0:
+                    cap_s = 15.0 if has_backup else 20.0
+                    req_timeout = min(cap_s, max(8.0, rem_budget - 13.0))
                 else:
                     req_timeout = min(28.0, max(8.0, rem_budget))
                 api_key = keys[slot_idx]
@@ -964,6 +1059,7 @@ class LLMClient:
                 )
                 if isinstance(res, dict):
                     self._clear_model_failure("tokenrouter", model_name)
+                    self._tokenrouter_429_streak = 0
                     now_ok = time.time()
                     for bad_slot, wait_s in slots_429_on_model:
                         self._tokenrouter_key_cooldowns[bad_slot] = now_ok + wait_s
@@ -1033,11 +1129,13 @@ class LLMClient:
         # All available keys/models exhausted or failed this cycle -> apply cooldown cleanly so FreeModel/backup activates
         if all_rate_limited and n_keys > 0:
             now_rl = time.time()
+            self._tokenrouter_429_streak += 1
             for slot_idx, wait_s in key_429_hits.items():
                 self._tokenrouter_key_cooldowns[slot_idx] = now_rl + wait_s
             self._tokenrouter_model_cooldowns.clear()
             cd_target = earliest_resume if earliest_resume < float("inf") else (now_rl + 90.0)
-            wait_secs = max(15.0, cd_target - now_rl)
+            escalated_wait = min(300.0, 90.0 * (2 ** min(2, max(0, self._tokenrouter_429_streak - 1))))
+            wait_secs = max(15.0, cd_target - now_rl, escalated_wait)
             self._rate_limit_until["tokenrouter"] = now_rl + wait_secs
             self.provider_status["tokenrouter"].update({
                 "status": "RATE_LIMITED",
@@ -1057,66 +1155,108 @@ class LLMClient:
             })
         return None
 
-    async def _call_freemodel(
+    async def _call_openai_model_cascade(
         self,
+        provider_name: str,
+        base_url: str,
+        api_key: str,
+        primary_model: str,
+        fallback_models: List[str],
+        model_cooldowns: Dict[str, float],
         system_prompt: str,
         user_content: str,
+        *,
         deadline_ts: Optional[float] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        default_budget_s: float = 50.0,
+        max_single_timeout: float = 18.0,
+        fallback_timeout: float = 28.0,
+        has_downstream_backup: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Calls FreeModel backup with automatic model failover bounded by wall-clock budget."""
-        if not self.freemodel_key:
+        """Shared multi-model cascading caller bounded by wall-clock budget and per-model cooldowns."""
+        if not api_key:
             return None
 
         if deadline_ts is None:
-            deadline_ts = self._monotonic() + 50.0
+            deadline_ts = self._monotonic() + float(default_budget_s)
 
-        url = f"{self.freemodel_base_url}/chat/completions"
-        all_models: List[str] = [self.freemodel_model]
-        for fb in self.freemodel_fallback_models:
-            if fb not in all_models:
+        url = f"{base_url.rstrip('/')}/chat/completions"
+        all_models: List[str] = [primary_model]
+        for fb in fallback_models:
+            if fb and fb not in all_models:
                 all_models.append(fb)
 
         now_ts = time.time()
-        active_models = [m for m in all_models if now_ts >= float(self._freemodel_model_cooldowns.get(m, 0.0) or 0.0)]
+        active_models = [m for m in all_models if now_ts >= float(model_cooldowns.get(m, 0.0) or 0.0)]
         if not active_models:
             active_models = all_models
 
         all_rate_limited = True
         earliest_resume = float("inf")
+        p_label = provider_name.upper()
 
         for idx, model_name in enumerate(active_models):
             rem_budget = deadline_ts - self._monotonic()
             if idx > 0 and rem_budget < 12.0:
                 logger.warning(
-                    f"FREEMODEL failover cascade budget exhausted ({rem_budget:.1f}s remaining < 12.0s); halting remaining models this cycle."
+                    f"{p_label} failover cascade budget exhausted ({rem_budget:.1f}s remaining < 12.0s); halting remaining models this cycle."
                 )
                 break
-            # When backup models remain and budget >= 25s (e.g. 28s-30s Fast-Track), cap first hung attempt
-            # so >= 12.0s remains to fail over to grok-4.5 / deepseek flash within the same cycle.
-            if (idx < len(active_models) - 1) and rem_budget >= 25.0:
-                req_timeout = min(22.0, max(10.0, rem_budget - 12.5))
+
+            has_more = (idx < len(active_models) - 1) or has_downstream_backup
+            if has_more and rem_budget >= 25.0:
+                req_timeout = min(float(max_single_timeout), max(10.0, rem_budget - 12.5))
             else:
-                req_timeout = min(42.0, max(10.0, rem_budget))
-            self.provider_status["freemodel"]["model"] = model_name
+                req_timeout = min(float(fallback_timeout), max(10.0, rem_budget))
+
+            self.provider_status[provider_name]["model"] = model_name
             res = await self._call_openai_compatible(
-                "freemodel",
+                provider_name,
                 url,
-                self.freemodel_key,
+                api_key,
                 model_name,
                 system_prompt,
                 user_content,
+                extra_headers=extra_headers,
                 defer_error_status=True,
                 request_timeout=req_timeout,
             )
             if isinstance(res, dict):
-                self._clear_model_failure("freemodel", model_name)
+                self._clear_model_failure(provider_name, model_name)
+                model_cooldowns.pop(model_name, None)
                 return res
 
-            meta = self._last_http_meta.get("freemodel") or {}
+            meta = self._last_http_meta.get(provider_name) or {}
             code = int(meta.get("status_code") or 0)
-            if code in (401, 402, 403):
+            err_lower = str(meta.get("err_txt") or "").lower()
+
+            is_free_gate_429 = (
+                code == 429
+                and (
+                    meta.get("error_type") == "FreeUsageLimitError"
+                    or "freeusagelimit" in err_lower
+                    or "opencode go" in err_lower
+                    or "free usage limit reached" in err_lower
+                )
+            )
+            if is_free_gate_429:
+                self._rate_limit_until[provider_name] = time.time() + 1800.0
+                self.provider_status[provider_name].update({
+                    "status": "QUOTA_EXHAUSTED",
+                    "last_error": meta.get("err_txt") or "HTTP 429 FreeUsageLimitError (OpenCode Go / balance required)",
+                    "latency_ms": meta.get("latency_ms"),
+                })
+                logger.warning(
+                    f"{p_label} free-tier usage restricted externally ({model_name}); cooling {p_label} 1800s."
+                )
+                return None
+
+            is_model_403 = code == 403 and bool(meta.get("model_scoped"))
+            if code in (401, 402) or (code == 403 and not is_model_403):
                 all_rate_limited = False
-                self.provider_status["freemodel"].update({
+                if code == 402:
+                    self._rate_limit_until[provider_name] = time.time() + float(meta.get("wait_sec") or 900.0)
+                self.provider_status[provider_name].update({
                     "status": "QUOTA_EXHAUSTED" if code == 402 else "AUTH_ERROR",
                     "last_error": meta.get("err_txt") or f"HTTP {code}",
                     "latency_ms": meta.get("latency_ms"),
@@ -1125,42 +1265,119 @@ class LLMClient:
             elif code == 429:
                 wait_sec = float(meta.get("wait_sec") or 90.0)
                 cd_until = time.time() + wait_sec
-                self._freemodel_model_cooldowns[model_name] = cd_until
+                model_cooldowns[model_name] = cd_until
                 earliest_resume = min(earliest_resume, cd_until)
             else:
                 all_rate_limited = False
-                cd_sec = self._record_model_failure("freemodel", model_name, base_cooldown=120.0)
+                base_cd = 1800.0 if (is_model_403 or code == 404) else 120.0
+                cd_sec = (
+                    base_cd
+                    if (is_model_403 or code == 404)
+                    else self._record_model_failure(provider_name, model_name, base_cooldown=base_cd)
+                )
                 cd_until = time.time() + cd_sec
-                self._freemodel_model_cooldowns[model_name] = cd_until
-                earliest_resume = min(earliest_resume, cd_until)
+                model_cooldowns[model_name] = cd_until
+                earliest_resume = min(earliest_resume, time.time() + min(180.0, cd_sec))
+
             if idx < len(active_models) - 1:
                 rem_next = deadline_ts - self._monotonic()
                 if rem_next < 12.0:
                     logger.warning(
-                        f"FREEMODEL model {model_name} unavailable ({code or 'ERR'}); cascade budget exhausted ({rem_next:.1f}s remaining < 12.0s), halting retries this cycle."
+                        f"{p_label} model {model_name} unavailable ({code or 'ERR'}); cascade budget exhausted ({rem_next:.1f}s remaining < 12.0s), halting retries this cycle."
                     )
                     break
                 logger.warning(
-                    f"FREEMODEL model {model_name} unavailable ({code or 'ERR'}): shifting to backup model {active_models[idx + 1]}..."
+                    f"{p_label} model {model_name} unavailable ({code or 'ERR'}): shifting to backup model {active_models[idx + 1]}..."
                 )
 
-        meta = self._last_http_meta.get("freemodel") or {}
+        meta = self._last_http_meta.get(provider_name) or {}
         if all_rate_limited:
             cd_target = earliest_resume if earliest_resume < float("inf") else (time.time() + 90.0)
             wait_secs = max(15.0, cd_target - time.time())
-            self._rate_limit_until["freemodel"] = time.time() + wait_secs
-            self.provider_status["freemodel"].update({
+            self._rate_limit_until[provider_name] = time.time() + wait_secs
+            self.provider_status[provider_name].update({
                 "status": "RATE_LIMITED",
-                "last_error": f"HTTP 429 across FreeModel backup models (cooling {int(wait_secs)}s)",
+                "last_error": f"HTTP 429 across {p_label} models (cooling {int(wait_secs)}s)",
                 "latency_ms": meta.get("latency_ms"),
             })
         elif meta:
-            self.provider_status["freemodel"].update({
+            self.provider_status[provider_name].update({
                 "status": "ERROR",
-                "last_error": meta.get("err_txt") or "All FreeModel backup models failed this cycle",
+                "last_error": meta.get("err_txt") or f"All {p_label} models failed this cycle",
                 "latency_ms": meta.get("latency_ms"),
             })
         return None
+
+    async def _call_xkiro(
+        self,
+        system_prompt: str,
+        user_content: str,
+        deadline_ts: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Calls xKiro free/promo OpenAI-compatible gateway with Qwen multi-model failover."""
+        return await self._call_openai_model_cascade(
+            "xkiro",
+            self.xkiro_base_url,
+            self.xkiro_key,
+            self.xkiro_model,
+            self.xkiro_fallback_models,
+            self._xkiro_model_cooldowns,
+            system_prompt,
+            user_content,
+            deadline_ts=deadline_ts,
+            default_budget_s=45.0,
+            max_single_timeout=18.0,
+            fallback_timeout=28.0,
+            has_downstream_backup=self._has_uncooled_backup_provider({"xkiro"}),
+        )
+
+    async def _call_freemodel(
+        self,
+        system_prompt: str,
+        user_content: str,
+        deadline_ts: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Calls FreeModel backup with automatic model failover bounded by wall-clock budget."""
+        return await self._call_openai_model_cascade(
+            "freemodel",
+            self.freemodel_base_url,
+            self.freemodel_key,
+            self.freemodel_model,
+            self.freemodel_fallback_models,
+            self._freemodel_model_cooldowns,
+            system_prompt,
+            user_content,
+            deadline_ts=deadline_ts,
+            default_budget_s=50.0,
+            max_single_timeout=16.0,
+            fallback_timeout=42.0,
+            has_downstream_backup=self._has_uncooled_backup_provider({"xkiro", "freemodel"}),
+        )
+
+    async def _call_opencode(
+        self,
+        system_prompt: str,
+        user_content: str,
+        deadline_ts: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Calls OpenCode Inference OpenAI-compatible endpoint cleanly with FreeUsageLimit protection."""
+        oc_headers = {"x-opencode-session": self.opencode_session_id} if self.opencode_session_id else None
+        return await self._call_openai_model_cascade(
+            "opencode",
+            self.opencode_base_url,
+            self.opencode_key,
+            self.opencode_model,
+            self.opencode_fallback_models,
+            self._opencode_model_cooldowns,
+            system_prompt,
+            user_content,
+            deadline_ts=deadline_ts,
+            extra_headers=oc_headers,
+            default_budget_s=35.0,
+            max_single_timeout=16.0,
+            fallback_timeout=28.0,
+            has_downstream_backup=False,
+        )
 
     async def _call_openai_compatible(
         self,
@@ -1250,7 +1467,8 @@ class LLMClient:
 
             if response.status_code == 200:
                 data = response.json()
-                message = data["choices"][0]["message"]
+                choices = data.get("choices") or []
+                message = (choices[0].get("message") or {}) if choices else {}
                 text_response = message.get("content") or message.get("reasoning_content") or message.get("reasoning") or ""
                 parsed = self._parse_json(text_response)
                 self._last_http_meta[provider_name] = {"status_code": 200, "latency_ms": latency_ms}
@@ -1285,7 +1503,28 @@ class LLMClient:
                 return None
             elif response.status_code in (401, 403):
                 err_txt = response.text[:260]
-                self._last_http_meta[provider_name] = {"status_code": response.status_code, "err_txt": f"HTTP {response.status_code}: {err_txt}", "latency_ms": latency_ms}
+                err_code = ""
+                model_scoped = False
+                try:
+                    err_obj = (response.json() or {}).get("error") or {}
+                    err_code = str(err_obj.get("code") or "")
+                    if err_obj.get("message"):
+                        err_txt = str(err_obj["message"])[:220]
+                except Exception:
+                    pass
+                err_low = f"{err_code} {err_txt}".lower()
+                if response.status_code == 403 and any(
+                    tok in err_low
+                    for tok in ("model_discontinued", "permission_denied", "model_not_found", "premium model", "paying customers", "free promotion")
+                ):
+                    model_scoped = True
+                self._last_http_meta[provider_name] = {
+                    "status_code": response.status_code,
+                    "err_txt": f"HTTP {response.status_code}: {err_txt}",
+                    "latency_ms": latency_ms,
+                    "model_scoped": model_scoped,
+                    "error_code": err_code,
+                }
                 if not defer_error_status:
                     self.provider_status[provider_name].update({
                         "status": "AUTH_ERROR",
@@ -1302,12 +1541,27 @@ class LLMClient:
                         wait_sec = max(15.0, min(300.0, float(raw_ra)))
                     except Exception:
                         wait_sec = 90.0
-                self._last_http_meta[provider_name] = {"status_code": 429, "wait_sec": wait_sec, "err_txt": "HTTP 429 rate/token limit reached", "latency_ms": latency_ms}
+                err_type = ""
+                err_msg = ""
+                try:
+                    err_obj = (response.json() or {}).get("error") or {}
+                    err_type = str(err_obj.get("type") or err_obj.get("code") or "")
+                    err_msg = str(err_obj.get("message") or "")[:200]
+                except Exception:
+                    pass
+                err_lbl = f"HTTP 429 ({err_type}): {err_msg}" if err_type and err_msg else "HTTP 429 rate/token limit reached"
+                self._last_http_meta[provider_name] = {
+                    "status_code": 429,
+                    "wait_sec": wait_sec,
+                    "err_txt": err_lbl,
+                    "error_type": err_type,
+                    "latency_ms": latency_ms,
+                }
                 if not defer_error_status:
                     self._mark_rate_limited(provider_name, response)
                     self.provider_status[provider_name].update({
                         "status": "RATE_LIMITED",
-                        "last_error": "HTTP 429 rate/token limit reached (cooling down)",
+                        "last_error": f"{err_lbl} (cooling down)",
                         "latency_ms": latency_ms,
                     })
                 return None

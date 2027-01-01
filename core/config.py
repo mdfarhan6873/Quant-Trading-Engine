@@ -65,6 +65,25 @@ class Config:
         "FREEMODEL_FALLBACK_MODELS",
         "grok-4.7,grok-4.5,deepseek-v4-pro,kimi-k3,glm-5.3-flash",
     )
+    XKIRO_API_KEY = os.getenv("XKIRO_API_KEY", "")
+    XKIRO_BASE_URL = os.getenv("XKIRO_BASE_URL", "https://api.xkiro.com/v1")
+    XKIRO_MODEL = (
+        os.getenv("XKIRO_MODEL", "qwen/qwen3.8-max:free") or "qwen/qwen3.8-max:free"
+    ).strip()
+    XKIRO_FALLBACK_MODELS = os.getenv(
+        "XKIRO_FALLBACK_MODELS",
+        "qwen/qwen3.7-plus:free,qwen/qwen3.8-omni-flash:free,qwen/qwen3.7-max:free,qwen/qwen3.6-max-preview:free,qwen/qwen3.5-397b-a17b:free,qwen/qwen3.5-plus:free",
+    )
+    OPENCODE_API_KEY = os.getenv("OPENCODE_API_KEY", "")
+    OPENCODE_BASE_URL = os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/inference/openai/v1")
+    OPENCODE_MODEL = (
+        os.getenv("OPENCODE_MODEL", "deepseek-v4.1-flash-free") or "deepseek-v4.1-flash-free"
+    ).strip()
+    OPENCODE_FALLBACK_MODELS = os.getenv(
+        "OPENCODE_FALLBACK_MODELS",
+        "jev-1.13-free,mimo-v2.6-flash-free,big-pickle,crux-alpha-free",
+    )
+    OPENCODE_SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "ses_jini_quant")
     ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
     GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")

@@ -229,6 +229,8 @@ class TestDec30Regressions(unittest.IsolatedAsyncioTestCase):
         lc.freemodel_key = "fm-key"
         lc.freemodel_model = "grok-4.7"
         lc.freemodel_fallback_models = ["grok-4.5", "deepseek-v4.1-flash-1017"]
+        lc.xkiro_key = ""
+        lc.opencode_key = ""
         lc.ollama_base_url = ""
         lc.publish_status = AsyncMock()
         # Simulate TokenRouter already on 429 cooldown like during Dec 30 13:16

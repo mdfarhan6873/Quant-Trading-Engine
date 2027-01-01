@@ -463,6 +463,8 @@ class TestDec17Regressions(unittest.TestCase):
             lc.freemodel_key = "fm-paid-key"
             lc.freemodel_model = "deepseek-v4.1-flash-1017"
             lc.freemodel_fallback_models = ["grok-4.7", "grok-4.5"]
+            lc.xkiro_key = ""
+            lc.opencode_key = ""
             lc.groq_key = ""
             lc.gemini_key = ""
             lc.openrouter_key = ""
