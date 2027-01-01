@@ -576,14 +576,39 @@ class EODSummarizer:
             try:
                 keys = await asyncio.wait_for(redis_db.redis.keys(f"DECISION:HISTORY:DEC_{ymd}_*"), timeout=1.5)
                 d_obj = datetime.date.fromisoformat(d_str)
-                for k in sorted(keys or [])[:250]:
-                    raw_s = await redis_db.get_json(k)
+                intraday_keys = []
+                for k in sorted(keys or []):
+                    parts = str(k).split("_")
+                    hm_p = parts[2] if len(parts) >= 3 else ""
+                    if len(hm_p) >= 6 and "091500" <= hm_p[:6] <= "153500":
+                        intraday_keys.append((k, hm_p))
+                intraday_keys = intraday_keys[:1200]
+                raw_vals = None
+                if intraday_keys and hasattr(redis_db.redis, "mget"):
+                    try:
+                        raw_vals = await asyncio.wait_for(
+                            redis_db.redis.mget([k for k, _ in intraday_keys]),
+                            timeout=2.0,
+                        )
+                    except Exception:
+                        raw_vals = None
+                for idx_k, (k, hm_p) in enumerate(intraday_keys):
+                    raw_s = None
+                    if raw_vals is not None and idx_k < len(raw_vals):
+                        rv = raw_vals[idx_k]
+                        if isinstance(rv, str):
+                            try:
+                                raw_s = json.loads(rv)
+                            except Exception:
+                                raw_s = None
+                        elif isinstance(rv, dict):
+                            raw_s = rv
+                    else:
+                        raw_s = await redis_db.get_json(k)
                     if not isinstance(raw_s, dict):
                         continue
-                    hm_p = str(k).split("_")[2] if len(str(k).split("_")) >= 3 else ""
-                    if len(hm_p) >= 6:
-                        ts_s = self.tz.localize(datetime.datetime(d_obj.year, d_obj.month, d_obj.day, int(hm_p[:2]), int(hm_p[2:4]), int(hm_p[4:6]))).timestamp()
-                        snaps.append((ts_s, f"{hm_p[:2]}:{hm_p[2:4]}", str(raw_s.get("reason") or "")))
+                    ts_s = self.tz.localize(datetime.datetime(d_obj.year, d_obj.month, d_obj.day, int(hm_p[:2]), int(hm_p[2:4]), int(hm_p[4:6]))).timestamp()
+                    snaps.append((ts_s, f"{hm_p[:2]}:{hm_p[2:4]}", str(raw_s.get("reason") or "")))
             except Exception:
                 pass
         snaps.sort(key=lambda x: x[0])

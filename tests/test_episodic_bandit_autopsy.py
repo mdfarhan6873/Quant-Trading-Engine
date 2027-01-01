@@ -425,6 +425,55 @@ class TestEpisodicBanditAndAutopsy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cat, "GOOD_ENTRY_MARKET_FLIP")
         self.assertEqual(cause, "NORMAL_VARIANCE_FLIP")
 
+    async def test_eod_loads_afternoon_decision_history_beyond_250_keys(self):
+        d_str = "2027-01-01"
+        store = {}
+        start_dt = IST.localize(datetime.datetime(2027, 1, 1, 9, 15, 0))
+        # Generate 280 morning snapshots so any [:250] slice would chop off afternoon 13:35!
+        for idx in range(280):
+            dt_i = start_dt + datetime.timedelta(seconds=idx * 45)
+            key = f"DECISION:HISTORY:DEC_20270101_{dt_i.strftime('%H%M%S')}_{idx:04X}"
+            store[key] = json.dumps({"action": "OBSERVE", "reason": "Morning observation"})
+        store["DECISION:HISTORY:DEC_20270101_133522_7219"] = json.dumps({
+            "action": "OBSERVE",
+            "reason": "[FAST-TRACK HELD: Awaiting LLM confirmation — timeout/unavailable] ENTER_PUT OPT:NIFTY:25350PE",
+        })
+
+        bars = []
+        bar_dt = IST.localize(datetime.datetime(2027, 1, 1, 13, 0, 0))
+        for i in range(60):
+            ts = int((bar_dt + datetime.timedelta(minutes=i)).timestamp())
+            px = 25333.0 if i < 27 else (25333.0 - (i - 27) * 4.4 if i <= 52 else 25223.0)
+            bars.append({"timestamp": ts, "open": px + 1.0, "high": px + 2.0, "low": px - 2.0, "close": px})
+
+        class _FakeR:
+            async def keys(self, pattern):
+                return [k for k in store if k.startswith("DECISION:HISTORY:DEC_20270101_")]
+
+            async def mget(self, ks):
+                return [store.get(k) for k in ks]
+
+        class _FakeRDB:
+            is_connected = True
+            redis = _FakeR()
+
+            async def get_json(self, k):
+                return json.loads(store[k]) if k in store else None
+
+            async def set_json(self, k, v, expire=None):
+                store[k] = json.dumps(v)
+
+        with patch.object(eod_mod, "redis_db", _FakeRDB()):
+            res = await EODSummarizer().run_post_market_autopsy(
+                llm_client=None, target_date=d_str, today_bars=bars, decision_history=None
+            )
+        self.assertEqual(res["missed_opportunities"], 1)
+        conn = sqlite3.connect(self.tmp_db)
+        row = conn.execute("SELECT block_reason FROM missed_opportunities WHERE trade_date=?", (d_str,)).fetchone()
+        conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "LLM_TIMEOUT_HELD")
+
     async def test_llm_client_generate_structured_json_bypasses_contract1(self):
         client = LLMClient()
         raw_payload = {"trades": [{"episode_id": 9, "mistake_category": "GOOD_ENTRY_MARKET_FLIP"}], "daily_session_lesson": "Clean stop."}
