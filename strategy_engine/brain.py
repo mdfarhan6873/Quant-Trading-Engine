@@ -472,6 +472,85 @@ class StrategyBrain:
         except Exception:
             pass
 
+    async def _maybe_run_or_retry_eod_autopsy(
+        self,
+        now_ist: datetime.datetime,
+        session_ctx: Dict[str, Any],
+        state_dict: Optional[Dict[str, Any]],
+        today_str: str,
+    ) -> None:
+        """Runs initial EOD snapshot at >=15:42 IST and retries LLM autopsy (max 5x, >=180s gap) if LLMs timed out."""
+        if (
+            session_ctx.get("is_weekend")
+            or session_ctx.get("is_holiday")
+            or not state_dict
+            or not (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 42))
+        ):
+            return
+
+        eod_key = f"EOD_RAN:{today_str}"
+        retry_key = f"EOD_AUTOPSY_LLM_RETRY:{today_str}"
+        has_cloud = bool(getattr(self.llm_client, "has_any_cloud_key", lambda: False)())
+
+        try:
+            from data_ingestion.eod_summarizer import EODSummarizer
+
+            already_ran = bool(await redis_db.redis.get(eod_key))
+            if not already_ran:
+                snap_res = await EODSummarizer().generate_and_save_eod_snapshot(llm_client=self.llm_client)
+                if isinstance(snap_res, dict) and snap_res.get("status") == "SUCCESS":
+                    await redis_db.redis.set(eod_key, "1", ex=86400)
+                    aut_res = snap_res.get("autopsy") or {}
+                    needs_llm = bool(aut_res.get("trades_audited") or aut_res.get("missed_opportunities"))
+                    if needs_llm and not aut_res.get("llm_enriched") and has_cloud:
+                        await redis_db.set_json(
+                            retry_key,
+                            {"attempts": 1, "last_ts": time.time()},
+                            expire=86400,
+                        )
+                        logger.warning(
+                            f"EOD LLM Autopsy unavailable on initial 15:42 pass for {today_str} "
+                            "(deterministic audit saved); scheduling automatic LLM retry."
+                        )
+                return
+
+            if not has_cloud:
+                return
+            retry_doc = await redis_db.get_json(retry_key)
+            if not isinstance(retry_doc, dict):
+                return
+            attempts = int(retry_doc.get("attempts") or 0)
+            last_ts = float(retry_doc.get("last_ts") or 0.0)
+            if attempts >= 5:
+                await redis_db.redis.delete(retry_key)
+                return
+            if (time.time() - last_ts) < 180.0:
+                return
+
+            aut_retry = await EODSummarizer().run_post_market_autopsy(
+                llm_client=self.llm_client,
+                target_date=today_str,
+            )
+            if isinstance(aut_retry, dict) and aut_retry.get("llm_enriched"):
+                await redis_db.redis.delete(retry_key)
+                logger.info(
+                    f"EOD LLM Autopsy retry #{attempts} succeeded for {today_str} "
+                    f"(enriched {aut_retry.get('trades_audited', 0)} trade(s))."
+                )
+            else:
+                next_att = attempts + 1
+                if next_att >= 5:
+                    await redis_db.redis.delete(retry_key)
+                    logger.warning(f"EOD LLM Autopsy retry exhausted after {next_att} attempts for {today_str}.")
+                else:
+                    await redis_db.set_json(
+                        retry_key,
+                        {"attempts": next_att, "last_ts": time.time()},
+                        expire=86400,
+                    )
+        except Exception as eod_err:
+            logger.debug(f"Auto EOD snapshot/retry skipped: {eod_err}")
+
     @staticmethod
     def should_trigger_closed_llm(
         now_ist: datetime.datetime,
@@ -657,21 +736,8 @@ class StrategyBrain:
                     else:
                         logger.debug(f"Scheduled window {analysis_window} already handled/cooling down for {today_str}; skipping duplicate LLM call.")
                 elif not is_open:
-                    # Trigger automatic once-daily EOD closing archival after 15:42 IST on non-holiday weekdays
-                    if (
-                        not session_ctx.get("is_weekend")
-                        and not session_ctx.get("is_holiday")
-                        and (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 42))
-                    ):
-                        eod_key = f"EOD_RAN:{today_str}"
-                        if not await redis_db.redis.get(eod_key) and state_dict:
-                            try:
-                                from data_ingestion.eod_summarizer import EODSummarizer
-
-                                await EODSummarizer().generate_and_save_eod_snapshot(llm_client=self.llm_client)
-                                await redis_db.redis.set(eod_key, "1", ex=86400)
-                            except Exception as eod_err:
-                                logger.debug(f"Auto EOD snapshot skipped: {eod_err}")
+                    # Trigger automatic once-daily EOD closing archival after 15:42 IST (with bounded LLM retry if initial pass fell back)
+                    await self._maybe_run_or_retry_eod_autopsy(now_ist, session_ctx, state_dict, today_str)
 
                     existing_signal = await redis_db.get_json("LATEST_AI_SIGNAL")
                     signal_stale = is_decision_stale_for_session(

@@ -316,20 +316,6 @@ class EODSummarizer:
                     llm_client=llm_client,
                     target_date=today_str,
                 )
-                llm_daily_lesson = str(autopsy_res.get("daily_session_lesson") or "").strip()
-                if llm_daily_lesson and rolling_sessions:
-                    rolling_sessions[-1]["session_lesson"] = llm_daily_lesson[:280]
-                    conn2 = sqlite3.connect(DB_PATH, timeout=5.0)
-                    try:
-                        conn2.execute("PRAGMA busy_timeout=5000")
-                        conn2.execute(
-                            "UPDATE daily_sessions SET session_lesson = ? WHERE date = ?",
-                            (llm_daily_lesson[:280], today_str),
-                        )
-                        conn2.commit()
-                    finally:
-                        conn2.close()
-                    await asyncio.wait_for(redis_db.set_json("MEMORY:ROLLING_SESSIONS", rolling_sessions), timeout=1.0)
             except Exception as aut_err:
                 logger.debug(f"Post-market autopsy skipped during EOD snapshot: {aut_err}")
 
@@ -402,7 +388,21 @@ class EODSummarizer:
                 "CHOP_LOW_ADX",
                 f"Low-momentum sideways chop entry ({setup_u}); index stalled (+{spot_fav_30m:.0f}/-{spot_adv_30m:.0f}pt) into theta/SL.",
             )
-        if any(k in er_u for k in ("PDH", "PDL", "CALL_WALL", "PUT_WALL", "RESISTANCE", "SUPPORT", "WALL")):
+        if any(
+            k in er_u
+            for k in (
+                "HEADWIND",
+                "WALL_CAP",
+                "TOO CLOSE",
+                "REJECTION_AT",
+                "REJECTED_AT",
+                "RESISTANCE_NEAR",
+                "SUPPORT_NEAR",
+                "OVERHEAD WALL",
+                "CALL_GAMMA_WALL",
+                "PUT_GAMMA_WALL",
+            )
+        ):
             return (
                 "PROCESS_MISTAKE",
                 "RESISTANCE_HEADWIND",
@@ -469,18 +469,44 @@ class EODSummarizer:
 
             block_reason = "NO_SIGNAL_OR_OBSERVE"
             nearest_reason = ""
+            # Check snapshots inside the full swing window [ts_start - 180s, ts_end] with priority for explicit blocks
+            window_snaps = [
+                (s_ts, s_hm, s_r)
+                for s_ts, s_hm, s_r in snaps
+                if (ts_start - 180.0) <= s_ts <= ts_end
+            ]
+            # Prefer explicit Fast-Track / Respect-LLM / Late-Chase blocks matching the swing direction
+            opp_tok = "ENTER_CALL" if direction == "PUT" else "ENTER_PUT"
+            best_prio = -1
             best_dt = float("inf")
-            for s_ts, s_hm, s_r in snaps:
+            for s_ts, s_hm, s_r in window_snaps:
+                r_u = s_r.upper()
+                if opp_tok in r_u:
+                    continue
+                if "AWAITING_LLM_CONFIRMATION" in r_u or "RESPECT-LLM VETO" in r_u:
+                    prio = 3
+                elif "LATE_PUT_CHASE" in r_u or "LATE_CALL_CHASE" in r_u or "FAST-TRACK" in r_u:
+                    prio = 2
+                elif "NO_EDGE_WAIT" in r_u:
+                    prio = 1
+                else:
+                    prio = 0
                 dt_diff = abs(s_ts - ts_start)
-                if dt_diff <= 180.0 and dt_diff < best_dt:
+                if prio > best_prio or (prio == best_prio and dt_diff < best_dt):
+                    best_prio = prio
                     best_dt = dt_diff
                     nearest_reason = s_r
             nr_u = nearest_reason.upper()
-            if "RESPECT-LLM VETO" in nr_u or "VETO" in nr_u:
+            if "RESPECT-LLM VETO" in nr_u or ("VETO" in nr_u and "VETO LIFTED" not in nr_u):
                 block_reason = "RESPECT_LLM_VETO"
             elif "AWAITING_LLM_CONFIRMATION" in nr_u or "TIMEOUT" in nr_u:
                 block_reason = "LLM_TIMEOUT_HELD"
-            elif "LATE_PUT_CHASE" in nr_u or "LATE_CALL_CHASE" in nr_u:
+            elif (
+                "LATE_PUT_CHASE=TRUE" in nr_u
+                or "LATE_CALL_CHASE=TRUE" in nr_u
+                or ("LATE_PUT_CHASE" in nr_u and "LATE_PUT_CHASE=FALSE" not in nr_u and "FALSE" not in nr_u)
+                or ("LATE_CALL_CHASE" in nr_u and "LATE_CALL_CHASE=FALSE" not in nr_u and "FALSE" not in nr_u)
+            ):
                 block_reason = "ANTI_LATE_CHASE"
             elif "NO_EDGE_WAIT" in nr_u:
                 block_reason = "QUANT_NO_EDGE_WAIT"
@@ -807,6 +833,7 @@ class EODSummarizer:
                 pnl_inr=it["net_pnl"],
             )
 
+        llm_enriched = bool(llm_by_ep or daily_lesson)
         if not daily_lesson and (audited_items or missed_opps):
             wins_n = sum(1 for x in audited_items if x["net_pnl"] > 0)
             pm_n = sum(1 for x in audited_items if x["det_cat"] == "PROCESS_MISTAKE")
@@ -815,12 +842,15 @@ class EODSummarizer:
                 f"{len(missed_opps)} missed >=75pt legs audited."
             )
 
+        if daily_lesson:
+            await self._persist_autopsy_daily_lesson(d_str, daily_lesson)
+
         bandit_stats = rag.compute_cluster_bandit_stats()
         summary = {
             "date": d_str,
             "trades_audited": len(audited_items),
             "missed_opportunities": len(missed_opps),
-            "llm_enriched": bool(llm_by_ep or daily_lesson),
+            "llm_enriched": llm_enriched,
             "daily_session_lesson": daily_lesson,
             "autopsy_summary": bandit_stats.get("autopsy_summary"),
         }
@@ -829,3 +859,34 @@ class EODSummarizer:
         except Exception:
             pass
         return summary
+
+    async def _persist_autopsy_daily_lesson(self, d_str: str, lesson: str) -> None:
+        """Synchronizes SQLite `daily_sessions.session_lesson` and Redis `MEMORY:ROLLING_SESSIONS` cleanly."""
+        clean_lesson = str(lesson or "").strip()[:280]
+        if not clean_lesson:
+            return
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute(
+                    "UPDATE daily_sessions SET session_lesson = ? WHERE date = ?",
+                    (clean_lesson, d_str),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as db_err:
+            logger.debug(f"Failed updating daily_sessions.session_lesson for {d_str}: {db_err}")
+        try:
+            rolling = await asyncio.wait_for(redis_db.get_json("MEMORY:ROLLING_SESSIONS"), timeout=1.0)
+            if isinstance(rolling, list):
+                changed = False
+                for sess in rolling:
+                    if isinstance(sess, dict) and sess.get("date") == d_str:
+                        sess["session_lesson"] = clean_lesson
+                        changed = True
+                if changed:
+                    await asyncio.wait_for(redis_db.set_json("MEMORY:ROLLING_SESSIONS", rolling), timeout=1.0)
+        except Exception:
+            pass

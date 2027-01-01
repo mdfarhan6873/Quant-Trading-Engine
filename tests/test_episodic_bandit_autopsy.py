@@ -4,14 +4,17 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import pytz
 
 import data_ingestion.eod_summarizer as eod_mod
+import strategy_engine.brain as brain_mod
 import strategy_engine.episodic_memory as ep_mod
 from data_ingestion.eod_summarizer import EODSummarizer
+from strategy_engine.brain import StrategyBrain
 from strategy_engine.episodic_memory import QuantEpisodicMemoryRAG
 from strategy_engine.llm_client import LLMClient
 from strategy_engine.quant_alpha import evaluate_quant_alpha
@@ -265,6 +268,7 @@ class TestEpisodicBanditAndAutopsy(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(res_det["trades_audited"], 1)
         self.assertGreaterEqual(res_det["missed_opportunities"], 1)
+        self.assertFalse(res_det["llm_enriched"])
 
         conn = sqlite3.connect(self.tmp_db)
         mcat, rtag, adone = conn.execute("SELECT mistake_category, root_cause_tag, autopsy_done FROM historical_episodes WHERE regime_id LIKE 'LIVE_TRADE_%'").fetchone()
@@ -291,7 +295,135 @@ class TestEpisodicBanditAndAutopsy(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(res_llm["llm_enriched"])
         self.assertIn("Avoid vetoing squeeze unwinds", res_llm["daily_session_lesson"])
+        c_chk = sqlite3.connect(self.tmp_db)
+        ds_les = c_chk.execute("SELECT session_lesson FROM daily_sessions WHERE date=?", (d_str,)).fetchone()[0]
+        c_chk.close()
+        self.assertIn("Avoid vetoing squeeze unwinds", ds_les)
         await client.shutdown()
+
+    async def test_brain_retries_eod_llm_autopsy_when_initial_1542_falls_back(self):
+        fake_store = {}
+
+        class _FakeRawRedis:
+            async def get(self, k):
+                return fake_store.get(k)
+
+            async def set(self, k, v, ex=None):
+                fake_store[k] = v
+
+            async def delete(self, k):
+                fake_store.pop(k, None)
+
+        class _FakeRedisDB:
+            redis = _FakeRawRedis()
+
+            async def get_json(self, k):
+                raw = fake_store.get(k)
+                return json.loads(raw) if isinstance(raw, str) else raw
+
+            async def set_json(self, k, v, expire=None):
+                fake_store[k] = json.dumps(v)
+
+        brain = StrategyBrain.__new__(StrategyBrain)
+        brain.llm_client = LLMClient()
+        brain.llm_client.xkiro_key = "sk-xt-test"
+
+        d_str = "2027-01-01"
+        now_ist = IST.localize(datetime.datetime(2027, 1, 1, 15, 42, 5))
+        s_ctx = {"is_weekend": False, "is_holiday": False}
+        state = {"market_date": d_str}
+
+        snap_mock = AsyncMock(
+            return_value={
+                "status": "SUCCESS",
+                "date": d_str,
+                "autopsy": {"trades_audited": 3, "missed_opportunities": 1, "llm_enriched": False},
+            }
+        )
+        retry_mock = AsyncMock(
+            side_effect=[
+                {"trades_audited": 3, "missed_opportunities": 1, "llm_enriched": False},
+                {"trades_audited": 3, "missed_opportunities": 1, "llm_enriched": True},
+            ]
+        )
+
+        class _MockEOD:
+            generate_and_save_eod_snapshot = snap_mock
+            run_post_market_autopsy = retry_mock
+
+        t_now = {"t": 1000.0}
+        try:
+            with (
+                patch.object(brain_mod, "redis_db", _FakeRedisDB()),
+                patch.object(eod_mod, "EODSummarizer", return_value=_MockEOD()),
+                patch.object(brain_mod.time, "time", side_effect=lambda: t_now["t"]),
+            ):
+                # 1) Initial 15:42 pass falls back deterministically -> schedules retry key
+                await brain._maybe_run_or_retry_eod_autopsy(now_ist, s_ctx, state, d_str)
+                self.assertEqual(snap_mock.call_count, 1)
+                self.assertEqual(fake_store.get(f"EOD_RAN:{d_str}"), "1")
+                self.assertIn(f"EOD_AUTOPSY_LLM_RETRY:{d_str}", fake_store)
+
+                # 2) Inside 180s cooldown -> does NOT hammer LLM retry yet
+                t_now["t"] = 1090.0
+                await brain._maybe_run_or_retry_eod_autopsy(now_ist, s_ctx, state, d_str)
+                self.assertEqual(retry_mock.call_count, 0)
+
+                # 3) After 180s cooldown -> retry #1 runs, fails cleanly (attempts -> 2)
+                t_now["t"] = 1200.0
+                await brain._maybe_run_or_retry_eod_autopsy(now_ist, s_ctx, state, d_str)
+                self.assertEqual(retry_mock.call_count, 1)
+                self.assertEqual(json.loads(fake_store[f"EOD_AUTOPSY_LLM_RETRY:{d_str}"])["attempts"], 2)
+
+                # 4) After another 180s -> retry #2 succeeds (llm_enriched=True) -> clears retry key!
+                t_now["t"] = 1400.0
+                await brain._maybe_run_or_retry_eod_autopsy(now_ist, s_ctx, state, d_str)
+                self.assertEqual(retry_mock.call_count, 2)
+                self.assertNotIn(f"EOD_AUTOPSY_LLM_RETRY:{d_str}", fake_store)
+        finally:
+            await brain.llm_client.shutdown()
+
+    def test_eod_missed_move_midleg_timeout_and_clean_pdh_breakout_classification(self):
+        # 1) Mid-leg Fast-Track AWAITING_LLM_CONFIRMATION (8m after swing start, inside 25m leg) -> LLM_TIMEOUT_HELD
+        d_str = "2027-01-01"
+        base_dt = IST.localize(datetime.datetime(2027, 1, 1, 13, 0, 0))
+        bars = []
+        for i in range(60):
+            ts = int((base_dt + datetime.timedelta(minutes=i)).timestamp())
+            if i < 27:
+                px = 25333.0
+            elif i <= 52:
+                px = 25333.0 - (i - 27) * 4.4
+            else:
+                px = 25223.0
+            bars.append({"timestamp": ts, "open": px + 1.0, "high": px + 2.0, "low": px - 2.0, "close": px})
+
+        t_1327 = int(IST.localize(datetime.datetime(2027, 1, 1, 13, 27, 0)).timestamp())
+        t_1335 = int(IST.localize(datetime.datetime(2027, 1, 1, 13, 35, 22)).timestamp())
+        snaps = [
+            (t_1327, "13:27", "OBSERVE structure intact"),
+            (t_1335, "13:35", "[FAST-TRACK HELD: Awaiting LLM confirmation — timeout/unavailable] ENTER_PUT OPT:NIFTY:25350PE"),
+        ]
+        missed = EODSummarizer._scan_missed_opportunities(bars, [], snaps, d_str, IST)
+        self.assertGreaterEqual(len(missed), 1)
+        self.assertEqual(missed[0]["direction"], "PUT")
+        self.assertEqual(missed[0]["block_reason"], "LLM_TIMEOUT_HELD")
+
+        # 2) Valid breakout mentioning "Spot broke PDH ... runway 177.8pt ... call-wall 25500" must NOT misclassify as RESISTANCE_HEADWIND
+        cat, cause, _ = EODSummarizer._classify_trade_deterministic(
+            trade_dir="CALL",
+            net_pnl=-1252.95,
+            hold_seconds=3200.0,
+            mfe_pts=2.7,
+            mae_pts=27.2,
+            spot_fav_30m=21.0,
+            spot_adv_30m=18.0,
+            entry_reason="Spot broke PDH 25309.9 (3D_HIGH runway 177.8pt >24pt min); pre-call-wall 25500",
+            exit_reason="Structural Theta Bleed Exit",
+            setup_tag="TREND_PULLBACK_TO_VALUE",
+        )
+        self.assertEqual(cat, "GOOD_ENTRY_MARKET_FLIP")
+        self.assertEqual(cause, "NORMAL_VARIANCE_FLIP")
 
     async def test_llm_client_generate_structured_json_bypasses_contract1(self):
         client = LLMClient()
