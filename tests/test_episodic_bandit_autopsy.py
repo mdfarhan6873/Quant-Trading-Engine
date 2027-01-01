@@ -434,6 +434,11 @@ class TestEpisodicBanditAndAutopsy(unittest.IsolatedAsyncioTestCase):
             dt_i = start_dt + datetime.timedelta(seconds=idx * 45)
             key = f"DECISION:HISTORY:DEC_20270101_{dt_i.strftime('%H%M%S')}_{idx:04X}"
             store[key] = json.dumps({"action": "OBSERVE", "reason": "Morning observation"})
+        # Exact Jan 1 sequence: 13:32:50 had opposite-side late_call_chase=true, 13:35:22 had space-separated Awaiting LLM confirmation
+        store["DECISION:HISTORY:DEC_20270101_133250_4133"] = json.dumps({
+            "action": "OBSERVE",
+            "reason": "Spot 25316, BEARISH_ENGULFING, late_call_chase=true",
+        })
         store["DECISION:HISTORY:DEC_20270101_133522_7219"] = json.dumps({
             "action": "OBSERVE",
             "reason": "[FAST-TRACK HELD: Awaiting LLM confirmation — timeout/unavailable] ENTER_PUT OPT:NIFTY:25350PE",

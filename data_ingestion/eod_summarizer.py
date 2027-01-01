@@ -477,15 +477,27 @@ class EODSummarizer:
             ]
             # Prefer explicit Fast-Track / Respect-LLM / Late-Chase blocks matching the swing direction
             opp_tok = "ENTER_CALL" if direction == "PUT" else "ENTER_PUT"
+            same_chase_tok = "LATE_PUT_CHASE" if direction == "PUT" else "LATE_CALL_CHASE"
             best_prio = -1
             best_dt = float("inf")
             for s_ts, s_hm, s_r in window_snaps:
                 r_u = s_r.upper()
                 if opp_tok in r_u:
                     continue
-                if "AWAITING_LLM_CONFIRMATION" in r_u or "RESPECT-LLM VETO" in r_u:
+                is_llm_hold = (
+                    "AWAITING_LLM_CONFIRMATION" in r_u
+                    or "AWAITING LLM CONFIRMATION" in r_u
+                    or "FAST-TRACK HELD" in r_u
+                    or "RESPECT-LLM VETO" in r_u
+                )
+                is_dir_chase = (
+                    f"{same_chase_tok}=TRUE" in r_u
+                    or f"{same_chase_tok}: TRUE" in r_u
+                    or (same_chase_tok in r_u and f"{same_chase_tok}=FALSE" not in r_u and "VETO LIFTED" not in r_u)
+                )
+                if is_llm_hold:
                     prio = 3
-                elif "LATE_PUT_CHASE" in r_u or "LATE_CALL_CHASE" in r_u or "FAST-TRACK" in r_u:
+                elif is_dir_chase or "FAST-TRACK" in r_u:
                     prio = 2
                 elif "NO_EDGE_WAIT" in r_u:
                     prio = 1
@@ -499,13 +511,17 @@ class EODSummarizer:
             nr_u = nearest_reason.upper()
             if "RESPECT-LLM VETO" in nr_u or ("VETO" in nr_u and "VETO LIFTED" not in nr_u):
                 block_reason = "RESPECT_LLM_VETO"
-            elif "AWAITING_LLM_CONFIRMATION" in nr_u or "TIMEOUT" in nr_u:
+            elif (
+                "AWAITING_LLM_CONFIRMATION" in nr_u
+                or "AWAITING LLM CONFIRMATION" in nr_u
+                or "FAST-TRACK HELD" in nr_u
+                or "TIMEOUT" in nr_u
+            ):
                 block_reason = "LLM_TIMEOUT_HELD"
             elif (
-                "LATE_PUT_CHASE=TRUE" in nr_u
-                or "LATE_CALL_CHASE=TRUE" in nr_u
-                or ("LATE_PUT_CHASE" in nr_u and "LATE_PUT_CHASE=FALSE" not in nr_u and "FALSE" not in nr_u)
-                or ("LATE_CALL_CHASE" in nr_u and "LATE_CALL_CHASE=FALSE" not in nr_u and "FALSE" not in nr_u)
+                f"{same_chase_tok}=TRUE" in nr_u
+                or f"{same_chase_tok}: TRUE" in nr_u
+                or (same_chase_tok in nr_u and f"{same_chase_tok}=FALSE" not in nr_u and "VETO LIFTED" not in nr_u)
             ):
                 block_reason = "ANTI_LATE_CHASE"
             elif "NO_EDGE_WAIT" in nr_u:
